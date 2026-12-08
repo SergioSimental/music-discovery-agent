@@ -32,45 +32,96 @@ Last.fm is an optional upgrade (see "Using Last.fm instead" below).
 
 ## Setup (about 10 minutes)
 
-1. **Python 3.10+**, then:
-   ```
-   python -m venv .venv && source .venv/bin/activate      # Windows: .venv\Scripts\activate
-   pip install -r requirements.txt
-   ```
-2. **Spotify app.** Go to https://developer.spotify.com/dashboard and create an app.
-   - Redirect URI: `http://127.0.0.1:8888/callback` (Spotify requires `127.0.0.1`, not `localhost`)
-   - API: tick **Web API**
-   - Copy the Client ID and Client Secret.
-   - New apps run in development mode. If you get 403 errors, add your own Spotify account under
-     the app's **User Management** tab.
-3. Copy `.env.example` to `.env` and fill in the two Spotify values. On Windows PowerShell:
-   `copy .env.example .env` then `notepad .env`. Make sure the file is named `.env`, not `.env.txt`.
+### 1. Create a Spotify app
+
+1. Go to https://developer.spotify.com/dashboard, log in with your Premium account, and click **Create app**.
+2. Fill in any name and description. For **Redirect URI**, type exactly `http://127.0.0.1:8888/callback`
+   and click **Add**. Spotify requires `127.0.0.1`, not `localhost`, and `http`, not `https`.
+3. Tick **Web API**, accept the terms, and save.
+4. Open the app's **Settings** and copy the **Client ID**, then click **View client secret** and copy it.
+5. If you later get 403 errors, add your Spotify account under the app's **User Management** tab.
+
+### 2. Install
+
+Pick your system. If your folder path contains spaces, put it in quotes
+(`cd "/path/with spaces/music-scout"`), or type `cd ` and drag the folder into the terminal window.
+
+**Windows (PowerShell)**
+```powershell
+cd $HOME\Desktop\music-scout
+python -m venv .venv
+.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+copy .env.example .env
+notepad .env
+```
+If activation says running scripts is disabled, run this once, then activate again:
+```powershell
+Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
+```
+Make sure the file is named `.env`, not `.env.txt` (check with `dir -Force`).
+
+**macOS (Terminal)**
+```bash
+cd ~/music-scout
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+cp .env.example .env
+open -e .env
+```
+If `python3` isn't found, install Python from https://www.python.org or with `brew install python`.
+
+**Linux**
+```bash
+cd ~/music-scout
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+cp .env.example .env
+nano .env
+```
+If creating the venv fails on Debian or Ubuntu, run `sudo apt install python3-venv` first.
+In nano, save with Ctrl+O, Enter, and exit with Ctrl+X.
+
+### 3. Fill in `.env`
+
+Paste your Spotify Client ID and Client Secret, with no quotes or spaces:
+```
+SPOTIFY_CLIENT_ID=your client id
+SPOTIFY_CLIENT_SECRET=your client secret
+SPOTIFY_REDIRECT_URI=http://127.0.0.1:8888/callback
+```
+Leave the Last.fm lines blank to use Deezer. Never share or commit `.env`: it holds your secret.
+
+## Every session
+
+Open a terminal, go to the folder, and turn on the environment. Your prompt then starts with `(.venv)`.
+
+| | Windows (PowerShell) | macOS / Linux |
+|---|---|---|
+| Go to the folder | `cd $HOME\Desktop\music-scout` | `cd ~/music-scout` |
+| Turn on the environment | `.venv\Scripts\Activate.ps1` | `source .venv/bin/activate` |
 
 ## Run it
 
-```
-python scout.py --dry-run     # first run: opens a browser to log in to Spotify, writes only a report
-python scout.py               # creates the playlist
-```
+| What | Windows | macOS / Linux |
+|---|---|---|
+| Preview, no playlist (start here) | `python scout.py --dry-run` | `python3 scout.py --dry-run` |
+| Create the playlist | `python scout.py` | `python3 scout.py` |
+| Log recent plays only | `python scout.py --log-plays` | `python3 scout.py --log-plays` |
+| Re-read your whole library | `python scout.py --refresh-library` | `python3 scout.py --refresh-library` |
+| All options | `python scout.py --help` | `python3 scout.py --help` |
 
-The first run is slow (several minutes): it reads your whole Spotify library, and MusicBrainz allows
-1 request per second. After that, the script remembers your library in `.cache/library.json` and only
-reads what changed: new liked songs and saved albums, and playlists you edited. If you unliked
-something, that list is re-read in full, so the picture stays complete. Every 30 days, or with
-`--refresh-library`, it re-reads everything.
+Inside an activated environment, plain `python` also works on macOS and Linux.
 
-### Spotify's request limits
+The first run opens a browser to log in to Spotify, once per computer. It's also slow (several
+minutes): it reads your whole Spotify library, and MusicBrainz allows 1 request per second. After that,
+the script remembers your library in `.cache/library.json` and only reads what changed: new liked songs
+and saved albums, and playlists you edited. If you unliked something, that list is re-read in full, so
+the picture stays complete. Every 30 days, or with `--refresh-library`, it re-reads everything.
 
-Spotify's developer-mode limits are strict. An app that makes too many requests can be blocked for
-about 24 hours. The script is built to stay well under them: it vets artists using Deezer and
-MusicBrainz only, and contacts Spotify just to read your library (cached), to run one search per
-recommended artist, and to create the playlist. A typical later run uses around 30–60 Spotify requests;
-the count is printed at the end.
-
-If Spotify blocks the app anyway, the script stops and tells you how long to wait. Don't run it again
-before then, because further requests can extend the block.
-
-Useful options:
+Useful options (add them to the run command):
 
 | Option | What it does |
 |---|---|
@@ -78,28 +129,74 @@ Useful options:
 | `--tracks-per-artist 1` | tracks per artist (default 2) |
 | `--max-listeners 100000` | lower = more underground. `0` = no limit (default 1,000,000 Deezer fans) |
 | `--include-unverified` | keep artists it couldn't confirm either way (flagged in the report) |
+| `--public` | make the playlist public |
 | `--lastfm-user NAME` | Last.fm source only: also skip artists from your Last.fm history |
 | `--repeat-after-days 90` | when an artist can come back (default 180) |
 | `--refresh-library` | re-read your whole Spotify library instead of only what changed |
 | `--log-plays` | only note which past Scout artists you played (1 Spotify request). See below. |
 
-### Make it weekly
+### Spotify's request limits
 
-macOS/Linux, `crontab -e`, Mondays at 8:10:
-```
-10 8 * * 1 cd /path/to/music-scout && .venv/bin/python scout.py >> scout.log 2>&1
-```
-Run it once by hand first so the Spotify login is saved.
+Spotify's developer-mode limits are strict. An app that makes too many requests can be blocked for
+about 24 hours. The script is built to stay well under them: it vets artists using Deezer and
+MusicBrainz only, and contacts Spotify just to read your library (cached), to run one search per
+recommended artist (also cached), and to create the playlist. A typical later run uses around 30–60
+Spotify requests; the count is printed at the end.
 
-On Windows, open PowerShell and create a weekly task (Mondays 8:10):
-```
+If Spotify blocks the app anyway, the script stops and tells you how long to wait. Don't run it again
+before then, because further requests can extend the block. If MusicBrainz or Deezer drops out, the
+script retries, skips any artist it can't check, and still makes the playlist from what it found.
+
+## Maintenance
+
+| What | Windows | macOS / Linux |
+|---|---|---|
+| Reinstall libraries (after `requirements.txt` changes) | `pip install -r requirements.txt` | `pip install -r requirements.txt` |
+| Run the tests (offline, no Spotify requests) | `pip install pytest` once, then `python -m pytest -q` | `pip install pytest` once, then `python3 -m pytest -q` |
+| Clear the cache (you'll log in again) | `Remove-Item -Recurse -Force .cache` | `rm -rf .cache` |
+| Log in to Spotify again / switch account | `del .cache\spotify_token.json` | `rm .cache/spotify_token.json` |
+| Open the reports folder | `explorer reports` | `open reports` (macOS), `xdg-open reports` (Linux) |
+
+Never delete the `data` folder: it holds the learning memory (see "What's saved where").
+
+### After changing the code
+
+1. Run the tests. When you change a behaviour on purpose (a points value, say), update the test
+   that checks the old value.
+2. Preview with a dry run and read the newest report in `reports`.
+3. Then do a real run.
+
+Each dry run still makes some Spotify requests, so use the tests for quick checks rather than
+running the script over and over.
+
+### Using more than one computer
+
+Each computer has its own login, cache and learning memory. `.env`, `.cache` and `data` aren't in
+Git on purpose. On a new computer, create `.env` again. To carry over what it has learned, copy the
+`data` folder across by hand. The first run on a new computer re-reads your whole library, so don't
+run two computers back to back.
+
+## Make it run automatically
+
+Run it once by hand first, so the Spotify login is saved: scheduled runs can't open a browser.
+The weekly run makes the playlist; the optional daily play log makes the learning much better
+(see "How it learns from you").
+
+**Windows (Task Scheduler).** In PowerShell, replacing the path with your folder's:
+```powershell
 schtasks /create /tn "Music Scout" /sc weekly /d MON /st 08:10 /tr "cmd /c cd /d C:\path\to\music-scout && .venv\Scripts\python scout.py >> scout.log 2>&1"
-```
-
-Optionally, a daily play log makes the learning much better (see "How it learns from you"):
-```
 schtasks /create /tn "Music Scout plays" /sc daily /st 21:10 /tr "cmd /c cd /d C:\path\to\music-scout && .venv\Scripts\python scout.py --log-plays >> scout.log 2>&1"
 ```
+Remove them with `schtasks /delete /tn "Music Scout"` and `schtasks /delete /tn "Music Scout plays"`.
+
+**macOS and Linux (cron).** Run `crontab -e` and add these lines, replacing the path with your folder's:
+```
+10 8 * * 1  cd ~/music-scout && .venv/bin/python scout.py >> scout.log 2>&1
+10 21 * * * cd ~/music-scout && .venv/bin/python scout.py --log-plays >> scout.log 2>&1
+```
+That's Mondays at 8:10 and every day at 21:10. On macOS, cron may be blocked from Desktop, Documents
+and Downloads: keep the project in your home folder, or give `cron` Full Disk Access under
+System Settings → Privacy & Security.
 
 ## How it learns from you
 
@@ -200,10 +297,9 @@ only works if its owner has Last.fm Pro ($4.99/month). Get a key at https://www.
 
 ## Tests
 
-```
-pip install pytest && python -m pytest
-```
-These run offline against fake API clients, covering the ranking, filtering and report.
+The tests run offline against fake versions of Spotify, Deezer and MusicBrainz, covering ranking,
+the AI filter, the library cache, learning from your reactions, and dropped connections. See
+"Maintenance" for the command.
 
 ## Ideas for later
 
