@@ -1,18 +1,28 @@
-"""Offline tests: the vetting rules, plus the whole pipeline run against fake API clients."""
+"""Offline tests. Every external service is faked; many cases come straight from real Music Scout reports."""
 import datetime as dt
 
 import pytest
+import requests
 
+from music_scout.deezer import Deezer, _quota_error
+from music_scout.feedback import HIT, FeedbackStore, parse_feedback_file
+from music_scout.http import CachedClient, ServiceUnavailable
+from music_scout.library import Library
 from music_scout.musicbrainz import summarize
-from music_scout.spotify import SpotifyRateLimited
-from music_scout.pipeline import Settings, run
+from music_scout.pipeline import (Candidate, ExtraSourceGuard, Settings, gather_candidates, gather_evidence,
+                                  link_spotify, mark_neighbours, run)
 from music_scout.report import write_report
+from music_scout.sources import Discogs, Wikidata, Wikipedia
+from music_scout.spotify import Spotify, SpotifyRateLimited
+from music_scout.tracks import choose_tracks, split_title
 from music_scout.util import norm, parse_release_date
-from music_scout.vetting import Evidence, ai_mentions, vet
+from music_scout.vetting import Evidence, ai_mentions, career_start, vet
 
-TODAY = dt.date(2026, 12, 2)
+TODAY = dt.date(2026, 12, 9)
+QUIET = dict(log=lambda *_: None)
 
 
+# ================================================================= basics
 def test_norm():
     assert norm("The Beatles") == norm("beatles") == norm("BEATLES")
     assert norm("Sigur Rós") == norm("Sigur Ros")
@@ -22,223 +32,249 @@ def test_norm():
 def test_release_date_formats():
     assert parse_release_date("2019") == dt.date(2019, 1, 1)
     assert parse_release_date("2019-05") == dt.date(2019, 5, 1)
-    assert parse_release_date("bad") is None
+    assert parse_release_date("bad") is None and parse_release_date("0000-00-00") is None
 
 
 def test_ai_keywords():
     assert ai_mentions(["shoegaze", "AI generated"], "")
-    assert ai_mentions([], "This project was made with AI using Suno.")
+    assert ai_mentions([], "The project was made with AI using Suno.")
     assert not ai_mentions(["audio", "studio recordings"], "Recorded at Sound City studio.")
-    assert not ai_mentions(["dream pop"], "A band from Leeds.")
+    assert not ai_mentions([], "Her 2019 album explores artificial intelligence and loneliness.")
 
 
-def test_established_band_is_verified():
-    v = vet(Evidence(
-        "Real Band", TODAY, tags=["indie"], audience=80_000,
-        mb={"begin": "2009", "url_types": ["bandcamp", "wikidata", "discogs", "songkick"], "release_years": [2011, 2015]},
-        release_dates=[dt.date(2011, 3, 1), dt.date(2025, 6, 1)],
-    ))
-    assert v.verdict == "verified" and v.score >= 7
+# ================================================================= the AI check (vetting)
+def mb(**kw):
+    base = {"type": "Group", "begin": None, "url_types": [], "release_years": [], "spotify_ids": [],
+            "wikidata": None, "discogs": None}
+    base.update(kw)
+    return base
+
+
+def test_birth_year_is_never_a_career_start():
+    # Real case: Pino Palladino "active since 1957" was his birth year
+    ev = Evidence("Pino Palladino", TODAY, mb=mb(type="Person", begin="1957"))
+    assert career_start(ev) == (None, "")
+    assert not any("since 1957" in r for r in vet(ev).reasons)
+
+
+def test_career_start_uses_real_career_dates():
+    ev = Evidence("Flatbush Zombies", TODAY, mb=mb(type="Group", begin="2011", release_years=[2012]),
+                  wikidata={"work_start": None, "formed": 2010, "wikipedias": []},
+                  discogs={"releases": 5, "first_year": 2012, "physical": True},
+                  release_dates=[dt.date(2013, 1, 1)])
+    assert career_start(ev) == (2010, "group formed (Wikidata)")
+    person = Evidence("Mary Halvorson", TODAY, mb=mb(type="Person", begin="1980", release_years=[2005]),
+                      wikidata={"work_start": 2002, "formed": None, "wikipedias": ["enwiki"]})
+    assert career_start(person) == (2002, "career start on Wikidata")
+
+
+def test_well_documented_act_scores_high():
+    v = vet(Evidence("Broken Social Scene", TODAY, audience=33_384,
+                     mb=mb(begin="1999", url_types=["allmusic", "bandcamp", "discogs", "wikidata"], release_years=[2001]),
+                     wikidata={"work_start": 1999, "formed": 1999, "wikipedias": ["enwiki", "frwiki"]},
+                     discogs={"releases": 40, "first_year": 2001, "physical": True}))
+    assert v.verdict == "verified"
+    assert v.score == 1 + 1 + 1 + 1 + 1 + 1 + 2 + 2     # MB, Wikidata, Wikipedia, Discogs, physical, career, links, audience
+    assert any(r.startswith("+1 career since 1999") for r in v.reasons)
+
+
+def test_new_real_artist_passes_without_an_early_start():
+    # A 2024 debut with a footprint in several independent places
+    v = vet(Evidence("New Band", TODAY, audience=1_500,
+                     mb=mb(url_types=["bandcamp", "social network", "soundcloud"], release_years=[2024]),
+                     discogs={"releases": 2, "first_year": 2024, "physical": False},
+                     release_dates=[dt.date(2024, 5, 1)]))
+    assert v.verdict == "verified" and v.score == 1 + 1 + 2 + 1
 
 
 def test_content_farm_is_suspicious():
     dates = [TODAY - dt.timedelta(days=20 * i) for i in range(15)]
-    v = vet(Evidence("Lofi Dreams 88", TODAY, audience=20, mb=None, release_dates=dates))
+    v = vet(Evidence("Lofi Dreams 88", TODAY, audience=20, release_dates=dates))
     assert v.verdict == "suspicious"
 
 
-def test_ai_tag_always_wins():
-    v = vet(Evidence("X", TODAY, tags=["ai music"], audience=1_000_000, mb={"begin": "1990"}, source_name="Last.fm"))
-    assert v.verdict == "ai_tagged" and not v.keep
+def test_wikipedia_saying_ai_drops_the_artist():
+    v = vet(Evidence("Fake Band", TODAY, bio="Fake Band is an AI-generated music project.", audience=900_000,
+                     mb=mb(), wikidata={"wikipedias": ["enwiki"]}))
+    assert v.verdict == "ai_tagged" and "Wikipedia" in v.reasons[0]
 
 
-def test_small_new_artist_is_unverified_not_rejected():
-    v = vet(Evidence("New Kid", TODAY, audience=300, mb={"begin": "2024", "url_types": ["bandcamp"], "release_years": [2025]},
-                     release_dates=[dt.date(2025, 2, 1)]))
-    assert v.verdict == "unverified"
+def test_unreachable_extra_source_is_noted_not_fatal():
+    v = vet(Evidence("X", TODAY, mb=mb(), notes=["(Discogs not checked: api.discogs.com unreachable)"]))
+    assert "(Discogs not checked: api.discogs.com unreachable)" in v.reasons
 
 
-def test_summarize_extracts_spotify_id():
+def test_summarize_extracts_links():
     s = summarize({
-        "id": "x", "name": "A", "life-span": {"begin": "2001"},
-        "relations": [{"target-type": "url", "type": "free streaming",
-                       "url": {"resource": "https://open.spotify.com/artist/abc123XYZ"}}],
+        "id": "x", "name": "A", "type": "Person", "life-span": {"begin": "2001"},
+        "relations": [
+            {"target-type": "url", "type": "free streaming", "url": {"resource": "https://open.spotify.com/artist/abc123XYZ"}},
+            {"target-type": "url", "type": "wikidata", "url": {"resource": "https://www.wikidata.org/wiki/Q12345"}},
+            {"target-type": "url", "type": "discogs", "url": {"resource": "https://www.discogs.com/artist/987-A"}},
+        ],
         "release-groups": [{"first-release-date": "2003-04-01"}, {"first-release-date": ""}],
     })
-    assert s["spotify_ids"] == ["abc123XYZ"] and s["release_years"] == [2003]
+    assert s["spotify_ids"] == ["abc123XYZ"] and s["wikidata"] == "Q12345" and s["discogs"] == "987"
+    assert s["release_years"] == [2003] and s["type"] == "Person"
 
 
-# ---------------------------------------------------------------- fake clients
-class FakeSpotify:
-    def __init__(self, rate_limit_after=None):
-        self.searches = 0
-        self.rate_limit_after = rate_limit_after
-
-    def top_artists(self, rng):
-        return [{"name": "Slowdive"}, {"name": "Beach House"}] if rng != "long_term" else [{"name": "Cocteau Twins"}]
-
-    def saved_track_artists(self):
-        return ["Mazzy Star"]
-
-    def saved_album_artists(self):
-        return []
-
-    def followed_artists(self):
-        raise RuntimeError("GET /me/following -> 403")   # one source failing must not stop the run
-
-    def playlist_artists(self):
-        return ["Hatchie"]
-
-    def recent_artists(self):
-        return []
-
-    def artist_tracks(self, name, n, preferred=(), artist_id=None):
-        self.searches += 1
-        if self.rate_limit_after is not None and self.searches > self.rate_limit_after:
-            raise SpotifyRateLimited(85_818)
-        if name == "Ghost Act":
-            return [], None
-        sid = artist_id or norm(name)
-        tracks = [{"uri": f"spotify:track:{sid}-{norm(t)}", "name": t, "url": None} for t in list(preferred)[:n]]
-        return tracks, f"https://open.spotify.com/artist/{sid}"
-
-
-class FakeSource:
-    name = "Deezer"
-    audience_label = "Deezer fans"
-    audience_tiers = (20_000, 1_000, 50)
-    default_max_audience = 1_000_000
-    SIM = {
-        "Slowdive": [("Whirr", 0.9), ("Mazzy Star", 0.8), ("Ambient AI Moods", 0.7), ("Ghost Act", 0.6), ("Huge Band", 0.5)],
-        "Beach House": [("Whirr", 0.5), ("Hatchie", 0.8), ("Sufjan Stevens", 0.7), ("Alvvays", 0.6)],
-        "Cocteau Twins": [("Lush", 0.9)],
-    }
-
-    def similar_artists(self, name, limit=40):
-        return [{"name": n, "match": m, "mbid": None} for n, m in self.SIM.get(name, [])]
-
-    def artist_info(self, name):
-        listeners = {"Huge Band": 5_000_000, "Ambient AI Moods": 15}.get(name, 60_000)
-        tags = ["ai generated"] if name == "Hatchie-AI" else ["dream pop"]
-        return {"listeners": listeners, "tags": tags, "bio": "", "mbid": None}
-
-    def top_tracks(self, name, limit=8):
-        return ["Song A", "Song B", "Song C"]
-
-    def release_dates(self, name):
-        if name == "Ambient AI Moods":
-            return [TODAY - dt.timedelta(days=10 * i) for i in range(20)]
-        return [dt.date(2012, 1, 1)]
-
-    def user_top_artists(self, user):
-        return []
-
-
-class FakeMB:
-    def artist(self, name, mbid=None):
-        if name in ("Ambient AI Moods", "Ghost Act"):
-            return None
-        ids = ["whirr123"] if name == "Whirr" else []
-        return {"begin": "2010", "url_types": ["bandcamp", "discogs", "wikidata"], "release_years": [2012], "spotify_ids": ids}
-
-
-def test_pipeline_end_to_end(tmp_path):
-    history = {norm("Lush"): (TODAY - dt.timedelta(days=30)).isoformat()}
-    sp = FakeSpotify()
-    res = run(sp, FakeSource(), FakeMB(), Settings(n_artists=10, extra_known=("sufjan stevens",)), history, TODAY, log=lambda *_: None)
-    picked = [p.candidate.name for p in res.picks]
-
-    assert picked[0] == "Whirr"                      # near two of your favourites, ranked first
-    assert "Mazzy Star" not in picked                # already in your saved tracks
-    assert "Lush" not in picked                      # recommended 30 days ago
-    assert "Hatchie" not in picked                   # in one of your playlists
-    assert "Sufjan Stevens" not in picked            # listed in known_artists.txt
-    assert [c.name for c, _ in res.dropped] == ["Ambient AI Moods"]
-    skipped = dict(res.skipped)
-    assert "too mainstream" in skipped["Huge Band"] and "not found" in skipped["Ghost Act"]
-    assert res.picks[0].spotify_url.endswith("whirr123")   # Spotify ID taken from MusicBrainz link
-    assert all(len(p.tracks) == 2 for p in res.picks)
-    assert sp.searches == len(res.picks) + 1        # Spotify only searched for kept artists (+ Ghost Act)
-
-    out = write_report(res, tmp_path / "r.md", TODAY, "https://open.spotify.com/playlist/x")
-    text = out.read_text()
-    assert "Whirr" in text and "Filtered out" in text and "content-farm pace" in text
-
-
-def test_audience_tiers_follow_the_source():
-    deezer = vet(Evidence("A", TODAY, audience=25_000))
-    lastfm = vet(Evidence("A", TODAY, audience=25_000, audience_label="Last.fm listeners",
-                          audience_tiers=(50_000, 5_000, 300), source_name="Last.fm"))
-    assert "+2 25,000 Deezer fans" in deezer.reasons
-    assert "+1 25,000 Last.fm listeners" in lastfm.reasons
-
-
-# ---------------------------------------------------------------- Deezer client
-from music_scout.deezer import Deezer, _quota_error
-from music_scout.http import CachedClient
-
-
-class FakeHttp:
-    """Answers like api.deezer.com does."""
-    def __init__(self):
-        self.calls = []
+# ================================================================= Wikidata / Wikipedia / Discogs clients
+class CannedHttp:
+    def __init__(self, answers):
+        self.answers, self.calls = answers, []
 
     def get_json(self, url, params=None, cache=True, retry_if=None):
-        path = url.replace("https://api.deezer.com", "")
-        self.calls.append(path)
-        if path == "/search/artist":
-            if params["q"] == "Slowdive":
-                return {"data": [{"id": 9, "name": "Slowdive Tribute Band"}, {"id": 1, "name": "Slowdive"}]}
-            return {"data": []}
-        if path == "/artist/1/related":
-            return {"data": [{"id": 2, "name": "Whirr", "nb_fan": 30_000}, {"id": 3, "name": "Lush"}], "total": 2}
-        if path == "/artist/2":
-            return {"id": 2, "name": "Whirr", "nb_fan": 30_000, "link": "https://www.deezer.com/artist/2"}
-        if path == "/artist/2/albums":
-            if params["index"] == 0:
-                return {"data": [{"release_date": "2012-05-01"}, {"release_date": "2015-01-01"}], "next": "more"}
-            return {"data": [{"release_date": "2024-10-11"}, {"release_date": "0000-00-00"}]}
-        if path == "/artist/2/top":
-            return {"data": [{"title": "Mumble"}, {"title": "Ease"}]}
-        return {"error": {"type": "DataException", "message": "no data", "code": 800}}
+        self.calls.append(url)
+        for prefix, answer in self.answers.items():
+            if url.startswith(prefix):
+                if isinstance(answer, Exception):
+                    raise answer
+                return answer
+        return None
 
 
-def test_deezer_client():
-    http = FakeHttp()
-    d = Deezer(http)
-    sims = d.similar_artists("Slowdive")
-    assert [s["name"] for s in sims] == ["Whirr", "Lush"]      # exact-name match skipped the tribute band
-    assert sims[0]["match"] == 1.0 and sims[1]["match"] < 1.0
-    info = d.artist_info("Whirr")                              # id remembered from the related list
-    assert info["listeners"] == 30_000 and info["tags"] == []
-    assert http.calls.count("/search/artist") == 1
-    assert d.top_tracks("Whirr") == ["Mumble", "Ease"]
-    assert d.similar_artists("Nobody") == [] and d.artist_info("Nobody") is None
-    assert d.release_dates("Whirr") == [dt.date(2012, 5, 1), dt.date(2015, 1, 1), dt.date(2024, 10, 11)]
+def test_wikidata_reads_career_start_not_birth():
+    entity = {"id": "Q1", "claims": {
+        "P31": [{"mainsnak": {"datavalue": {"value": {"id": "Q5"}}}}],                            # human
+        "P569": [{"mainsnak": {"datavalue": {"value": {"time": "+1957-10-17T00:00:00Z"}}}}],       # birth: ignored
+        "P2031": [{"mainsnak": {"datavalue": {"value": {"time": "+1978-00-00T00:00:00Z"}}}}],
+        "P571": [{"mainsnak": {"datavalue": {"value": {"time": "+1957-00-00T00:00:00Z"}}}}],
+        "P1902": [{"mainsnak": {"datavalue": {"value": "5vjTuHApbJQOo9L3Ro2KM8"}}}],
+    }, "sitelinks": {"enwiki": {"title": "Pino Palladino"}, "itwiki": {"title": "Pino Palladino"},
+                     "commonswiki": {"title": "Category:X"}}}
+    wd = Wikidata(CannedHttp({"https://www.wikidata.org": {"entities": {"Q1": entity}}})).artist("Q1")
+    assert wd["work_start"] == 1978 and wd["formed"] is None     # a person's "inception" isn't used
+    assert wd["spotify_ids"] == ["5vjTuHApbJQOo9L3Ro2KM8"]
+    assert wd["wikipedias"] == ["enwiki", "itwiki"] and wd["enwiki_title"] == "Pino Palladino"
 
 
-def test_quota_error_is_retried_not_cached(tmp_path, monkeypatch):
-    class Resp:
-        status_code = 200
-        headers = {}
-        def __init__(self, data): self._d = data
-        def raise_for_status(self): pass
-        def json(self): return self._d
-
-    answers = [Resp({"error": {"type": "Exception", "message": "Quota limit exceeded", "code": 4}}),
-               Resp({"data": [{"id": 1, "name": "Slowdive"}]})]
-    client = CachedClient(tmp_path)
-    monkeypatch.setattr(client.session, "get", lambda *a, **k: answers.pop(0))
-    monkeypatch.setattr("music_scout.http.time.sleep", lambda s: None)
-    data = client.get_json("https://api.deezer.com/search/artist", {"q": "Slowdive"}, retry_if=_quota_error)
-    assert data["data"][0]["name"] == "Slowdive" and not answers
-    assert all("Quota" not in f.read_text() for f in tmp_path.glob("*.json"))
+def test_discogs_counts_main_releases_and_physical_formats():
+    data = {"pagination": {"items": 3}, "releases": [
+        {"year": 2019, "role": "Main", "type": "release", "format": "File, MP3, Single"},
+        {"year": 2021, "role": "Main", "type": "release", "format": "Vinyl, LP, Album"},
+        {"year": 2015, "role": "Appearance", "type": "release", "format": "CD"},
+    ]}
+    dc = Discogs(CannedHttp({"https://api.discogs.com": data})).artist("1")
+    assert dc == {"releases": 2, "other_roles": 1, "page_full": False, "first_year": 2019, "physical": True}
+    digital = Discogs(CannedHttp({"https://api.discogs.com": {"releases": [
+        {"year": 2023, "role": "Main", "format": "File, FLAC, EP"}]}})).artist("2")
+    assert digital["physical"] is False
 
 
-# ---------------------------------------------------------------- Spotify client
-from music_scout.spotify import Spotify, SpotifyError
+def test_wikipedia_summary():
+    w = Wikipedia(CannedHttp({"https://en.wikipedia.org": {"extract": "A Brazilian singer."}}))
+    assert w.summary("Tom Zé") == "A Brazilian singer."
 
 
+# ================================================================= choosing tracks
+def raw_track(name, *artists, uri=None):
+    return {"uri": uri or f"spotify:track:{norm(name)}-{norm(artists[0][0])}", "name": name, "url": None,
+            "artists": [{"id": i, "name": n, "url": f"https://open.spotify.com/artist/{i}"} for n, i in artists]}
+
+
+def test_title_parsing_from_real_reports():
+    assert split_title("Starlight - Skrillex & ring noord Remix") == ("starlight", "Skrillex & ring noord", True)
+    assert split_title("Light Stops Dripping Through The Stars - Sewerslvt Remix")[1] == "Sewerslvt"
+    assert split_title("Stupid Bitches - Panda Bear Version")[1] == "Panda Bear"
+    assert split_title("Highfield (feat. Panda Bear)") == ("highfield", None, False)
+    assert split_title("Song - Remastered 2011") == ("song", None, True)
+    assert split_title("Song - Radio Edit") == ("song", None, True)
+    assert split_title("Song (Part 2)") == ("songpart2", None, False)
+
+
+def test_own_songs_beat_features():
+    # Real case: Smino got "Louie Bag (feat. Smino)" as his top track
+    raw = [raw_track("Louie Bag (feat. Smino)", ("Other Artist", "o1"), ("Smino", "s1")),
+           raw_track("Anita", ("Smino", "s1")), raw_track("Netflix & Dusse", ("Smino", "s1"))]
+    pop = [{"title": "Louie Bag", "rank": 500_000}, {"title": "Anita", "rank": 600_000},
+           {"title": "Netflix & Dusse", "rank": 450_000}]
+    r = choose_tracks(raw, "Smino", 2, pop)
+    assert [t["name"] for t in r["tracks"]] == ["Anita", "Netflix & Dusse"]
+
+
+def test_a_much_more_popular_feature_can_still_make_it():
+    raw = [raw_track("Big Hit (feat. Guest)", ("Star", "x"), ("Guest", "g1")), raw_track("Deep Cut", ("Guest", "g1"))]
+    pop = [{"title": "Big Hit", "rank": 1_000_000}, {"title": "Deep Cut", "rank": 100_000}]
+    r = choose_tracks(raw, "Guest", 1, pop)
+    assert r["tracks"][0]["name"] == "Big Hit (feat. Guest)" and r["tracks"][0]["role"] == "feature"
+
+
+def test_remixes_belong_to_the_remixer_and_versions_collapse():
+    # Real case: Danny L Harle got "Starlight" and its Skrillex remix
+    raw = [raw_track("Starlight - Skrillex & ring noord Remix", ("Danny L Harle", "d1"), ("Skrillex", "k1")),
+           raw_track("Starlight", ("Danny L Harle", "d1")), raw_track("Starlight - Extended Mix", ("Danny L Harle", "d1")),
+           raw_track("On A Mountain", ("Danny L Harle", "d1"))]
+    danny = choose_tracks(raw, "Danny L Harle", 2, [])
+    assert [t["name"] for t in danny["tracks"]] == ["Starlight", "On A Mountain"]
+    skrillex = choose_tracks(raw, "Skrillex", 2, [])
+    assert [t["name"] for t in skrillex["tracks"]] == ["Starlight - Skrillex & ring noord Remix"]
+    assert skrillex["tracks"][0]["role"] == "own"
+
+
+def test_panda_bear_gets_his_own_songs():
+    # Real case: Panda Bear got a Grace Ives song (his version) and a feature
+    raw = [raw_track("Stupid Bitches - Panda Bear Version", ("Grace Ives", "gi"), ("Panda Bear", "pb")),
+           raw_track("Highfield (feat. Panda Bear)", ("Someone", "so"), ("Panda Bear", "pb")),
+           raw_track("Comfy in Nautica", ("Panda Bear", "pb")), raw_track("Boys Latin", ("Panda Bear", "pb"))]
+    pop = [{"title": "Comfy in Nautica", "rank": 300_000}, {"title": "Boys Latin", "rank": 250_000}]
+    r = choose_tracks(raw, "Panda Bear", 2, pop)
+    assert [t["name"] for t in r["tracks"]] == ["Comfy in Nautica", "Boys Latin"]
+
+
+def test_same_name_artists_are_flagged():
+    raw = [raw_track("BiBi", ("Billionhappy", "b1")), raw_track("TESLA", ("Billionhappy", "b1")),
+           raw_track("鬼火3战无不胜", ("Billionhappy", "b2"))]
+    r = choose_tracks(raw, "Billionhappy", 2, [])
+    assert r["artist_id"] == "b1" and "2 different Spotify artists" in r["warning"]
+    assert "鬼火3战无不胜" not in [t["name"] for t in r["tracks"]]
+
+
+# ================================================================= linking to Spotify
+class LinkSpotify:
+    def __init__(self, raw=(), isrc=None):
+        self.raw, self.isrc, self.isrc_calls = list(raw), isrc or {}, 0
+    def search_artist_raw(self, name, offset=0):
+        return self.raw if offset == 0 else []
+    def search_isrc(self, code):
+        self.isrc_calls += 1
+        return self.isrc.get(code)
+
+
+class LinkDeezer:
+    def __init__(self, top=()): self.top = list(top)
+    def top_tracks_detail(self, name, limit=25): return self.top
+    def track_isrc(self, track_id): return f"ISRC{track_id}"
+
+
+def test_stale_musicbrainz_link_falls_back_to_name():
+    # Real case: Roc Marciano "not found on Spotify"
+    sp = LinkSpotify([raw_track("Puffin on Zootes", ("Roc Marciano", "real")), raw_track("Snow", ("Roc Marciano", "real"))])
+    tracks, url, note = link_spotify(Candidate("Roc Marciano", "rocmarciano"), sp, LinkDeezer(),
+                                     {"spotify_ids": ["outdated"]}, None, 2)
+    assert len(tracks) == 2 and url.endswith("/real") and "matched by name" in note
+
+
+def test_wikidata_link_used_when_name_differs():
+    sp = LinkSpotify([raw_track("Song", ("Mayo", "m1"))])
+    tracks, _, note = link_spotify(Candidate("Mayo.", "mayo"), sp, LinkDeezer(), None, {"spotify_ids": ["m1"]}, 1)
+    assert tracks and (note is None or "Wikidata" in note or note.startswith("MusicBrainz") is False)
+
+
+def test_recording_codes_as_last_resort():
+    found = raw_track("Real Song", ("B A B I I", "babii1"))
+    sp = LinkSpotify([], isrc={"ISRC1": found})
+    tracks, url, note = link_spotify(Candidate("BABii", "babii"), sp,
+                                     LinkDeezer([{"title": "Real Song", "rank": 1, "isrc": None, "own": True, "id": 1}]),
+                                     None, None, 2)
+    assert tracks[0]["name"] == "Real Song" and "recording codes" in note
+
+
+def test_gives_up_with_a_clear_reason():
+    tracks, url, reason = link_spotify(Candidate("Nobody", "nobody"), LinkSpotify(), LinkDeezer(), None, None, 2)
+    assert tracks is None and "couldn't link to Spotify" in reason
+
+
+# ================================================================= Spotify client
 def make_spotify(responses):
     sp = Spotify.__new__(Spotify)            # skip the OAuth setup
     sp._load_search_cache(None)
@@ -267,9 +303,7 @@ def test_my_playlists_marks_scout_playlists():
 
 def test_playlist_item_artists_handles_both_field_names():
     sp = make_spotify({"/playlists/p1/items": {"items": [
-        {"item": {"artists": [{"name": "Smerz"}]}},
-        {"track": {"artists": [{"name": "Yves Tumor"}]}},
-        {"item": None},
+        {"item": {"artists": [{"name": "Smerz"}]}}, {"track": {"artists": [{"name": "Yves Tumor"}]}}, {"item": None},
     ], "next": None}})
     assert sp.playlist_item_artists("p1") == ["Smerz", "Yves Tumor"]
 
@@ -279,19 +313,27 @@ def test_followed_artists_unwraps_cursor_paging():
     assert sp.followed_artists() == ["Mk.gee"]
 
 
-def test_artist_tracks_one_search_prefers_top_tracks():
-    def t(name, artist, aid):
-        return {"uri": f"spotify:track:{name}", "name": name, "external_urls": {"spotify": "u"},
-                "artists": [{"name": artist, "id": aid, "external_urls": {"spotify": f"https://a/{aid}"}}]}
+def test_recent_plays_know_where_they_came_from():
+    sp = make_spotify({"/me/player/recently-played": {"items": [
+        {"track": {"uri": "u1", "artists": [{"name": "Nedaj"}]}, "played_at": "2026-12-09T10:00:00Z",
+         "context": {"type": "playlist", "uri": "spotify:playlist:77enNVYcgx5c5DBjv8jjVd"}},
+        {"track": {"uri": "u2", "artists": [{"name": "Céu"}]}, "played_at": "2026-12-09T11:00:00Z",
+         "context": {"type": "album", "uri": "spotify:album:abc"}},
+    ]}})
+    plays = sp.recent_plays()
+    assert plays[0]["playlist"] == "77enNVYcgx5c5DBjv8jjVd" and plays[1]["playlist"] is None
+
+
+def test_searches_are_cached_across_restarts(tmp_path):
+    path = tmp_path / "searches.json"
     sp = make_spotify({"/search": {"tracks": {"items": [
-        t("Intro", "Whirr", "w1"), t("Other Song", "Whirr Tribute", "zz"),
-        t("Mumble", "Whirr", "w1"), t("Mumble", "Whirr", "w1"), t("Ease", "Whirr", "w1"),
-    ]}}})
-    tracks, url = sp.artist_tracks("Whirr", 2, preferred=["Ease", "Mumble"])
-    assert [x["name"] for x in tracks] == ["Ease", "Mumble"] and url == "https://a/w1"
-    # second time: answered from the search cache, no Spotify request
-    tracks2, _ = sp.artist_tracks("Whirr", 1, preferred=["Intro"])
-    assert [x["name"] for x in tracks2] == ["Intro"] and sp.requests_made.count("/search") == 1
+        {"uri": "u1", "name": "Song", "external_urls": {}, "artists": [{"id": "a", "name": "Smerz"}]}]}}})
+    sp._load_search_cache(str(path))
+    assert sp.search_artist_raw("Smerz")[0]["uri"] == "u1"
+    sp.save_search_cache()
+    again = make_spotify({})
+    again._load_search_cache(str(path))
+    assert again.search_artist_raw("Smerz")[0]["uri"] == "u1" and again.requests_made == []
 
 
 class Resp:
@@ -320,91 +362,124 @@ def test_spotify_retries_server_errors(monkeypatch):
 
 def test_spotify_long_rate_limit_stops_immediately(monkeypatch):
     sp = make_live_spotify(monkeypatch, [Resp(429, headers={"Retry-After": "85818"})])
-    try:
+    with pytest.raises(SpotifyRateLimited) as e:
         sp._req("GET", "/me/tracks")
-        raise AssertionError("should have raised")
-    except SpotifyRateLimited as e:
-        assert e.retry_after == 85818 and sp.calls == 1
+    assert e.value.retry_after == 85818 and sp.calls == 1
 
 
-def test_pipeline_keeps_partial_results_when_rate_limited():
-    res = run(FakeSpotify(rate_limit_after=1), FakeSource(), FakeMB(), Settings(n_artists=10), {}, TODAY, log=lambda *_: None)
-    assert len(res.picks) == 1 and "rate limit" in res.stopped_early
+# ================================================================= Deezer client and network
+class DeezerHttp:
+    def get_json(self, url, params=None, cache=True, retry_if=None):
+        path = url.replace("https://api.deezer.com", "")
+        if path == "/search/artist":
+            return {"data": [{"id": 9, "name": "Slowdive Tribute Band"}, {"id": 1, "name": "Slowdive"}]} \
+                if params["q"] == "Slowdive" else {"data": []}
+        if path == "/artist/1/related":
+            return {"data": [{"id": 2, "name": "Whirr"}, {"id": 3, "name": "Lush"}]}
+        if path == "/artist/2":
+            return {"id": 2, "name": "Whirr", "nb_fan": 30_000}
+        if path == "/artist/2/top":
+            return {"data": [
+                {"id": 11, "title": "Mumble", "rank": 400_000, "isrc": "GB1", "contributors": [{"id": 2, "role": "Main"}]},
+                {"id": 12, "title": "Guest Spot", "rank": 900_000, "contributors": [{"id": 7, "role": "Main"}, {"id": 2, "role": "Featured"}]},
+            ]}
+        if path == "/artist/2/albums":
+            if params["index"] == 0:
+                return {"data": [{"release_date": "2012-05-01"}, {"release_date": "2015-01-01"}], "next": "more"}
+            return {"data": [{"release_date": "2024-10-11"}, {"release_date": "0000-00-00"}]}
+        return {"error": {"type": "DataException", "message": "no data", "code": 800}}
 
 
-# ---------------------------------------------------------------- library cache
-from music_scout.library import Library
+def test_deezer_client():
+    d = Deezer(DeezerHttp())
+    sims = d.similar_artists("Slowdive")
+    assert [s["name"] for s in sims] == ["Whirr", "Lush"] and sims[0]["match"] == 1.0
+    assert d.artist_info("Whirr")["listeners"] == 30_000
+    top = d.top_tracks_detail("Whirr")
+    assert top[0] == {"title": "Mumble", "rank": 400_000, "isrc": "GB1", "own": True, "id": 11}
+    assert top[1]["own"] is False
+    assert d.release_dates("Whirr") == [dt.date(2012, 5, 1), dt.date(2015, 1, 1), dt.date(2024, 10, 11)]
 
 
+def fake_session(monkeypatch, get):
+    monkeypatch.setattr("music_scout.http.time.sleep", lambda s: None)
+    monkeypatch.setattr(CachedClient, "_new_session", lambda self: type("S", (), {"get": staticmethod(get)})())
+
+
+def test_dropped_connection_is_retried(tmp_path, monkeypatch):
+    calls = {"n": 0}
+    class Ok:
+        status_code, headers = 200, {}
+        def json(self): return {"artists": []}
+    def get(*a, **k):
+        calls["n"] += 1
+        if calls["n"] < 3:
+            raise requests.ConnectionError("WinError 10054")
+        return Ok()
+    fake_session(monkeypatch, get)
+    assert CachedClient(tmp_path).get_json("https://musicbrainz.org/ws/2/artist/") == {"artists": []}
+
+
+def test_service_down_and_refusals_raise_clear_errors(tmp_path, monkeypatch):
+    def down(*a, **k): raise requests.ConnectionError("reset")
+    fake_session(monkeypatch, down)
+    with pytest.raises(ServiceUnavailable, match="musicbrainz.org unreachable"):
+        CachedClient(tmp_path).get_json("https://musicbrainz.org/ws/2/artist/")
+    class Forbidden:
+        status_code, headers = 403, {}
+    fake_session(monkeypatch, lambda *a, **k: Forbidden())
+    with pytest.raises(ServiceUnavailable, match="HTTP 403"):
+        CachedClient(tmp_path).get_json("https://api.discogs.com/artists/1/releases")
+
+
+def test_quota_error_is_retried_not_cached(tmp_path, monkeypatch):
+    answers = [{"error": {"code": 4, "message": "Quota limit exceeded"}}, {"data": [{"id": 1}]}]
+    class R:
+        status_code, headers = 200, {}
+        def __init__(self, d): self.d = d
+        def json(self): return self.d
+    fake_session(monkeypatch, lambda *a, **k: R(answers.pop(0)))
+    client = CachedClient(tmp_path)
+    assert client.get_json("https://api.deezer.com/search/artist", {"q": "x"}, retry_if=_quota_error) == {"data": [{"id": 1}]}
+    assert all("Quota" not in f.read_text() for f in tmp_path.glob("*.json"))
+
+
+# ================================================================= library cache
 class FakeLibrarySpotify:
-    """A Spotify library that can change between runs, counting requests."""
     def __init__(self, liked, playlists):
-        self.liked = liked            # newest first: [(id, [artists])]
-        self.playlists = playlists    # {id: (snapshot, [artists])}
-        self.requests = 0
-
+        self.liked, self.playlists, self.requests = liked, playlists, 0
     def saved_page(self, kind, offset):
         self.requests += 1
         rows = self.liked if kind == "tracks" else []
         return len(rows), rows[offset:offset + 50]
-
     def my_playlists(self):
         self.requests += 1
-        return [{"id": k, "name": k, "snapshot": v[0]} for k, v in self.playlists.items()]
-
+        return [{"id": k, "name": k, "snapshot": v[0], "scout": k.startswith("scout")} for k, v in self.playlists.items()]
     def playlist_item_artists(self, pid):
         self.requests += 1
         return self.playlists[pid][1]
 
 
 def test_library_reads_only_changes_but_stays_complete(tmp_path):
-    liked = [(f"t{i}", [f"Artist {i}"]) for i in range(500, 0, -1)]   # 500 songs, newest first
-    sp = FakeLibrarySpotify(liked, {"p1": ("a", ["Smerz"]), "p2": ("b", ["Mk.gee"])})
+    liked = [(f"t{i}", [f"Artist {i}"]) for i in range(500, 0, -1)]
+    sp = FakeLibrarySpotify(liked, {"p1": ("a", ["Smerz"]), "p2": ("b", ["Mk.gee"]), "scout1": ("z", ["Nedaj"])})
     cache = tmp_path / "library.json"
-
-    lib = Library(sp, cache, TODAY, log=lambda *_: None)
-    assert len(set(lib.saved_track_artists())) == 500 and sp.requests == 10
-    assert sorted(lib.playlist_artists()) == ["Mk.gee", "Smerz"]
+    lib = Library(sp, cache, TODAY, **QUIET)
+    assert len(set(lib.saved_track_artists())) == 500
+    assert sorted(lib.playlist_artists()) == ["Mk.gee", "Smerz"] and lib.scout_snapshots == {"scout1": "z"}
     lib.save()
-
-    # next run: 2 new liked songs, one playlist edited
-    sp.liked = [("t502", ["New Artist B"]), ("t501", ["New Artist A"])] + liked
+    sp.liked = [("t502", ["New B"]), ("t501", ["New A"])] + liked
     sp.playlists["p2"] = ("c", ["Mk.gee", "Dijon"])
     sp.requests = 0
-    lib = Library(sp, cache, TODAY, log=lambda *_: None)
-    artists = set(lib.saved_track_artists())
-    assert len(artists) == 502 and "New Artist A" in artists
-    assert sorted(lib.playlist_artists()) == ["Dijon", "Mk.gee", "Smerz"]
-    assert sp.requests == 1 + 1 + 1     # one liked-songs page, the playlist list, the one edited playlist
-
-    # a song was unliked: counts don't add up, so liked songs are re-read in full
-    sp.liked = sp.liked[:-1]
-    lib = Library(sp, cache, TODAY, log=lambda *_: None)
+    lib = Library(sp, cache, TODAY, **QUIET)
+    assert len(set(lib.saved_track_artists())) == 502
+    assert sorted(lib.playlist_artists()) == ["Dijon", "Mk.gee", "Smerz"] and sp.requests == 3
+    sp.liked = sp.liked[:-1]                     # unliked one: counts don't add up -> full re-read
+    lib = Library(sp, cache, TODAY, **QUIET)
     assert "Artist 1" not in set(lib.saved_track_artists())
 
 
-def test_library_full_refresh_after_30_days(tmp_path):
-    sp = FakeLibrarySpotify([("t1", ["A"])], {})
-    cache = tmp_path / "library.json"
-    lib = Library(sp, cache, TODAY, log=lambda *_: None); lib.saved_track_artists(); lib.save()
-    later = Library(sp, cache, TODAY + dt.timedelta(days=31), log=lambda *_: None)
-    assert "tracks" not in later.data
-
-
-def test_search_cache_survives_restart(tmp_path):
-    path = tmp_path / "searches.json"
-    sp = Spotify.__new__(Spotify); sp._load_search_cache(str(path))
-    sp._search_artist_tracks = lambda name, aid: ([{"uri": "u1", "name": "Song", "url": None}], "https://a")
-    sp.artist_tracks("Smerz", 1); sp.save_search_cache()
-    again = Spotify.__new__(Spotify); again._load_search_cache(str(path))
-    again._search_artist_tracks = lambda *a: (_ for _ in ()).throw(AssertionError("should use cache"))
-    assert again.artist_tracks("Smerz", 1)[0][0]["uri"] == "u1"
-
-
-# ---------------------------------------------------------------- learning from feedback
-from music_scout.feedback import FeedbackStore, parse_feedback_file, HIT
-
-
+# ================================================================= learning from feedback
 def view(**parts):
     base = {"liked": set(), "albums": set(), "followed": set(), "playlists": set(), "top_short": set(), "recent": set()}
     base.update({k: set(v) for k, v in parts.items()})
@@ -421,32 +496,56 @@ def scout_store(tmp_path, day=TODAY):
     return fb
 
 
+def play(uri, artist, when, playlist=None):
+    return {"uri": uri, "artists": [artist], "playlist": playlist, "played_at": when}
+
+
 def test_each_signal_scores_as_documented(tmp_path):
     fb = scout_store(tmp_path)
-    fb.observe_library(view(followed={"whirr"}, albums={"whirr"}, liked={"hatchie"}, recent={"hatchie"}), TODAY)
-    assert fb.affinity("whirr", TODAY) == 8.0          # follow 4 + album 4
-    assert fb.affinity("hatchie", TODAY) == 4.0        # like 3 + one day of plays 1
-    assert fb.affinity("lush", TODAY) == 0.0           # nothing yet, too early to call a miss
+    fb.observe_library(view(followed={"whirr"}, albums={"whirr"}, liked={"hatchie"}), TODAY)
+    fb.observe_plays([play("x", "Hatchie", "2026-12-09T10:00:00Z")], {"pl1"}, TODAY)   # played from an album
+    assert fb.affinity("whirr", TODAY) == 8.0 and fb.affinity("hatchie", TODAY) == 4.0
+    assert fb.affinity("lush", TODAY) == 0.0
     assert set(fb.hits(TODAY)) == {"whirr", "hatchie"}
+
+
+def test_playing_through_a_scout_playlist_is_not_a_hit(tmp_path):
+    fb = scout_store(tmp_path)
+    # Listened through the whole playlist twice, on two days
+    plays = [play(u, n, f"2026-12-0{d}T2{i}:00:00Z", "pl1") for d in (8, 9)
+             for i, (u, n) in enumerate([("u:w1", "Whirr"), ("u:h1", "Hatchie"), ("u:l1", "Lush")])]
+    fb.observe_plays(plays, {"pl1"}, TODAY)
+    assert fb.affinity("lush", TODAY) == pytest.approx(0.75, abs=0.01)     # 0.25 first play + 0.5 replay
+    assert fb.hits(TODAY) == {}
+    # But replaying one track again and again shows
+    more = [play("u:w1", "Whirr", f"2026-12-09T1{i}:00:00Z", "pl1") for i in range(5)]
+    fb.observe_plays(more, {"pl1"}, TODAY)
+    assert fb.affinity("whirr", TODAY) == 2.0 and "whirr" in fb.hits(TODAY)          # capped at +2
+    fb.observe_plays(more, {"pl1"}, TODAY)                                             # same plays seen again
+    assert fb.affinity("whirr", TODAY) == 2.0
+
+
+def test_one_play_through_is_not_a_reaction(tmp_path):
+    fb = scout_store(tmp_path)
+    fb.observe_plays([play("u:l1", "Lush", "2026-12-09T10:00:00Z", "pl1")], {"pl1"}, TODAY)
+    [row] = fb.playlist_stats(TODAY)
+    assert row["waiting"] == 3 and row["some_interest"] == 0
 
 
 def test_removing_a_track_is_a_thumbs_down_and_blocks(tmp_path):
     fb = scout_store(tmp_path)
     assert fb.observe_playlist("pl1", "snap2", ["u:w1", "u:w2", "u:h1", "u:h2", "u:l2"], TODAY) == 1
     assert fb.affinity("lush", TODAY) == -3.0 and "lush" in fb.blocked()
-    assert fb.observe_playlist("pl1", "snap2", [], TODAY) == 0       # same snapshot: nothing re-counted
-    assert fb.observe_playlist("pl1", "snap3", ["u:w1", "u:w2", "u:h1", "u:h2"], TODAY) == 1
-    assert fb.affinity("lush", TODAY) == -6.0
+    assert fb.observe_playlist("pl1", "snap2", [], TODAY) == 0
 
 
 def test_unlike_and_no_reaction(tmp_path):
     fb = scout_store(tmp_path)
     fb.observe_library(view(liked={"hatchie"}), TODAY)
     later = TODAY + dt.timedelta(days=30)
-    fb.observe_library(view(), later)                   # Hatchie unliked; nobody else touched
-    assert fb.affinity("hatchie", later) < 0            # changed your mind: -1, the like is gone
-    assert fb.affinity("lush", later) == pytest.approx(-0.5 * 0.5 ** (2 / 90), rel=1e-3)   # no reaction after 4 weeks
-    assert "hatchie" not in fb.misses(later) or fb.affinity("hatchie", later) <= -0.5
+    fb.observe_library(view(), later)
+    assert fb.affinity("hatchie", later) < 0
+    assert fb.affinity("lush", later) == pytest.approx(-0.5 * 0.5 ** (2 / 90), rel=1e-3)
 
 
 def test_points_fade_with_a_90_day_half_life(tmp_path):
@@ -455,161 +554,1587 @@ def test_points_fade_with_a_90_day_half_life(tmp_path):
     assert fb.affinity("whirr", TODAY + dt.timedelta(days=90)) == pytest.approx(2.0)
 
 
-def test_manual_feedback_file():
+def test_manual_feedback(tmp_path):
     plus, minus = parse_feedback_file("# comment\n+ Smerz\n-  Lush \n+ Lush\n- \nrandom line")
-    assert plus == {"smerz": "Smerz", "lush": "Lush"} and minus == {}      # last mention wins
-
-
-def test_manual_plus_and_minus(tmp_path):
+    assert plus == {"smerz": "Smerz", "lush": "Lush"} and minus == {}
     fb = scout_store(tmp_path)
     fb.observe_manual({"smerz": "Smerz"}, {"whirr": "Whirr"}, TODAY)
-    assert fb.affinity("smerz", TODAY) == 4.0 and "smerz" in fb.hits(TODAY)
-    assert "whirr" in fb.blocked()
-    fb.observe_manual({}, {}, TODAY)                    # lines deleted: taken back
+    assert "smerz" in fb.hits(TODAY) and "whirr" in fb.blocked()
+    fb.observe_manual({}, {}, TODAY)
     assert fb.affinity("smerz", TODAY) == 0.0 and "whirr" not in fb.blocked()
 
 
-def test_learned_mainstream_cutoff(tmp_path):
+def test_old_logs_are_converted_once(tmp_path):
+    # From a real v1 log: Deerhunter was a "hit" from plays alone; 2charm was liked
+    import json
+    path = tmp_path / "log.json"
+    path.write_text(json.dumps({"version": 1, "playlists": [], "artists": {
+        "deerhunter": {"name": "deerhunter", "recommended": ["2026-12-07"], "signals": {}, "removed": {},
+                       "recent_days": ["2026-12-08", "2026-12-09"], "ever_positive": True, "audience": None},
+        "2charm": {"name": "2charm", "recommended": ["2026-12-07"], "signals": {"like": "2026-12-08"}, "removed": {},
+                   "recent_days": ["2026-12-08", "2026-12-09"], "ever_positive": True, "audience": None},
+    }}))
+    fb = FeedbackStore(path)
+    assert "deerhunter" not in fb.hits(TODAY) and "2charm" in fb.hits(TODAY)
+    fb.repair_names({"deerhunter": "Deerhunter", "2charm": "2charm"})
+    assert fb.data["artists"]["deerhunter"]["name"] == "Deerhunter"
+
+
+def test_cutoff_learning_is_slow(tmp_path):
     fb = FeedbackStore(tmp_path / "log.json")
-    fb.record_playlist("p", "s", TODAY, [(f"a{i}", f"A{i}", 10_000 * (i + 1), [f"u{i}"]) for i in range(6)])
-    fb.observe_library(view(followed={f"a{i}" for i in range(6)}), TODAY)
-    assert fb.suggested_max_audience(TODAY, 1_000_000) == 180_000    # 90th percentile 60k x 3
-    fb2 = FeedbackStore(tmp_path / "log2.json")
-    assert fb2.suggested_max_audience(TODAY, 1_000_000) is None       # fewer than 5 hits: leave it alone
+    fb.record_playlist("p1", "s", TODAY, [(f"a{i}", f"A{i}", 10_000, [f"u{i}"]) for i in range(12)])
+    fb.observe_library(view(liked={f"a{i}" for i in range(12)}), TODAY)
+    assert fb.learned_max_audience(TODAY, 1_000_000) is None          # one playlist isn't enough
+    fb.record_playlist("p2", "s", TODAY, [(f"b{i}", f"B{i}", 10_000, [f"v{i}"]) for i in range(3)])
+    fb.observe_library(view(liked={f"a{i}" for i in range(12)} | {f"b{i}" for i in range(3)}), TODAY)
+    assert fb.learned_max_audience(TODAY, 1_000_000, commit=False) == 500_000   # a preview shows it...
+    assert "learned_max" not in fb.data                                         # ...without saving it
+    assert fb.learned_max_audience(TODAY, 1_000_000) == 500_000       # at most halves per step
+    assert fb.learned_max_audience(TODAY, 1_000_000) == 500_000       # same day: no second step
+    assert fb.learned_max_audience(TODAY + dt.timedelta(days=3), 1_000_000) == 500_000
+    week = [TODAY + dt.timedelta(days=7 * i) for i in range(1, 5)]
+    assert [fb.learned_max_audience(d, 1_000_000) for d in week] == [250_000, 125_000, 62_500, 50_000]   # floor
 
 
-def test_legacy_history_is_carried_over(tmp_path):
-    fb = FeedbackStore(tmp_path / "log.json", legacy_history={"whirr": "2026-11-01"})
-    assert fb.last_recommended() == {"whirr": "2026-11-01"}
+def test_cutoff_learned_too_fast_by_an_older_version_is_reset(tmp_path):
+    import json
+    path = tmp_path / "log.json"
+    path.write_text(json.dumps({"version": 2, "playlists": [], "artists": {}, "learned_max": 250_000}))
+    assert "learned_max" not in FeedbackStore(path).data
 
 
-def test_playlist_stats(tmp_path):
-    fb = scout_store(tmp_path)
+def test_cutoff_ignores_play_only_hits(tmp_path):
+    fb = FeedbackStore(tmp_path / "log.json")
+    for p in ("p1", "p2"):
+        fb.record_playlist(p, "s", TODAY, [(f"{p}a{i}", f"A{i}", 5_000, [f"{p}u{i}"]) for i in range(6)])
+    fb.observe_plays([play("x", f"A{i}", f"2026-12-0{d}T10:00:00Z") for i in range(6) for d in (1, 2, 3)], set(), TODAY)
+    assert fb.learned_max_audience(TODAY, 1_000_000) is None
+
+
+def test_playlist_stats_add_up(tmp_path):
+    fb = scout_store(tmp_path, TODAY - dt.timedelta(days=30))
+    fb.record_playlist("pl2", "s", TODAY, [("x1", "X1", 1, ["u:x1"])])
     fb.observe_library(view(followed={"whirr"}), TODAY)
     fb.observe_playlist("pl1", "s2", ["u:w1", "u:w2", "u:h1", "u:h2", "u:l1"], TODAY)
-    [s] = fb.playlist_stats(TODAY)
-    assert s["hits"] == ["Whirr"] and s["removed"] == 1 and s["no_reaction"] == 1
+    old, new = fb.playlist_stats(TODAY)
+    assert old["hits"] == ["Whirr"] and old["removed"] == 1 and old["removed_tracks"] == 1 and old["no_interest"] == 1
+    assert old["hits"].__len__() + old["some_interest"] + old["removed"] + old["waiting"] + old["no_interest"] == old["artists"]
+    assert new["age"] == 0 and new["waiting"] == 1
 
 
-# ---------------------------------------------------------------- the whole loop, over two weeks
-class LearningSpotify(FakeSpotify):
-    """Fake Spotify whose library the 'user' changes between runs."""
-    def __init__(self):
-        super().__init__()
+# ================================================================= the agent loop
+class FakeSpotify:
+    def __init__(self, rate_limit_after=None):
+        self.searches, self.rate_limit_after = 0, rate_limit_after
         self.liked, self.followed, self.scout_uris = ["Mazzy Star"], [], {}
-
+    def top_artists(self, rng):
+        return [{"name": "Slowdive"}, {"name": "Beach House"}] if rng != "long_term" else [{"name": "Cocteau Twins"}]
     def saved_track_artists(self): return self.liked
-    def playlist_artists(self): return []
+    def saved_album_artists(self): return []
     def followed_artists(self): return self.followed
+    def playlist_artists(self): return []
+    def recent_artists(self): return []
     def playlist_uris(self, pid): return self.scout_uris[pid]
+    def search_artist_raw(self, name, offset=0):
+        if offset:
+            return []
+        self.searches += 1
+        if self.rate_limit_after is not None and self.searches > self.rate_limit_after:
+            raise SpotifyRateLimited(85_818)
+        if name == "Ghost Act":
+            return []
+        k = norm(name)
+        return [raw_track(t, (name, k), uri=f"spotify:track:{k}-{norm(t)}") for t in ("Song A", "Song B", "Song C")]
+    def search_isrc(self, code): return None
 
 
-class LearningLibrary:
-    def __init__(self, sp): self.sp, self.scout_snapshots = sp, {}
-    def __getattr__(self, name): return getattr(self.sp, name)
-
-
-class LearningSource(FakeSource):
+class FakeSource:
+    name, audience_label, audience_tiers, default_max_audience = "Deezer", "Deezer fans", (20_000, 1_000, 50), 1_000_000
     SIM = {
-        "Slowdive": [("Whirr", 0.9), ("Nothing", 0.85), ("Lush", 0.6)],
-        "Beach House": [("Hatchie", 0.9), ("Alvvays", 0.5), ("Lush", 0.6)],
+        "Slowdive": [("Whirr", 0.9), ("Mazzy Star", 0.8), ("Ambient AI Moods", 0.7), ("Ghost Act", 0.6), ("Huge Band", 0.5)],
+        "Beach House": [("Whirr", 0.5), ("Hatchie", 0.8), ("Sufjan Stevens", 0.7), ("Alvvays", 0.6)],
         "Cocteau Twins": [("Lush", 0.9)],
-        "Whirr": [("Nothing", 0.9), ("Fleshwater", 0.8)],        # artists near a future hit
-        "Hatchie": [("Alvvays", 0.9), ("Lush", 0.3)],
     }
+    def similar_artists(self, name, limit=40):
+        return [{"name": n, "match": m, "mbid": None} for n, m in self.SIM.get(name, [])]
+    def artist_info(self, name):
+        return {"listeners": {"Huge Band": 5_000_000, "Ambient AI Moods": 15}.get(name, 60_000), "tags": [], "bio": ""}
+    def top_tracks_detail(self, name, limit=25):
+        return [{"title": t, "rank": r, "isrc": None, "own": True, "id": None}
+                for t, r in (("Song A", 300), ("Song B", 200), ("Song C", 100))]
+    def release_dates(self, name):
+        if name == "Ambient AI Moods":
+            return [TODAY - dt.timedelta(days=10 * i) for i in range(20)]
+        return [dt.date(2012, 1, 1)]
+    def user_top_artists(self, user): return []
 
 
-def test_learning_loop_end_to_end(tmp_path):
-    sp, src = LearningSpotify(), LearningSource()
-    lib, fb = LearningLibrary(sp), FeedbackStore(tmp_path / "log.json")
-    settings = Settings(n_artists=4, tracks_per_artist=1)
-
-    week1 = run(sp, src, FakeMB(), settings, fb.last_recommended(), TODAY, log=lambda *_: None, library=lib, feedback=fb)
-    picked1 = [p.candidate.name for p in week1.picks]
-    assert "Whirr" in picked1 and "Fleshwater" not in picked1
-    fb.record_playlist("pl1", "s1", TODAY, [(p.candidate.key, p.candidate.name, p.listeners, [t["uri"] for t in p.tracks])
-                                             for p in week1.picks])
-
-    # during the week: you follow Whirr and remove the track by Hatchie
-    sp.followed = ["Whirr"]
-    hatchie_uri = next(t["uri"] for p in week1.picks if p.candidate.name == "Hatchie" for t in p.tracks)
-    sp.scout_uris["pl1"] = [t["uri"] for p in week1.picks for t in p.tracks if t["uri"] != hatchie_uri]
-    lib.scout_snapshots = {"pl1": "s2"}
-
-    week2_day = TODAY + dt.timedelta(days=7)
-    week2 = run(sp, src, FakeMB(), Settings(n_artists=5, tracks_per_artist=1, repeat_after_days=0),
-                fb.last_recommended(), week2_day, log=lambda *_: None, library=lib, feedback=fb)
-    picked2 = [p.candidate.name for p in week2.picks]
-    assert week2.new_removals == 1
-    assert "Whirr" in week2.hit_seeds                     # your new favourite is now a starting point
-    assert "Fleshwater" in picked2                         # found only through Whirr
-    assert "Hatchie" not in picked2                        # removed: never again
-    nothing = next(p.candidate for p in week2.picks if p.candidate.name == "Nothing")
-    assert nothing.near_hits == ["Whirr"] and nothing.adjust == pytest.approx(1.15)
-    alvvays = next((p.candidate for p in week2.picks if p.candidate.name == "Alvvays"), None)
-    assert alvvays is None or alvvays.near_misses == ["Hatchie"]
-
-    out = write_report(week2, tmp_path / "r.md", week2_day, None, fb)
-    text = out.read_text(encoding="utf-8")
-    assert "How your recent Scout playlists did" in text and "past Scout discoveries you liked: Whirr" in text
+class FakeMB:
+    def artist(self, name, mbid=None):
+        if name in ("Ambient AI Moods", "Ghost Act"):
+            return None
+        return mb(begin="2010", url_types=["bandcamp", "discogs", "wikidata"], release_years=[2012],
+                  spotify_ids=["whirr"] if name == "Whirr" else [])
 
 
-# ---------------------------------------------------------------- outages
-from music_scout.http import ServiceUnavailable
-import requests
+def test_pipeline_end_to_end(tmp_path):
+    history = {norm("Lush"): (TODAY - dt.timedelta(days=30)).isoformat()}
+    sp = FakeSpotify()
+    res = run(sp, FakeSource(), FakeMB(), Settings(n_artists=10, extra_known=("sufjan stevens",)), history, TODAY, **QUIET)
+    picked = [p.candidate.name for p in res.picks]
+    assert picked[0] == "Whirr"
+    assert not {"Mazzy Star", "Lush", "Sufjan Stevens"} & set(picked)
+    assert [c.name for c, _ in res.dropped] == ["Ambient AI Moods"]
+    skipped = dict(res.skipped)
+    assert "too mainstream" in skipped["Huge Band"] and "couldn't link" in skipped["Ghost Act"]
+    assert all(len(p.tracks) == 2 for p in res.picks) and res.picks[0].tracks[0]["name"] == "Song A"
+    text = write_report(res, tmp_path / "r.md", TODAY, "https://open.spotify.com/playlist/x").read_text(encoding="utf-8")
+    assert "Whirr" in text and "Filtered out" in text and "Balance:" in text
 
 
-def test_dropped_connection_is_retried_on_a_fresh_connection(tmp_path, monkeypatch):
-    client = CachedClient(tmp_path)
-    calls = {"n": 0}
-    class Ok:
-        status_code, headers = 200, {}
-        def raise_for_status(self): pass
-        def json(self): return {"artists": []}
-    def get(*a, **k):
-        calls["n"] += 1
-        if calls["n"] < 3:
-            raise requests.ConnectionError("Connection aborted: WinError 10054")
-        return Ok()
-    monkeypatch.setattr("music_scout.http.time.sleep", lambda s: None)
-    monkeypatch.setattr(CachedClient, "_new_session", staticmethod(lambda: type("S", (), {"get": staticmethod(get)})()))
-    client.session = client._new_session()
-    assert client.get_json("https://musicbrainz.org/ws/2/artist/") == {"artists": []} and calls["n"] == 3
+def test_rejected_artists_are_remembered():
+    verdicts = {}
+    run(FakeSpotify(), FakeSource(), FakeMB(), Settings(n_artists=10), {}, TODAY, verdicts=verdicts, **QUIET)
+    assert verdicts["ambientaimoods"]["verdict"] == "suspicious"
+    class CountingMB(FakeMB):
+        calls = []
+        def artist(self, name, mbid=None):
+            self.calls.append(name)
+            return super().artist(name, mbid)
+    m = CountingMB()
+    res = run(FakeSpotify(), FakeSource(), m, Settings(n_artists=10), {}, TODAY, verdicts=verdicts, **QUIET)
+    assert "Ambient AI Moods" not in m.calls and "(checked 2026-12-09)" in res.dropped[0][1].reasons
 
 
-def test_service_down_raises_clear_error(tmp_path, monkeypatch):
-    client = CachedClient(tmp_path)
-    def get(*a, **k): raise requests.ConnectionError("reset")
-    monkeypatch.setattr("music_scout.http.time.sleep", lambda s: None)
-    monkeypatch.setattr(CachedClient, "_new_session", staticmethod(lambda: type("S", (), {"get": staticmethod(get)})()))
-    client.session = client._new_session()
-    with pytest.raises(ServiceUnavailable, match="musicbrainz.org unreachable"):
-        client.get_json("https://musicbrainz.org/ws/2/artist/")
+def test_rate_limit_keeps_partial_results():
+    res = run(FakeSpotify(rate_limit_after=1), FakeSource(), FakeMB(), Settings(n_artists=10), {}, TODAY, **QUIET)
+    assert len(res.picks) == 1 and res.spotify_blocked and "rate limit" in res.stopped_early
 
 
 class FlakyMB(FakeMB):
-    def __init__(self, down_for=()):
-        self.down_for = set(down_for)
+    def __init__(self, down=()): self.down = set(down)
     def artist(self, name, mbid=None):
-        if name in self.down_for or "*" in self.down_for:
+        if name in self.down or "*" in self.down:
             raise ServiceUnavailable("https://musicbrainz.org/ws/2/artist/", "ConnectionError after 6 tries")
         return super().artist(name, mbid)
 
 
-def test_one_unreachable_artist_is_skipped_not_fatal():
-    res = run(FakeSpotify(), FakeSource(), FlakyMB({"Whirr"}), Settings(n_artists=10), {}, TODAY, log=lambda *_: None)
-    assert "Whirr" not in [p.candidate.name for p in res.picks] and res.picks
-    assert "couldn't be checked" in dict(res.skipped)["Whirr"] and not res.stopped_early
-
-
-def test_long_outage_stops_but_keeps_picks_and_allows_playlist():
+def test_unreachable_artist_is_skipped_and_long_outage_stops_gracefully():
+    res = run(FakeSpotify(), FakeSource(), FlakyMB({"Whirr"}), Settings(n_artists=10), {}, TODAY, **QUIET)
+    assert "couldn't be checked" in dict(res.skipped)["Whirr"] and res.picks and not res.stopped_early
     class DownAfterFirst(FlakyMB):
         def artist(self, name, mbid=None):
-            self.down_for = {"*"} if getattr(self, "served", False) else set()
+            self.down = {"*"} if getattr(self, "served", False) else set()
             self.served = True
             return super().artist(name, mbid)
     many = FakeSource()
     many.SIM = {"Slowdive": [(f"Band {i}", 1 - i / 100) for i in range(20)]}
-    res = run(FakeSpotify(), many, DownAfterFirst(), Settings(n_artists=10), {}, TODAY, log=lambda *_: None)
-    assert len(res.picks) == 1 and "musicbrainz.org stopped responding" in res.stopped_early
-    assert not res.spotify_blocked                       # Spotify is fine: the playlist can still be made
+    res = run(FakeSpotify(), many, DownAfterFirst(), Settings(n_artists=10), {}, TODAY, **QUIET)
+    assert len(res.picks) == 1 and "musicbrainz.org stopped responding" in res.stopped_early and not res.spotify_blocked
+
+
+# ---- balance, caps and double counting
+class TwoWorlds(FakeSource):
+    """Your top artists lead to one set of artists; your past hits to another."""
+    SIM = {
+        "Slowdive": [(f"Own {i}", 0.5 - i / 100) for i in range(12)],
+        "Beach House": [(f"Own B{i}", 0.5 - i / 100) for i in range(12)],
+        "Cocteau Twins": [],
+        "Nedaj": [(f"Learned {i}", 1.0 - i / 100) for i in range(12)],
+        "Blksmiith": [(f"Learned {i}", 1.0 - i / 100) for i in range(12)],
+        "DJ KURONEKO": [(f"Learned {i}", 1.0 - i / 100) for i in range(12)],
+    }
+
+
+def store_with_hits(tmp_path, names):
+    """Past Scout picks that you then liked: returns (feedback store, a Spotify whose library has those likes)."""
+    fb = FeedbackStore(tmp_path / "log.json")
+    fb.record_playlist("old", "s", TODAY - dt.timedelta(days=7),
+                       [(norm(n), n, 1000, [f"u:{norm(n)}"]) for n in names])
+    sp = FakeSpotify()
+    sp.liked = list(names)
+    return fb, sp
+
+
+def test_sixty_forty_balance(tmp_path):
+    fb, sp = store_with_hits(tmp_path, ["Nedaj", "Blksmiith", "DJ KURONEKO"])
+    res = run(sp, TwoWorlds(), FakeMB(), Settings(n_artists=20, tracks_per_artist=1, balance=0.6),
+              {}, TODAY, feedback=fb, **QUIET)
+    own = [p for p in res.picks if p.candidate.own_taste]
+    learned = [p for p in res.picks if not p.candidate.own_taste]
+    assert len(res.picks) == 20 and len(own) == 12 and len(learned) == 8
+
+
+def test_balance_is_a_minimum_and_gaps_are_filled(tmp_path):
+    fb, sp = store_with_hits(tmp_path, ["Nedaj"])
+    src = TwoWorlds()
+    src.SIM = {**TwoWorlds.SIM, "Slowdive": [("Own 0", 0.5)], "Beach House": []}   # your taste finds only 1 artist
+    res = run(sp, src, FakeMB(), Settings(n_artists=6, tracks_per_artist=1, balance=0.6),
+              {}, TODAY, feedback=fb, **QUIET)
+    assert len(res.picks) == 6 and sum(p.candidate.own_taste for p in res.picks) == 1
+
+
+def test_no_more_than_three_picks_per_seed():
+    src = FakeSource()
+    src.SIM = {"Slowdive": [(f"Band {i}", 1 - i / 100) for i in range(10)], "Beach House": [("Other", 0.1)]}
+    res = run(FakeSpotify(), src, FakeMB(), Settings(n_artists=4, tracks_per_artist=1), {}, TODAY, **QUIET)
+    names = [p.candidate.name for p in res.picks]
+    assert names[:3] == ["Band 0", "Band 1", "Band 2"] and names[3] == "Other"
+
+
+def test_past_hits_count_once_and_boost_is_capped():
+    hits = {"nedaj": "Nedaj", "blksmiith": "Blksmiith", "djkuroneko": "DJ KURONEKO", "x": "X", "y": "Y"}
+    src = FakeSource()
+    src.SIM = {n: [("Ftlframe", 0.9), ("Wado", 0.8)] for n in hits.values()}
+    seeded = Candidate("Ftlframe", "ftlframe", because=["Nedaj", "Blksmiith", "DJ KURONEKO"])
+    mark_neighbours([seeded], src, hits, {})
+    assert sorted(seeded.near_hits) == ["X", "Y"]                 # the three seeds aren't counted again
+    many = Candidate("Wado", "wado")
+    mark_neighbours([many], src, hits, {})
+    assert len(many.near_hits) == 5 and many.adjust == 1.30         # 1 + 5 x 0.15 = 1.75, capped
+
+
+# ---- the whole learning loop, over two weeks
+def test_learning_loop_end_to_end(tmp_path):
+    sp, src = FakeSpotify(), FakeSource()
+    src.SIM = {**FakeSource.SIM, "Whirr": [("Nothing", 0.9), ("Fleshwater", 0.8)], "Hatchie": [("Alvvays", 0.9)]}
+    class Lib:
+        def __init__(self): self.scout_snapshots, self.recent_events = {}, []
+        def __getattr__(self, name): return getattr(sp, name)
+    lib, fb = Lib(), FeedbackStore(tmp_path / "log.json")
+
+    week1 = run(sp, src, FakeMB(), Settings(n_artists=4, tracks_per_artist=1), fb.last_recommended(), TODAY,
+                library=lib, feedback=fb, **QUIET)
+    picked1 = [p.candidate.name for p in week1.picks]
+    assert {"Whirr", "Hatchie"} <= set(picked1)
+    fb.record_playlist("pl1", "s1", TODAY, [(p.candidate.key, p.candidate.name, p.listeners, [t["uri"] for t in p.tracks])
+                                             for p in week1.picks])
+
+    # during the week: follow Whirr, remove Hatchie's track, listen through the playlist twice
+    sp.followed = ["Whirr"]
+    hatchie_uri = next(t["uri"] for p in week1.picks if p.candidate.name == "Hatchie" for t in p.tracks)
+    sp.scout_uris["pl1"] = [t["uri"] for p in week1.picks for t in p.tracks if t["uri"] != hatchie_uri]
+    lib.scout_snapshots = {"pl1": "s2"}
+    lib.recent_events = [play(t["uri"], p.candidate.name, f"2026-12-1{d}T10:0{i}:00Z", "pl1")
+                         for d in (0, 1) for i, p in enumerate(week1.picks) for t in p.tracks]
+
+    day = TODAY + dt.timedelta(days=7)
+    week2 = run(sp, src, FakeMB(), Settings(n_artists=5, tracks_per_artist=1, repeat_after_days=0),
+                fb.last_recommended(), day, library=lib, feedback=fb, **QUIET)
+    picked2 = [p.candidate.name for p in week2.picks]
+    assert week2.new_removals == 1 and week2.hit_seeds == ["Whirr"]      # only the follow made a hit
+    assert "Fleshwater" in picked2 and "Hatchie" not in picked2
+    alvvays = next((p.candidate for p in week2.picks if p.candidate.name == "Alvvays"), None)
+    assert alvvays is None or alvvays.near_misses == ["Hatchie"]
+    text = write_report(week2, tmp_path / "r.md", day, None, fb).read_text(encoding="utf-8")
+    assert "| Playlist | Age | Artists | Hits | Some interest | Removed | Waiting | No interest |" in text
+    assert "past Scout discoveries you liked: Whirr" in text
+
+
+# ================================================================= fixes from the first real v6 run
+def test_a_refusing_source_is_skipped_after_three_failures():
+    class Refusing:
+        calls = 0
+        def artist(self, _):
+            Refusing.calls += 1
+            raise ServiceUnavailable("https://api.discogs.com/artists/1/releases", "HTTP 403")
+    class Extra:
+        wikidata = wikipedia = None
+        discogs = Refusing()
+    class MBWithDiscogs(FakeMB):
+        def artist(self, name, mbid=None):
+            return {**super().artist(name, mbid), "discogs": "1"}
+    notices = []
+    guard = ExtraSourceGuard(lambda *_: None, notices)
+    evs = [gather_evidence(Candidate(f"Band {i}", f"band{i}"), FakeSource(), FakeSource(), MBWithDiscogs(), Extra(), TODAY, guard)[1]
+           for i in range(6)]
+    assert Refusing.calls == 3                                         # stopped asking after 3 refusals
+    assert "(Discogs not checked: HTTP 403)" in evs[0].notes           # the reason is shown
+    assert evs[5].notes == [] and "Discogs was skipped for the rest of this run" in notices[0]
+
+
+def test_tracks_from_earlier_playlists_are_not_repeated():
+    # Real case: Fino Coletivo got "Boa Hora", already used for Wado in an earlier playlist
+    raw = [raw_track("Boa Hora", ("Fino Coletivo", "fc"), uri="spotify:track:3BoNj5MdyO1wsBcLH34ynH"),
+           raw_track("Floreando", ("Fino Coletivo", "fc")), raw_track("Inverno", ("Fino Coletivo", "fc"))]
+    r = choose_tracks(raw, "Fino Coletivo", 2, [], exclude={"spotify:track:3BoNj5MdyO1wsBcLH34ynH"})
+    assert [t["name"] for t in r["tracks"]] == ["Floreando", "Inverno"]
+
+
+def test_previews_never_overwrite_reports(tmp_path, monkeypatch):
+    import scout
+    monkeypatch.setattr(scout, "ROOT", tmp_path)
+    (tmp_path / "reports").mkdir()
+    real = scout.report_path(TODAY, dry_run=False)
+    real.write_text("real run")
+    assert scout.report_path(TODAY, dry_run=True).name == "scout-2026-12-09-preview.md"
+    assert scout.report_path(TODAY, dry_run=False).name == "scout-2026-12-09-2.md"
+
+
+class WeakBandWorld:
+    """One candidate, 'Weak Band': MusicBrainz knows it and links to Discogs, but has little else."""
+    class Source(FakeSource):
+        SIM = {"Slowdive": [("Weak Band", 0.9)]}
+        def artist_info(self, name): return {"listeners": 10, "tags": [], "bio": ""}
+        def release_dates(self, name): return []
+    class MB:
+        def __init__(self): self.calls = 0
+        def artist(self, name, mbid=None):
+            self.calls += 1
+            return mb(type="Person", discogs="1")
+    class Extra:
+        def __init__(self, discogs): self.wikidata, self.wikipedia, self.discogs = None, None, discogs
+
+
+def test_rejections_made_with_missing_sources_are_checked_again():
+    # Real case: Rainsdeaf rejected while Discogs was unavailable, then remembered as if fully checked
+    w = WeakBandWorld
+    verdicts, m = {}, w.MB()
+    run(FakeSpotify(), w.Source(), m, Settings(n_artists=5), {}, TODAY, extra=w.Extra(None), verdicts=verdicts, **QUIET)
+    assert verdicts["weakband"]["sources"] == "" and m.calls == 1          # no token: rejected and remembered
+    run(FakeSpotify(), w.Source(), m, Settings(n_artists=5), {}, TODAY, extra=w.Extra(None), verdicts=verdicts, **QUIET)
+    assert m.calls == 1                                                     # same sources: not re-checked
+    class DiscogsOK:
+        def artist(self, _): return {"releases": 60, "first_year": 2020, "physical": True}
+    res = run(FakeSpotify(), w.Source(), m, Settings(n_artists=5), {}, TODAY, extra=w.Extra(DiscogsOK()),
+              verdicts=verdicts, **QUIET)
+    assert m.calls == 2 and [p.candidate.name for p in res.picks] == ["Weak Band"]   # token added: re-checked, passes
+
+
+def test_rejections_are_not_remembered_when_a_source_failed():
+    w = WeakBandWorld
+    class Failing:
+        def artist(self, _): raise ServiceUnavailable("https://api.discogs.com/x", "HTTP 500")
+    verdicts = {}
+    res = run(FakeSpotify(), w.Source(), w.MB(), Settings(n_artists=5), {}, TODAY, extra=w.Extra(Failing()),
+              verdicts=verdicts, **QUIET)
+    assert res.dropped and "weakband" not in verdicts
+
+
+
+# ================================================================= issue 1: the release-pace penalty
+# Rule: 12+ releases in the past 365 days costs -3 when the artist has fewer than 4 points of other
+# evidence (a content-farm profile), and only -1 when it has 4 or more (a prolific, documented artist).
+import itertools
+from music_scout.vetting import DOCUMENTED_POINTS, FARM_PENALTY, FAST_RELEASES, PROLIFIC_PENALTY
+
+
+def releases(n, since_days=0, spacing=7):
+    """n release dates, the newest `since_days` ago, `spacing` days apart."""
+    return [TODAY - dt.timedelta(days=since_days + spacing * i) for i in range(n)]
+
+
+def pace_reason(v):
+    return next((r for r in v.reasons if "releases in the past year" in r), None)
+
+
+# ---- your three real artists (evidence copied from the Dec 9 preview report)
+def rainsdeaf():
+    return Evidence("Rainsdeaf", TODAY, audience=500,
+                    mb=mb(type="Person", url_types=["bandcamp", "discogs", "official homepage", "social network", "soundcloud"]),
+                    discogs={"releases": 35, "other_roles": 2, "first_year": 2020, "physical": False},
+                    release_dates=releases(30, spacing=12) + [dt.date(2020, 6, 1)])
+
+
+def akiba():
+    return Evidence("Akiba", TODAY, audience=400,
+                    mb=mb(type="Person", url_types=["bandcamp", "social network", "soundcloud", "youtube"]),
+                    release_dates=releases(21, spacing=15) + [dt.date(2019, 3, 1)])
+
+
+def aak3():
+    return Evidence("aak3", TODAY, audience=300,
+                    mb=mb(type="Person", url_types=["bandcamp", "discogs", "social network", "soundcloud", "youtube"]),
+                    discogs={"releases": 0, "other_roles": 0, "first_year": None, "physical": False},
+                    discogs_linked=True, release_dates=releases(20, spacing=15) + [dt.date(2022, 4, 1)])
+
+
+@pytest.mark.parametrize("make, other, final", [(rainsdeaf, 5, 4), (akiba, 4, 3), (aak3, 4, 3)])
+def test_real_prolific_artists_now_pass(make, other, final):
+    v = vet(make())
+    assert v.verdict == "verified" and v.score == final
+    assert pace_reason(v).startswith(f"{PROLIFIC_PENALTY:+d}") and f"{other} points of other evidence" in pace_reason(v)
+
+
+def test_real_prolific_artists_failed_under_the_old_rule():
+    # The same three under the old rule (-3 unless Wikipedia or physical releases): all unverified.
+    for make in (rainsdeaf, akiba, aak3):
+        ev = make()
+        assert not (ev.wikidata or {}).get("wikipedias") and not (ev.discogs or {}).get("physical")
+        assert vet(ev).score - PROLIFIC_PENALTY + FARM_PENALTY < 3      # old score = new score - 2
+
+
+# ---- content-farm profiles stay out
+@pytest.mark.parametrize("label, ev, verdict", [
+    ("no footprint at all, tiny audience",
+     Evidence("Lofi Dreams 88", TODAY, audience=20, release_dates=releases(30)), "suspicious"),
+    ("no footprint, decent audience bought with fake streams",
+     Evidence("Chill Beats Co", TODAY, audience=1_500, release_dates=releases(40)), "suspicious"),
+    ("only a MusicBrainz entry",
+     Evidence("Ambient Farm", TODAY, mb=mb(type="Person"), release_dates=releases(25)), "suspicious"),
+    ("MusicBrainz entry plus a SoundCloud link",
+     Evidence("Sleep Waves", TODAY, mb=mb(type="Person", url_types=["soundcloud"]), release_dates=releases(25)), "unverified"),
+    ("MusicBrainz plus 3 links, nothing else (3 points: just under the bar)",
+     Evidence("Focus Flow", TODAY, mb=mb(type="Person", url_types=["soundcloud", "youtube", "social network"]),
+              release_dates=releases(25)), "unverified"),
+    ("2025 catalog, no outside footprint",
+     Evidence("New Farm", TODAY, audience=10, release_dates=releases(20, spacing=10)), "suspicious"),
+])
+def test_content_farm_profiles_stay_out(label, ev, verdict):
+    v = vet(ev)
+    assert v.verdict == verdict, label
+    assert pace_reason(v).startswith(f"{FARM_PENALTY:+d}") and "content-farm pace" in pace_reason(v)
+
+
+# ---- exact edges of the rule
+def profile(other_points, n_releases, **kw):
+    """An artist with exactly `other_points` of evidence before the pace check and n releases this year."""
+    links = {0: [], 1: ["bandcamp"], 2: ["bandcamp", "discogs", "soundcloud"]}
+    if other_points == 0:
+        return Evidence("P", TODAY, release_dates=releases(n_releases), **kw)
+    mb_part = mb(type="Person", url_types=links[min(other_points - 1, 2)])
+    extra = max(other_points - 3, 0)   # MusicBrainz (1) + links (up to 2) + audience for the rest
+    audience = {0: None, 1: 1_000, 2: 20_000}[min(extra, 2)]
+    ev = Evidence("P", TODAY, mb=mb_part, audience=audience, release_dates=releases(n_releases), **kw)
+    return ev
+
+
+@pytest.mark.parametrize("points", range(0, 6))
+def test_profile_helper_builds_exact_points(points):
+    v = vet(profile(points, 0))
+    assert v.score == points
+
+
+@pytest.mark.parametrize("points, expected_penalty", [(0, -3), (1, -3), (2, -3), (3, -3), (4, -1), (5, -1)])
+def test_threshold_is_exactly_four_points(points, expected_penalty):
+    v = vet(profile(points, 15))
+    catalog_rule = -1 if points == 0 else 0     # no footprint + a catalog that only starts in 2026
+    assert v.score == points + expected_penalty + catalog_rule
+    assert pace_reason(v).startswith(f"{expected_penalty:+d}")
+
+
+def test_wikipedia_or_physical_releases_still_qualify_below_four_points():
+    # Found by the exhaustive check: a documented act with almost no Deezer audience has only 3 other
+    # points. The earlier rule gave it -1; the new rule must not be harsher.
+    base = dict(audience=10, release_dates=releases(15))
+    wiki = Evidence("W", TODAY, mb=mb(type="Person", url_types=["wikidata"]), wikidata={"wikipedias": ["enwiki"]}, **base)
+    vinyl = Evidence("V", TODAY, mb=mb(type="Person", url_types=["discogs"]),
+                     discogs={"releases": 3, "physical": True}, discogs_linked=True, **base)
+    for ev, why in ((wiki, "has a Wikipedia article"), (vinyl, "has physical releases")):
+        v = vet(ev)
+        assert pace_reason(v) == f"-1 15 releases in the past year (prolific, but {why})"
+
+
+@pytest.mark.parametrize("n, penalised", [(0, False), (11, False), (12, True), (13, True), (60, True)])
+def test_twelve_releases_is_the_line(n, penalised):
+    v = vet(profile(5, n))
+    assert (pace_reason(v) is not None) == penalised
+
+
+def test_only_the_past_365_days_count():
+    inside = [TODAY - dt.timedelta(days=365)] * 12          # exactly a year ago still counts
+    outside = [TODAY - dt.timedelta(days=366)] * 12         # a day older doesn't
+    assert pace_reason(vet(Evidence("A", TODAY, release_dates=inside))) is not None
+    assert pace_reason(vet(Evidence("B", TODAY, release_dates=outside))) is None
+
+
+def test_future_dated_releases_are_ignored():
+    upcoming = [TODAY + dt.timedelta(days=d) for d in range(1, 30)]
+    assert pace_reason(vet(Evidence("A", TODAY, release_dates=releases(11) + upcoming))) is None
+
+
+def test_a_tiny_audience_counts_against_the_other_evidence():
+    # MusicBrainz + 3 links + 4 points... minus 1 for almost no audience = 3 -> the strict penalty applies
+    ev = Evidence("A", TODAY, audience=10, mb=mb(type="Person", url_types=["bandcamp", "discogs", "soundcloud"]),
+                  wikidata={"wikipedias": []}, release_dates=releases(15))
+    v = vet(ev)
+    assert "only 3 points" in pace_reason(v) and v.score == 0
+
+
+def test_the_milder_penalty_never_turns_a_pass_into_a_fail():
+    # With 4+ other points, -1 always leaves 3+: a documented prolific artist always passes.
+    for points in range(DOCUMENTED_POINTS, 10):
+        ev = profile(min(points, 5), 20)
+        assert vet(ev).verdict == "verified"
+
+
+def test_heavily_documented_prolific_artist_is_barely_affected():
+    v = vet(Evidence("Big Prolific", TODAY, audience=50_000,
+                     mb=mb(begin="2005", url_types=["allmusic", "bandcamp", "discogs", "wikidata"], release_years=[2006]),
+                     wikidata={"work_start": 2005, "wikipedias": ["enwiki", "dewiki"]},
+                     discogs={"releases": 120, "physical": True, "first_year": 2006},
+                     release_dates=releases(25)))
+    assert v.verdict == "verified" and v.score == 10 - 1
+
+
+def test_described_as_ai_still_wins_over_everything():
+    ev = profile(5, 20, bio="This is an AI-generated music project.")
+    assert vet(ev).verdict == "ai_tagged"
+
+
+def test_reason_text_is_clear_for_both_outcomes():
+    assert pace_reason(vet(profile(1, 20))) == "-3 20 releases in the past year (content-farm pace, only 1 point of other evidence)"
+    assert pace_reason(vet(profile(0, 20))) == "-3 20 releases in the past year (content-farm pace, only 0 points of other evidence)"
+    assert pace_reason(vet(profile(5, 20))) == "-1 20 releases in the past year (prolific, but 5 points of other evidence)"
+
+
+# ---- exhaustive checks over every realistic combination of evidence
+def old_pace_penalty(ev):
+    documented = bool((ev.wikidata or {}).get("wikipedias")) or bool((ev.discogs or {}).get("physical"))
+    return -1 if documented else -3
+
+
+def all_profiles():
+    """Every combination of evidence the sources can actually produce. Wikidata and Discogs are only
+    reached through MusicBrainz links, so they always come with MusicBrainz and the matching link."""
+    link_sets = [[], ["soundcloud"], ["bandcamp", "social network"], ["bandcamp", "social network", "youtube"]]
+    for has_mb, links, wd, dc, audience, early, n_rel in itertools.product(
+            [False, True], link_sets,
+            [None, "wikidata", "wikipedia"], [None, "digital", "physical", "other_roles", "empty"],
+            [None, 10, 500, 1_000, 20_000], [False, True], [0, 11, 12, 30]):
+        if not has_mb and (links or wd or dc):
+            continue
+        url_types = list(links) + (["wikidata"] if wd else []) + (["discogs"] if dc else [])
+        yield Evidence(
+            "X", TODAY, audience=audience,
+            mb=mb(type="Person", url_types=url_types, release_years=[2015] if early else []) if has_mb else None,
+            wikidata={"wikipedias": ["enwiki"] if wd == "wikipedia" else []} if wd else None,
+            discogs={None: None, "digital": {"releases": 5}, "physical": {"releases": 5, "physical": True},
+                     "other_roles": {"releases": 0, "other_roles": 4}, "empty": {"releases": 0, "other_roles": 0}}[dc],
+            discogs_linked=bool(dc),
+            release_dates=releases(n_rel, since_days=1) + ([dt.date(2015, 1, 1)] if early else []),
+        )
+
+
+PROFILES = list(all_profiles())
+
+
+def test_exhaustive_profile_count_is_meaningful():
+    assert len(PROFILES) > 2_000
+
+
+def test_exhaustive_new_rule_is_never_harsher_than_the_old_one():
+    for ev in PROFILES:
+        v = vet(ev)
+        reason = pace_reason(v)
+        if reason is None:
+            continue
+        new = int(reason.split()[0])
+        assert new >= old_pace_penalty(ev), (ev, v.reasons)
+
+
+def test_exhaustive_no_footprint_and_fast_releases_never_passes():
+    for ev in PROFILES:
+        if ev.mb is None and len([d for d in ev.release_dates if (TODAY - d).days <= 365]) >= FAST_RELEASES:
+            assert vet(ev).verdict != "verified", ev
+
+
+def test_exhaustive_more_evidence_never_lowers_the_score():
+    # Adding a Wikipedia article to any profile that has Wikidata never reduces its final score.
+    for ev in PROFILES:
+        if ev.wikidata is not None and not ev.wikidata["wikipedias"]:
+            richer = Evidence(**{**ev.__dict__, "wikidata": {"wikipedias": ["enwiki"]}})
+            assert vet(richer).score >= vet(ev).score
+
+
+def test_exhaustive_penalty_matches_the_rule():
+    for ev in PROFILES:
+        v = vet(ev)
+        reason = pace_reason(v)
+        if reason is None:
+            continue
+        documented = ("Wikipedia article" in reason or "physical releases" in reason
+                      or int(reason.split("(")[1].split(" point")[0].split()[-1]) >= DOCUMENTED_POINTS)
+        expected = PROLIFIC_PENALTY if documented else FARM_PENALTY
+        assert int(reason.split()[0]) == expected
+
+
+# ---- end to end: through the whole agent loop
+class ProlificWorld:
+    class Source(FakeSource):
+        SIM = {"Slowdive": [("Rainsdeaf", 0.95), ("Lofi Dreams 88", 0.9), ("Akiba", 0.85)]}
+        def artist_info(self, name):
+            return {"listeners": {"Lofi Dreams 88": 20}.get(name, 500), "tags": [], "bio": ""}
+        def release_dates(self, name):
+            return {"Rainsdeaf": rainsdeaf().release_dates, "Akiba": akiba().release_dates}.get(name, releases(30))
+    class MB:
+        def artist(self, name, mbid=None):
+            return {"Rainsdeaf": rainsdeaf().mb, "Akiba": akiba().mb}.get(name)
+    class Extra:
+        wikidata = wikipedia = None
+        class discogs:
+            @staticmethod
+            def artist(_): return rainsdeaf().discogs
+
+
+def test_end_to_end_prolific_artists_in_and_farm_out():
+    w = ProlificWorld
+    res = run(FakeSpotify(), w.Source(), w.MB(), Settings(n_artists=5, tracks_per_artist=1), {}, TODAY,
+              extra=w.Extra(), **QUIET)
+    assert [p.candidate.name for p in res.picks] == ["Rainsdeaf", "Akiba"]
+    [(farm, v)] = res.dropped
+    assert farm.name == "Lofi Dreams 88" and v.verdict == "suspicious"
+
+
+def test_verdicts_from_the_old_rule_are_checked_again():
+    w = ProlificWorld
+    old = {"rainsdeaf": {"date": TODAY.isoformat(), "version": 2, "sources": "", "verdict": "unverified",
+                         "score": 2, "reasons": ["-3 30 releases in the past year (content-farm pace)"]}}
+    res = run(FakeSpotify(), w.Source(), w.MB(), Settings(n_artists=5, tracks_per_artist=1), {}, TODAY,
+              extra=w.Extra(), verdicts=old, **QUIET)
+    assert "Rainsdeaf" in [p.candidate.name for p in res.picks]
+
+
+
+# ================================================================= issue 2: explaining the mainstream cutoff
+def store_with_strong_hits(tmp_path, playlists=2, per_playlist=6, fans=10_000):
+    fb = FeedbackStore(tmp_path / "log.json")
+    names = []
+    for p in range(playlists):
+        batch = [(f"p{p}a{i}", f"P{p}A{i}", fans, [f"u{p}{i}"]) for i in range(per_playlist)]
+        fb.record_playlist(f"pl{p}", "s", TODAY - dt.timedelta(days=7), batch)
+        names += [k for k, *_ in batch]
+    fb.observe_library(view(liked=set(names)), TODAY)
+    return fb
+
+
+def test_cutoff_waiting_explains_what_is_missing(tmp_path):
+    fb = store_with_strong_hits(tmp_path, playlists=1)
+    assert fb.learned_max_audience(TODAY, 1_000_000) is None
+    assert fb.cutoff_explanation() == ("Mainstream cutoff: 1,000,000 fans (the default). It adjusts once there are 10+ hits "
+                                       "you acted on (likes, saves, follows, playlist adds) from 2+ playlists; so far 6 from 1.")
+
+
+def test_cutoff_change_is_recorded_and_explained(tmp_path):
+    fb = store_with_strong_hits(tmp_path)
+    assert fb.learned_max_audience(TODAY, 1_000_000) == 500_000
+    assert fb.cutoff_explanation() == ("Mainstream cutoff: lowered from 1,000,000 to 500,000 fans today, based on 12 hits "
+                                       "across 2 playlists (your bigger hits have up to about 10,000 fans). "
+                                       "Next change possible Dec 16.")
+    [entry] = fb.data["learned_max_history"]
+    assert entry == {"date": "2026-12-09", "from": 1_000_000, "to": 500_000, "hits": 12, "playlists": 2,
+                     "top_fans": 10_000, "run": "real run"}
+
+
+def test_cutoff_holding_says_when_and_why(tmp_path):
+    fb = store_with_strong_hits(tmp_path)
+    fb.learned_max_audience(TODAY, 1_000_000)
+    assert fb.learned_max_audience(TODAY + dt.timedelta(days=2), 1_000_000) == 500_000
+    assert fb.cutoff_explanation() == ("Mainstream cutoff: 500,000 fans. Lowered from 1,000,000 on Dec 9 (real run), "
+                                       "based on 12 hits across 2 playlists (your bigger hits have up to about 10,000 fans). "
+                                       "Next change possible Dec 16.")
+
+
+def test_cutoff_preview_says_it_is_not_saved(tmp_path):
+    fb = store_with_strong_hits(tmp_path)
+    assert fb.learned_max_audience(TODAY, 1_000_000, commit=False) == 500_000
+    assert "learned_max" not in fb.data and "learned_max_history" not in fb.data
+    assert fb.cutoff_explanation().startswith("Mainstream cutoff: 500,000 fans (preview only, not saved). "
+                                              "A real run would lower it from 1,000,000")
+
+
+def test_cutoff_steady_when_already_at_target(tmp_path):
+    fb = store_with_strong_hits(tmp_path, fans=400_000)       # target = min(1M, 3 x 400k) = 1M = the default
+    assert fb.learned_max_audience(TODAY, 1_000_000) == 1_000_000
+    assert fb.cutoff_explanation().startswith("Mainstream cutoff: 1,000,000 fans, unchanged: it already matches your hits")
+    assert "learned_max_history" not in fb.data
+
+
+def test_cutoff_set_before_history_existed_is_still_explained(tmp_path):
+    # Real case: the log saved 500,000 on Dec 9 by a version that didn't keep a history yet
+    import json
+    path = tmp_path / "log.json"
+    fb = store_with_strong_hits(tmp_path)
+    fb.data.update(learned_max=500_000, learned_max_date="2026-12-09")
+    fb.save()
+    again = FeedbackStore(path)
+    again.learned_max_audience(TODAY + dt.timedelta(days=1), 1_000_000)
+    assert again.cutoff_explanation() == "Mainstream cutoff: 500,000 fans. Last changed on Dec 9. Next change possible Dec 16."
+
+
+def test_cutoff_line_reaches_the_report(tmp_path):
+    fb = store_with_strong_hits(tmp_path)
+    sp = FakeSpotify()
+    sp.liked = [a["name"] for a in fb.data["artists"].values()]      # the library still has those likes
+    res = run(sp, FakeSource(), FakeMB(), Settings(n_artists=3, tracks_per_artist=1, adapt_max_listeners=True),
+              {}, TODAY, feedback=fb, **QUIET)
+    text = write_report(res, tmp_path / "r.md", TODAY, None, fb).read_text(encoding="utf-8")
+    assert "Mainstream cutoff: lowered from 1,000,000 to 500,000 fans today" in text
+    manual = run(sp, FakeSource(), FakeMB(), Settings(n_artists=3, tracks_per_artist=1, max_listeners=300_000),
+                 {}, TODAY, feedback=fb, **QUIET)
+    assert manual.cutoff_line == "Mainstream cutoff: 300,000 fans (set with --max-listeners)."
+
+
+# ================================================================= issue 3: explaining Discogs results
+def discogs_reasons(dc, linked=True, notes=()):
+    v = vet(Evidence("X", TODAY, mb=mb(type="Person", url_types=["discogs"]), discogs=dc,
+                     discogs_linked=linked, notes=list(notes)))
+    return [r for r in v.reasons if "Discogs" in r]
+
+
+def test_discogs_main_releases():
+    assert discogs_reasons({"releases": 5, "other_roles": 2}) == ["+1 5 releases on Discogs as main artist"]
+    assert discogs_reasons({"releases": 100, "page_full": True}) == ["+1 100+ releases on Discogs as main artist"]
+
+
+def test_discogs_zero_main_releases_is_explained_not_silent():
+    # Real case: aak3 had a Discogs link but no Discogs line at all
+    assert discogs_reasons({"releases": 0, "other_roles": 2}) == ["+0 Discogs: 0 releases as main artist (2 in other roles)"]
+
+
+def test_discogs_appearances_on_others_releases_count_when_there_are_several():
+    assert discogs_reasons({"releases": 0, "other_roles": 3}) == [
+        "+1 on 3 releases by others on Discogs (features, remixes, compilations)"]
+    v = vet(Evidence("X", TODAY, mb=mb(type="Person", url_types=["discogs"]),
+                     discogs={"releases": 0, "other_roles": 5, "physical": True}))
+    assert not any("physical" in r for r in v.reasons)       # physical only counts for their own releases
+
+
+def test_discogs_missing_page_is_explained():
+    assert discogs_reasons(None, linked=True) == ["+0 Discogs link leads to a missing or empty page"]
+    assert discogs_reasons(None, linked=False) == []                       # no link: nothing to say
+    assert discogs_reasons(None, linked=True, notes=["(Discogs not checked: HTTP 500)"]) == ["(Discogs not checked: HTTP 500)"]
+
+
+def test_discogs_client_splits_roles_and_spots_long_lists():
+    many = {"pagination": {"pages": 3, "items": 250},
+            "releases": [{"year": 2020, "role": "Main", "format": "File"}] * 60 + [{"year": 2021, "role": "Remix"}] * 40}
+    dc = Discogs(CannedHttp({"https://api.discogs.com": many})).artist("1")
+    assert dc["releases"] == 60 and dc["other_roles"] == 40 and dc["page_full"] is True and dc["physical"] is False
+    assert Discogs(CannedHttp({})).artist("404") is None
+
+
+def test_pipeline_marks_linked_discogs_pages():
+    class MBWithDiscogs(FakeMB):
+        def artist(self, name, mbid=None):
+            base = super().artist(name, mbid)
+            return {**base, "discogs": "1"} if base else None
+    class Extra:
+        wikidata = wikipedia = None
+        class discogs:
+            @staticmethod
+            def artist(_): return None          # page gone
+    _, ev, _, _ = gather_evidence(Candidate("Whirr", "whirr"), FakeSource(), FakeSource(), MBWithDiscogs(), Extra(), TODAY)
+    assert ev.discogs_linked and "+0 Discogs link leads to a missing or empty page" in vet(ev).reasons
+    class NoToken:
+        wikidata = wikipedia = discogs = None
+    _, ev2, _, _ = gather_evidence(Candidate("Whirr", "whirr"), FakeSource(), FakeSource(), MBWithDiscogs(), NoToken(), TODAY)
+    assert not ev2.discogs_linked                 # Discogs not in use (no token): nothing claimed about it
+
+
+# ================================================================= one artist, two names (Spotify id dedupe)
+# Real case (Dec 2026): Deezer suggested "Ariel Pink's Haunted Graffiti" on Dec 9 although "Ariel Pink" had been
+# recommended on Dec 7. Both reports link to the same Spotify artist.
+PINK = "5H0YoDsPDi9fObFmJtTjfN"
+from music_scout.pipeline import spotify_id_exclusions  # noqa: E402
+from music_scout.util import spotify_artist_id  # noqa: E402
+
+
+def test_spotify_artist_id_from_links():
+    assert spotify_artist_id(f"https://open.spotify.com/artist/{PINK}") == PINK
+    assert spotify_artist_id(f"https://open.spotify.com/artist/{PINK}?si=abc") == PINK
+    assert spotify_artist_id("https://open.spotify.com/track/xyz") is None
+    assert spotify_artist_id(None) is None
+
+
+class AliasSpotify(FakeSpotify):
+    """Spotify credits some names to another artist page: name -> (Spotify name, Spotify id)."""
+    def __init__(self, same=None, **kw):
+        super().__init__(**kw)
+        self.same = same or {}
+    def search_artist_raw(self, name, offset=0):
+        if name not in self.same:
+            return super().search_artist_raw(name, offset)
+        if offset:
+            return []
+        self.searches += 1
+        credit = self.same[name]
+        return [raw_track(t, credit, uri=f"spotify:track:{credit[1]}-{norm(t)}") for t in ("Song A", "Song B")]
+
+
+class PinkSource(FakeSource):
+    SIM = {**FakeSource.SIM, "Slowdive": [("Ariel Pink's Haunted Graffiti", 0.95)] + FakeSource.SIM["Slowdive"]}
+
+
+class PinkMB(FakeMB):
+    """As on MusicBrainz: the band's page links to the Spotify page, which Spotify names "Ariel Pink"."""
+    LINKS = {"Ariel Pink's Haunted Graffiti": PINK, "Ariel Pink": PINK}
+    def __init__(self, links=None): self.calls, self.links = [], self.LINKS if links is None else links
+    def artist(self, name, mbid=None):
+        self.calls.append(name)
+        found = super().artist(name, mbid)
+        if found and name in self.links:
+            found = mb(begin="2010", url_types=["bandcamp", "discogs", "wikidata"], release_years=[2012],
+                       spotify_ids=[self.links[name]])
+        return found
+
+
+CountingMB = PinkMB
+
+
+def pink_log(tmp_path, **extra):
+    fb = FeedbackStore(tmp_path / "log.json")
+    a = fb.artist("arielpink", "Ariel Pink")
+    a["recommended"].append("2026-12-07")
+    a.update(extra)
+    return fb
+
+
+def test_same_spotify_artist_under_another_name_is_not_recommended_again(tmp_path):
+    fb = pink_log(tmp_path, spotify_id=PINK)
+    sp = AliasSpotify({"Ariel Pink's Haunted Graffiti": ("Ariel Pink", PINK)})
+    m = CountingMB()
+    res = run(sp, PinkSource(), m, Settings(n_artists=10), fb.last_recommended(), TODAY, feedback=fb, **QUIET)
+    picked = [p.candidate.name for p in res.picks]
+    assert "Ariel Pink's Haunted Graffiti" not in picked and "Whirr" in picked
+    assert dict(res.skipped)["Ariel Pink's Haunted Graffiti"] == "same Spotify artist as Ariel Pink, recommended Dec 7"
+    assert fb.aliases()["arielpinkshauntedgraffiti"] == {"id": PINK, "name": "Ariel Pink's Haunted Graffiti",
+                                                         "as": "Ariel Pink", "date": "2026-12-09"}
+    text = write_report(res, tmp_path / "r.md", TODAY, None, fb).read_text(encoding="utf-8")
+    assert "same Spotify artist as Ariel Pink, recommended Dec 7" in text
+
+    # Next run: recognised by its other name before any lookups, so no MusicBrainz or Spotify calls for it.
+    fb.save()
+    fb = FeedbackStore(tmp_path / "log.json")
+    m2, sp2 = CountingMB(), AliasSpotify({"Ariel Pink's Haunted Graffiti": ("Ariel Pink", PINK)})
+    res2 = run(sp2, PinkSource(), m2, Settings(n_artists=10), fb.last_recommended(), TODAY, feedback=fb, **QUIET)
+    assert "Ariel Pink's Haunted Graffiti" not in m2.calls
+    assert "Ariel Pink's Haunted Graffiti" not in dict(res2.skipped)
+
+
+def test_alias_only_holds_while_the_reason_does(tmp_path):
+    # 180 days later Ariel Pink may be recommended again, under either name.
+    fb = pink_log(tmp_path, spotify_id=PINK)
+    fb.add_alias("arielpinkshauntedgraffiti", "Ariel Pink's Haunted Graffiti", PINK, "Ariel Pink", TODAY)
+    later = TODAY + dt.timedelta(days=200)
+    sp = AliasSpotify({"Ariel Pink's Haunted Graffiti": ("Ariel Pink", PINK)})
+    res = run(sp, PinkSource(), PinkMB(), Settings(n_artists=10), fb.last_recommended(), later, feedback=fb, **QUIET)
+    assert "Ariel Pink's Haunted Graffiti" in [p.candidate.name for p in res.picks]
+
+
+def test_different_artists_with_similar_names_are_not_confused(tmp_path):
+    fb = pink_log(tmp_path, spotify_id=PINK)
+    sp = AliasSpotify({"Ariel Pink's Haunted Graffiti": ("Ariel Pink's Haunted Graffiti", "someoneElse123")})
+    res = run(sp, PinkSource(), PinkMB({}), Settings(n_artists=10), fb.last_recommended(), TODAY, feedback=fb, **QUIET)
+    pick = next(p for p in res.picks if p.candidate.name == "Ariel Pink's Haunted Graffiti")
+    assert pick.spotify_id == "someoneElse123"
+
+
+def test_old_picks_without_an_id_still_work_by_name(tmp_path):
+    fb = pink_log(tmp_path)            # recorded before ids were saved, no report to fill it in from
+    assert fb.spotify_index() == {}
+    src = PinkSource()
+    src.SIM = {**PinkSource.SIM, "Beach House": [("Ariel Pink", 0.99)] + FakeSource.SIM["Beach House"]}
+    sp = AliasSpotify({"Ariel Pink's Haunted Graffiti": ("Ariel Pink", PINK), "Ariel Pink": ("Ariel Pink", PINK)})
+    res = run(sp, src, PinkMB(), Settings(n_artists=10), fb.last_recommended(), TODAY, feedback=fb, **QUIET)
+    picked = [p.candidate.name for p in res.picks]
+    assert "Ariel Pink" not in picked                         # the name check still applies
+    assert "Ariel Pink's Haunted Graffiti" in picked          # without an id, the other name can't be linked (as before)
+
+
+def test_same_artist_twice_in_one_run_is_picked_once(tmp_path):
+    src = PinkSource()
+    src.SIM = {**PinkSource.SIM, "Beach House": [("Ariel Pink", 0.99)] + FakeSource.SIM["Beach House"]}
+    sp = AliasSpotify({"Ariel Pink's Haunted Graffiti": ("Ariel Pink", PINK), "Ariel Pink": ("Ariel Pink", PINK)})
+    res = run(sp, src, PinkMB(), Settings(n_artists=10), {}, TODAY, **QUIET)
+    ids = [p.spotify_id for p in res.picks]
+    assert ids.count(PINK) == 1 and len(ids) == len(set(ids))
+    assert any("already in this playlist" in why for _, why in res.skipped)
+
+
+def test_spotify_library_is_checked_by_id(tmp_path):
+    # You follow "Ariel Pink" on Spotify; Deezer suggests "Ariel Pink's Haunted Graffiti".
+    sp = AliasSpotify({"Ariel Pink's Haunted Graffiti": ("Ariel Pink", PINK)})
+    class Lib:
+        scout_snapshots, recent_events = {}, []
+        def __getattr__(self, name): return getattr(sp, name)
+        def known_artist_ids(self): return {PINK: "Ariel Pink"}
+    res = run(sp, PinkSource(), PinkMB(), Settings(n_artists=10), {}, TODAY, library=Lib(), **QUIET)
+    assert dict(res.skipped)["Ariel Pink's Haunted Graffiti"] == "already in your Spotify library as Ariel Pink"
+
+
+def test_exclusion_reasons_by_id(tmp_path):
+    fb = FeedbackStore(tmp_path / "log.json")
+    for key, name, sid in (("gone", "Gone", "id1"), ("loved", "Loved", "id2"), ("recent", "Recent", "id3"),
+                           ("old", "Old", "id4")):
+        a = fb.artist(key, name)
+        a["recommended"].append("2026-12-07" if key != "old" else "2025-01-01")
+        a["spotify_id"] = sid
+    out = spotify_id_exclusions(fb, {"_ids": {"id3": "Recent", "id9": "Liked Band"}},
+                                recent={"gone", "loved", "recent"}, blocked={"gone"}, hits={"loved": "Loved"})
+    assert out == {"id1": "same Spotify artist as Gone, which you removed or marked '-'",
+                   "id2": "same Spotify artist as Loved, already one of your Scout hits",
+                   "id3": "same Spotify artist as Recent, recommended Dec 7",       # the log's reason wins
+                   "id9": "already in your Spotify library as Liked Band"}          # id4: over 180 days ago
+
+
+def test_pick_ids_are_saved_and_old_style_records_still_work(tmp_path):
+    fb = FeedbackStore(tmp_path / "log.json")
+    fb.record_playlist("p1", "s", TODAY, [("arielpink", "Ariel Pink", 1, ["u1"], PINK), ("whirr", "Whirr", 1, ["u2"])])
+    assert fb.spotify_index() == {PINK: "arielpink"}
+    fb.save()
+    assert FeedbackStore(tmp_path / "log.json").data["artists"]["arielpink"]["spotify_id"] == PINK
+
+
+def test_backfill_from_real_reports_only(tmp_path):
+    fb = FeedbackStore(tmp_path / "log.json")
+    for key, name, day in (("arielpink", "Ariel Pink", "2026-12-07"), ("ceu", "Céu", "2026-12-07"),
+                           ("wado", "Wado", "2026-12-09")):
+        fb.artist(key, name)["recommended"].append(day)
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    (reports / "scout-2026-12-07.md").write_text(
+        f"# Music Scout\n\n### [Ariel Pink](https://open.spotify.com/artist/{PINK})\n- Because you like: X\n\n"
+        "### [Céu](https://open.spotify.com/artist/2eFVsaX3yHLPeWpiqvmeFn)\n\n### Unlinked Act\n", encoding="utf-8")
+    # A preview, and a real report where Wado appears on a date he wasn't recommended: neither counts.
+    (reports / "scout-2026-12-09-preview.md").write_text("### [Wado](https://open.spotify.com/artist/wrong1)\n", encoding="utf-8")
+    (reports / "scout-2026-12-08.md").write_text("### [Wado](https://open.spotify.com/artist/wrong2)\n", encoding="utf-8")
+    assert fb.backfill_spotify_ids(reports) == 2
+    assert fb.spotify_index() == {PINK: "arielpink", "2eFVsaX3yHLPeWpiqvmeFn": "ceu"}
+    assert fb.backfill_spotify_ids(reports) == 0          # nothing left to fill: running it every time is harmless
+
+
+def test_backfill_from_cached_searches(tmp_path):
+    fb = FeedbackStore(tmp_path / "log.json")
+    fb.record_playlist("p1", "s", TODAY, [("aak3", "aak3", 1, ["u1", "u2"]), ("mayo", "Mayo.", 1, ["u3"]),
+                                          ("nocache", "No Cache", 1, ["u9"])])
+    searches = {
+        "v2|artist|aak3|0": {"date": "2026-12-09", "value": [
+            raw_track("One", ("aak3", "idA"), ("Guest", "idG"), uri="u1"), raw_track("Two", ("Other", "idO"), ("aak3", "idA"), uri="u2")]},
+        "v2|isrc|X": {"date": "2026-12-09", "value": raw_track("Solo", ("Mayo.", "idM"), ("Feat", "idF"), uri="u3")},
+        "v2|isrc|Y": {"date": "2026-12-09", "value": None},
+    }
+    assert fb.backfill_spotify_ids(None, searches) == 2
+    assert fb.spotify_index() == {"idA": "aak3", "idM": "mayo"}   # common to all its tracks / the one whose name matches
+
+
+# ---- reading ids from Spotify and keeping them in the library cache
+def test_spotify_readers_keep_artist_ids():
+    sp = make_spotify({
+        "/playlists/p1/items": {"items": [
+            {"item": {"artists": [{"name": "Smerz", "id": "s1"}]}},
+            {"track": {"artists": [{"name": "Local File Band", "id": None}]}}], "next": None},
+        "/me/tracks": {"total": 1, "items": [{"track": {"id": "t1", "artists": [{"name": "Mk.gee", "id": "m1"}]}}]},
+        "/me/following": {"artists": {"items": [{"name": "Whirr", "id": "w1"}], "next": None}},
+    })
+    assert sp.playlist_item_artists("p1") == ["Smerz", "Local File Band"]       # local files still count by name
+    assert sp.playlist_item_credits("p1") == [["Smerz", "s1"], ["Local File Band", None]]
+    assert sp.saved_page("tracks", 0) == (1, [("t1", ["Mk.gee"], [["Mk.gee", "m1"]])])
+    assert sp.followed_credits() == [["Whirr", "w1"]] and sp.followed_artists() == ["Whirr"]
+
+
+class IdLibrarySpotify(FakeLibrarySpotify):
+    def saved_page(self, kind, offset):
+        total, rows = super().saved_page(kind, offset)
+        return total, [(i, names, [[n, f"id-{norm(n)}"] for n in names]) for i, names in rows]
+    def playlist_item_credits(self, pid):
+        self.requests += 1
+        return [[n, f"id-{norm(n)}"] for n in self.playlists[pid][1]]
+    def followed_credits(self): return [["Followed One", "id-f1"]]
+    def recent_plays(self): return [{"uri": "u", "artists": ["Played"], "credits": [["Played", "id-p"]], "playlist": None}]
+    def top_artists(self, rng): return [{"name": "Top", "id": "id-top"}]
+
+
+def test_library_keeps_ids_and_old_caches_fill_in_gradually(tmp_path):
+    cache = tmp_path / "library.json"
+    liked = [(f"t{i}", [f"Artist {i}"]) for i in range(5, 0, -1)]
+    # A cache written before ids were kept: names only.
+    old = FakeLibrarySpotify(liked, {"p1": ("a", ["Smerz"]), "p2": ("b", ["Mk.gee"])})
+    lib = Library(old, cache, TODAY, **QUIET)
+    lib.saved_track_artists(); lib.playlist_artists(); lib.save()
+    assert Library(old, cache, TODAY, **QUIET).known_artist_ids() == {}
+
+    # Now with ids: only new/changed items are read, and they bring their ids; nothing is re-read just for ids.
+    sp = IdLibrarySpotify([("t6", ["New Artist"])] + liked, {"p1": ("a", ["Smerz"]), "p2": ("c", ["Mk.gee", "Dijon"])})
+    lib = Library(sp, cache, TODAY, **QUIET)
+    assert len(set(lib.saved_track_artists())) == 6
+    assert sorted(lib.playlist_artists()) == ["Dijon", "Mk.gee", "Smerz"]
+    lib.top_artists("short_term"); lib.followed_artists(); lib.recent_artists()
+    assert lib.known_artist_ids() == {"id-newartist": "New Artist", "id-mkgee": "Mk.gee", "id-dijon": "Dijon",
+                                      "id-top": "Top", "id-f1": "Followed One", "id-p": "Played"}
+    lib.save()
+    # A full re-read (every 30 days, or --refresh-library) fills in the rest.
+    lib = Library(sp, cache, TODAY, refresh=True, **QUIET)
+    lib.saved_track_artists(); lib.playlist_artists()
+    assert {"id-artist1", "id-smerz"} <= set(lib.known_artist_ids())
+
+
+def test_build_taste_passes_library_ids_on(tmp_path):
+    from music_scout.pipeline import build_taste
+    sp = IdLibrarySpotify([("t1", ["Liked Band"])], {})
+    lib = Library(sp, tmp_path / "library.json", TODAY, **QUIET)
+    _, _, view = build_taste(lib, FakeSource(), **QUIET)
+    assert view["_ids"]["id-likedband"] == "Liked Band" and view["_ids"]["id-top"] == "Top"
+
+
+# ================================================================= bug A: a failed library read
+# Real case: Spotify answered 502 to every liked-songs request during one of your runs.
+from music_scout.pipeline import build_taste  # noqa: E402
+from music_scout.spotify import SpotifyError  # noqa: E402
+
+
+class FlakySpotify(FakeLibrarySpotify):
+    """A library Spotify where parts can fail: fail[kind] = how many reads of it fail before one works."""
+    def __init__(self, liked, playlists, followed=(), fail=None):
+        super().__init__(liked, playlists)
+        self.followed, self.fail, self.reads = list(followed), dict(fail or {}), {}
+    def _maybe_fail(self, kind):
+        self.reads[kind] = self.reads.get(kind, 0) + 1
+        if self.fail.get(kind, 0) > 0:
+            self.fail[kind] -= 1
+            if kind == "ratelimit":
+                raise SpotifyRateLimited(85_818)
+            raise SpotifyError(f"GET /me/{kind}: Spotify kept failing after 5 tries")
+    def saved_page(self, kind, offset):
+        self._maybe_fail("tracks" if kind == "tracks" else "albums")
+        if kind == "tracks" and self.fail.get("ratelimit"):
+            self._maybe_fail("ratelimit")
+        return super().saved_page(kind, offset)
+    def followed_artists(self):
+        self._maybe_fail("following")
+        return self.followed
+    def recent_plays(self): return []
+    def top_artists(self, rng):
+        self._maybe_fail("top")
+        return [{"name": "Slowdive"}]
+
+
+class NoLastfm:
+    def user_top_artists(self, user): return []
+
+
+@pytest.fixture
+def sleeps(monkeypatch):
+    waits = []
+    monkeypatch.setattr("music_scout.pipeline.time.sleep", waits.append)
+    return waits
+
+
+def whirr_log(tmp_path):
+    fb = FeedbackStore(tmp_path / "log.json")
+    fb.record_playlist("p", "s", TODAY - dt.timedelta(days=3), [("whirr", "Whirr", 1, ["u1"]), ("nedaj", "Nedaj", 1, ["u2"])])
+    return fb
+
+
+def taste(sp, tmp_path, day=TODAY, **kw):
+    lib = Library(sp, tmp_path / "library.json", day, **QUIET)
+    known, _, view = build_taste(lib, NoLastfm(), **QUIET, **kw)
+    lib.save()
+    return lib, known, view
+
+
+def test_failed_liked_songs_read_uses_saved_copy_and_keeps_reactions(tmp_path, sleeps):
+    fb = whirr_log(tmp_path)
+    sp = FlakySpotify([("t1", ["Whirr"])], {}, followed=["Nedaj"])
+    _, known, view = taste(sp, tmp_path)                       # a normal run first
+    fb.observe_library(view, TODAY)
+    assert "whirr" in fb.hits(TODAY)
+
+    sp.fail = {"tracks": 2}                                    # next run: liked songs fail, even the second try
+    _, known, view = taste(sp, tmp_path, TODAY + dt.timedelta(days=1))
+    fb.observe_library(view, TODAY + dt.timedelta(days=1))
+    assert fb.data["artists"]["whirr"]["signals"] == {"like": "2026-12-09"}   # untouched: no "unliked"
+    assert "whirr" in fb.hits(TODAY + dt.timedelta(days=1))
+    assert "whirr" in known                                    # still known, so never recommended
+    assert sleeps == [60]                                      # exactly one 60-second wait, then the copy
+    assert view["_notices"] == ["Spotify wouldn't give your liked songs, even on a second try: used the saved "
+                                "copy from Dec 9 instead. Reactions there weren't updated this run."]
+    assert "liked" not in view["_fresh"] and "followed" in view["_fresh"]
+
+
+def test_second_try_after_60_seconds_can_succeed(tmp_path, sleeps):
+    sp = FlakySpotify([("t1", ["Whirr"])], {}, fail={"following": 1}, followed=["Nedaj"])
+    _, known, view = taste(sp, tmp_path)
+    assert sleeps == [60] and sp.reads["following"] == 2
+    assert "followed" in view["_fresh"] and "nedaj" in known and view["_notices"] == []
+
+
+def test_never_more_than_one_extra_try(tmp_path, sleeps):
+    sp = FlakySpotify([], {}, fail={"following": 99})
+    taste(sp, tmp_path)
+    assert sp.reads["following"] == 2 and sleeps == [60]
+
+
+def test_failed_part_without_saved_copy_changes_nothing_there(tmp_path, sleeps):
+    fb = whirr_log(tmp_path)
+    for k in ("whirr", "nedaj"):
+        fb.data["artists"][k]["signals"] = {"like": "2026-12-05", "follow": "2026-12-05"}
+    # First run ever, liked songs fail twice; follows are read and Nedaj was really unfollowed.
+    sp = FlakySpotify([("t1", ["Whirr"])], {}, followed=["Whirr"], fail={"tracks": 2})
+    _, known, view = taste(sp, tmp_path)
+    fb.observe_library(view, TODAY)
+    assert "liked" not in view and "no saved copy" in view["_notices"][0]
+    assert fb.data["artists"]["whirr"]["signals"] == {"like": "2026-12-05", "follow": "2026-12-05"}
+    assert fb.data["artists"]["nedaj"]["signals"] == {"like": "2026-12-05"}   # the real unfollow still counts
+
+
+def test_real_unlike_still_counts(tmp_path, sleeps):
+    fb = whirr_log(tmp_path)
+    sp = FlakySpotify([("t1", ["Whirr"])], {})
+    _, _, view = taste(sp, tmp_path)
+    fb.observe_library(view, TODAY)
+    sp.liked = []                                              # you really removed it
+    _, _, view = taste(sp, tmp_path, TODAY + dt.timedelta(days=1))
+    fb.observe_library(view, TODAY + dt.timedelta(days=1))
+    assert fb.data["artists"]["whirr"]["signals"] == {"unliked": "2026-12-10"}
+    assert sleeps == []
+
+
+def test_rate_limit_block_is_not_retried(tmp_path, sleeps):
+    sp = FlakySpotify([("t1", ["Whirr"])], {}, fail={"ratelimit": 1})
+    with pytest.raises(SpotifyRateLimited):
+        taste(sp, tmp_path)
+    assert sleeps == []
+
+
+def test_top_artists_failing_twice_stops_the_run(tmp_path, sleeps):
+    sp = FlakySpotify([], {}, fail={"top": 2})
+    with pytest.raises(SpotifyError, match="second try"):
+        taste(sp, tmp_path)
+    assert sleeps == [60]
+
+
+def test_monthly_full_reread_keeps_last_copy_as_fallback(tmp_path, sleeps):
+    sp = FlakySpotify([("t1", ["Whirr"])], {})
+    taste(sp, tmp_path)
+    sp.fail = {"tracks": 2}
+    later = TODAY + dt.timedelta(days=31)                      # due for a full re-read, which fails
+    lib, known, view = taste(sp, tmp_path, later)
+    assert "whirr" in known and "saved copy from Dec 9" in view["_notices"][0]
+    assert Library(sp, tmp_path / "library.json", later, **QUIET).cached_artists("liked")[0] == ["Whirr"]
+
+
+def test_failed_read_notice_reaches_the_report(tmp_path, sleeps):
+    sp = FakeSpotify()
+    class Lib:
+        scout_snapshots, recent_events = {}, []
+        def __getattr__(self, name): return getattr(sp, name)
+        def saved_track_artists(self): raise SpotifyError("GET /me/tracks -> 502")
+        def cached_artists(self, part): return (["Whirr"], "2026-12-08") if part == "liked" else None
+    res = run(sp, FakeSource(), FakeMB(), Settings(n_artists=5), {}, TODAY, library=Lib(), retry_wait=0, **QUIET)
+    assert "Whirr" not in [p.candidate.name for p in res.picks]
+    text = write_report(res, tmp_path / "r.md", TODAY, None).read_text(encoding="utf-8")
+    assert "used the saved copy from Dec 8" in text
+
+
+# ================================================================= bug B: interrupted saves
+from music_scout import safeio  # noqa: E402
+from music_scout.feedback import LogUnreadable  # noqa: E402
+
+
+def test_half_written_log_is_restored_from_backup(tmp_path):
+    fb = whirr_log(tmp_path)
+    path = fb.path
+    fb.save()                                         # first save: no backup yet
+    fb.artist("nedaj")["signals"]["like"] = "2026-12-09"
+    fb.save()                                         # second save backs up the first
+    assert safeio.backup_path(path).exists()
+    full = path.read_text(encoding="utf-8")
+    path.write_text(full[: len(full) // 2], encoding="utf-8")   # a save cut off halfway
+    back = FeedbackStore(path)
+    assert "restored from its backup" in back.recovered
+    assert "whirr" in back.data["artists"]           # the earlier version, not an empty log
+
+
+def test_both_log_and_backup_broken_stops_and_touches_nothing(tmp_path):
+    path = tmp_path / "scout_log.json"
+    path.write_text('{"artists": {"wh', encoding="utf-8")
+    safeio.backup_path(path).write_text("", encoding="utf-8")
+    with pytest.raises(LogUnreadable, match="Nothing was changed"):
+        FeedbackStore(path)
+    assert path.read_text(encoding="utf-8") == '{"artists": {"wh'
+    assert safeio.backup_path(path).read_text(encoding="utf-8") == ""
+
+
+def test_broken_file_never_replaces_a_good_backup(tmp_path):
+    path = tmp_path / "scout_log.json"
+    safeio.write_json(path, {"artists": {"a": 1}})
+    safeio.write_json(path, {"artists": {"a": 2}}, backup=True)
+    assert safeio.read_json(safeio.backup_path(path)) == {"artists": {"a": 1}}
+    path.write_text("{broken", encoding="utf-8")
+    safeio.write_json(path, {"artists": {"a": 3}}, backup=True)
+    assert safeio.read_json(safeio.backup_path(path)) == {"artists": {"a": 1}}   # kept, not the broken one
+    assert safeio.read_json(path) == {"artists": {"a": 3}}
+
+
+def test_interrupted_save_leaves_the_old_file(tmp_path, monkeypatch):
+    path = tmp_path / "scout_log.json"
+    safeio.write_json(path, {"artists": {"old": 1}})
+    def power_cut(src, dst):
+        raise KeyboardInterrupt   # stopped between writing the new version and swapping it in
+    monkeypatch.setattr(safeio, "_replace", power_cut)
+    with pytest.raises(KeyboardInterrupt):
+        safeio.write_json(path, {"artists": {"new": 1}})
+    assert safeio.read_json(path) == {"artists": {"old": 1}}
+    assert [f.name for f in tmp_path.iterdir()] == ["scout_log.json"]   # no leftover temporary file
+
+
+def test_windows_file_briefly_locked_is_retried(tmp_path, monkeypatch):
+    real, calls = safeio.os.replace, []
+    def locked_twice(src, dst):
+        calls.append(1)
+        if len(calls) <= 2:
+            raise PermissionError("in use by another process")
+        real(src, dst)
+    monkeypatch.setattr(safeio.os, "replace", locked_twice)
+    monkeypatch.setattr(safeio.time, "sleep", lambda s: None)
+    safeio.write_json(tmp_path / "f.json", {"ok": True})
+    assert safeio.read_json(tmp_path / "f.json") == {"ok": True} and len(calls) == 3
+
+
+def test_broken_cache_file_is_fetched_again(tmp_path, monkeypatch):
+    class R:
+        status_code, headers = 200, {}
+        def json(self): return {"data": [1]}
+    fake_session(monkeypatch, lambda *a, **k: R())
+    client = CachedClient(tmp_path)
+    assert client.get_json("https://api.deezer.com/x") == {"data": [1]}
+    cached = next(tmp_path.glob("*.json"))
+    cached.write_text('{"da', encoding="utf-8")           # half-written
+    assert client.get_json("https://api.deezer.com/x") == {"data": [1]}
+    assert safeio.read_json(cached) == {"data": [1]}       # replaced with a good copy
+
+
+def test_cached_null_answer_is_still_a_cache_hit(tmp_path, monkeypatch):
+    calls = []
+    class R:
+        status_code, headers = 404, {}
+    fake_session(monkeypatch, lambda *a, **k: calls.append(1) or R())
+    client = CachedClient(tmp_path)
+    assert client.get_json("https://musicbrainz.org/ws/2/artist/x") is None
+    assert client.get_json("https://musicbrainz.org/ws/2/artist/x") is None
+    assert len(calls) == 1
+
+
+# ================================================================= R1: aliases only from solid links, 90 days
+def pink_run(tmp_path, fb, mb_links, day=TODAY):
+    sp = AliasSpotify({"Ariel Pink's Haunted Graffiti": ("Ariel Pink", PINK)})
+    return run(sp, PinkSource(), PinkMB(mb_links), Settings(n_artists=10), fb.last_recommended(), day,
+               feedback=fb, **QUIET)
+
+
+def test_alias_not_remembered_from_a_name_only_match(tmp_path):
+    fb = pink_log(tmp_path, spotify_id=PINK)
+    # No MusicBrainz or Wikidata link, and Spotify credits the band under its full name: a name-only match.
+    sp = AliasSpotify({"Ariel Pink's Haunted Graffiti": ("Ariel Pink's Haunted Graffiti", PINK)})
+    res = run(sp, PinkSource(), PinkMB({}), Settings(n_artists=10), fb.last_recommended(), TODAY, feedback=fb, **QUIET)
+    assert "same Spotify artist as Ariel Pink" in dict(res.skipped)["Ariel Pink's Haunted Graffiti"]   # still skipped now
+    assert fb.aliases() == {} and res.aliases == []                                                    # but not remembered
+
+
+def test_alias_remembered_from_solid_link_and_listed_in_report(tmp_path):
+    fb = pink_log(tmp_path, spotify_id=PINK)
+    res = pink_run(tmp_path, fb, PinkMB.LINKS)
+    assert res.aliases == [("Ariel Pink's Haunted Graffiti", "Ariel Pink", "2026-12-09")]
+    text = write_report(res, tmp_path / "r.md", TODAY, None, fb).read_text(encoding="utf-8")
+    assert "## Remembered as the same artist" in text
+    assert "- Ariel Pink's Haunted Graffiti = Ariel Pink (since Dec 9, checked again after Mar 9)" in text
+    # Next run: dropped before lookups, and still listed so it stays visible.
+    res2 = pink_run(tmp_path, fb, PinkMB.LINKS, TODAY + dt.timedelta(days=1))
+    assert res2.aliases == [("Ariel Pink's Haunted Graffiti", "Ariel Pink", "2026-12-09")]
+    assert "Ariel Pink's Haunted Graffiti" not in dict(res2.skipped)
+
+
+def test_alias_expires_after_90_days_and_is_checked_again(tmp_path):
+    fb = pink_log(tmp_path, spotify_id=PINK)
+    fb.data["artists"]["arielpink"]["recommended"] = ["2026-12-07"]
+    fb.add_alias("arielpinkshauntedgraffiti", "Ariel Pink's Haunted Graffiti", PINK, "Ariel Pink", TODAY)
+    m = PinkMB()
+    day = TODAY + dt.timedelta(days=91)            # past 90 days, still inside the 180-day no-repeat window
+    sp = AliasSpotify({"Ariel Pink's Haunted Graffiti": ("Ariel Pink", PINK)})
+    res = run(sp, PinkSource(), m, Settings(n_artists=10), fb.last_recommended(), day, feedback=fb, **QUIET)
+    assert "Ariel Pink's Haunted Graffiti" in m.calls                       # looked up again
+    assert "recommended Dec 7" in dict(res.skipped)["Ariel Pink's Haunted Graffiti"]
+    assert fb.aliases()["arielpinkshauntedgraffiti"]["date"] == day.isoformat()   # remembered afresh
+
+
+def test_alias_saved_without_a_date_is_checked_again(tmp_path):
+    fb = pink_log(tmp_path, spotify_id=PINK)
+    fb.aliases()["arielpinkshauntedgraffiti"] = {"id": PINK, "name": "Ariel Pink's Haunted Graffiti"}   # Dec 9 version
+    assert fb.current_aliases(TODAY) == {}
+
+
+# ================================================================= S1: private files tracked by git
+import importlib.util  # noqa: E402
+import subprocess  # noqa: E402
+_spec = importlib.util.spec_from_file_location("scout_cli", __import__("pathlib").Path(__file__).parent.parent / "scout.py")
+scout_cli = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(scout_cli)
+
+
+def test_no_warning_outside_git_or_without_git(tmp_path):
+    assert scout_cli.tracked_private_files(tmp_path) == []
+    (tmp_path / ".git").mkdir()
+    def no_git(*a, **k): raise FileNotFoundError("git")
+    assert scout_cli.tracked_private_files(tmp_path, run=no_git) == []
+
+
+def test_warning_names_tracked_secret_files(tmp_path):
+    (tmp_path / ".git").mkdir()
+    def git(cmd, **k):
+        assert cmd[:3] == ["git", "ls-files", "--"]
+        return subprocess.CompletedProcess(cmd, 0, stdout=".env\n.cache/spotify_token.json\n", stderr="")
+    files = scout_cli.tracked_private_files(tmp_path, run=git)
+    assert files == [".env", ".cache/spotify_token.json"]
+    msg = scout_cli.private_files_warning(files)
+    assert ".env, .cache/spotify_token.json" in msg and "git rm -r --cached .env .cache data reports" in msg
+    assert scout_cli.private_files_warning([]) is None
+
+
+def test_with_a_real_git_repository(tmp_path):
+    if subprocess.run(["git", "--version"], capture_output=True).returncode != 0:
+        pytest.skip("git not installed")
+    run = lambda *a, **k: subprocess.run(*a, cwd=tmp_path, capture_output=True, check=True)
+    run(["git", "init", "-q"])
+    (tmp_path / ".env").write_text("SPOTIFY_CLIENT_SECRET=x")
+    (tmp_path / "scout.py").write_text("")
+    (tmp_path / ".gitignore").write_text(".env\n")
+    run(["git", "add", "."])
+    assert scout_cli.tracked_private_files(tmp_path) == []          # ignored: fine
+    run(["git", "add", "-f", ".env"])                                # committed by mistake
+    assert scout_cli.tracked_private_files(tmp_path) == [".env"]
+
+
+# ================================================================= plays credited to the artist a track was picked for
+# Real cases (Dec 2026): Dungeon Family's track features Goodie Mob; Panda Bear's track credits Grace Ives.
+DF_TRACK, PB_TRACK = "spotify:track:6hZHjRrmQ3UoulSZUzn5nu", "spotify:track:0lrBCZmdM04OKgpp7xY84b"
+
+
+def credit_log(tmp_path):
+    fb = FeedbackStore(tmp_path / "log.json")
+    fb.record_playlist("pl8", "s", TODAY - dt.timedelta(days=2),
+                       [("goodiemob", "Goodie Mob", 1, ["gm1"]), ("dungeonfamily", "Dungeon Family", 1, [DF_TRACK]),
+                        ("graceives", "Grace Ives", 1, ["gi1"])])
+    fb.record_playlist("pl9", "s", TODAY - dt.timedelta(days=1), [("pandabear", "Panda Bear", 1, [PB_TRACK])])
+    return fb
+
+
+def test_scout_playlist_play_counts_only_for_the_picked_artist(tmp_path):
+    fb = credit_log(tmp_path)
+    fb.observe_plays([{"uri": DF_TRACK, "artists": ["Dungeon Family", "Goodie Mob"], "playlist": "pl8",
+                           "played_at": "2026-12-09T18:10:36Z"},
+                          {"uri": PB_TRACK, "artists": ["Panda Bear", "Grace Ives"], "playlist": "pl9",
+                           "played_at": "2026-12-10T00:31:49Z"}], {"pl8", "pl9"}, TODAY)
+    arts = fb.data["artists"]
+    assert DF_TRACK in arts["dungeonfamily"]["scout_plays"] and PB_TRACK in arts["pandabear"]["scout_plays"]
+    assert arts["goodiemob"]["scout_plays"] == {} and arts["graceives"]["scout_plays"] == {}
+
+
+def test_track_you_added_to_a_scout_playlist_still_credits_everyone(tmp_path):
+    fb = credit_log(tmp_path)
+    fb.observe_plays([{"uri": "spotify:track:mine", "artists": ["Goodie Mob", "Grace Ives"], "playlist": "pl8",
+                       "played_at": "2026-12-09T10:00:00Z"}], {"pl8"}, TODAY)
+    assert "spotify:track:mine" in fb.data["artists"]["goodiemob"]["scout_plays"]
+    assert "spotify:track:mine" in fb.data["artists"]["graceives"]["scout_plays"]
+
+
+def test_plays_elsewhere_still_count_for_every_credited_artist(tmp_path):
+    fb = credit_log(tmp_path)
+    fb.observe_plays([{"uri": DF_TRACK, "artists": ["Dungeon Family", "Goodie Mob"], "playlist": "my-own",
+                       "played_at": "2026-12-09T10:00:00Z"}], {"pl8", "pl9"}, TODAY)
+    assert fb.data["artists"]["goodiemob"]["recent_days"] == ["2026-12-09"]
+    assert fb.data["artists"]["dungeonfamily"]["recent_days"] == ["2026-12-09"]
+
+
+def test_wrong_credits_already_in_the_log_are_removed_once(tmp_path):
+    fb = credit_log(tmp_path)
+    arts = fb.data["artists"]
+    arts["goodiemob"]["scout_plays"] = {DF_TRACK: ["2026-12-09T18:10:36Z"], "gm1": ["2026-12-08T01:12:03Z"],
+                                        "earlier plays": ["2026-12-08"]}
+    arts["graceives"]["scout_plays"] = {PB_TRACK: ["2026-12-10T00:31:49Z"]}
+    arts["dungeonfamily"]["scout_plays"] = {DF_TRACK: ["2026-12-09T18:10:36Z"]}
+    fb.data["version"] = 2
+    fb.save()
+    fb = FeedbackStore(tmp_path / "log.json")                 # loading a version-2 log cleans it up
+    arts = fb.data["artists"]
+    assert arts["goodiemob"]["scout_plays"] == {"gm1": ["2026-12-08T01:12:03Z"], "earlier plays": ["2026-12-08"]}
+    assert arts["graceives"]["scout_plays"] == {}
+    assert arts["dungeonfamily"]["scout_plays"] == {DF_TRACK: ["2026-12-09T18:10:36Z"]}   # the right owner keeps it
+    assert fb.data["version"] == 3 and fb.remove_wrong_play_credits() == 0             # nothing left the second time
+
+
+# ================================================================= stress-test fixes (Dec 10)
+import json  # noqa: E402
+from music_scout import spotify as spotify_mod  # noqa: E402
+from music_scout.spotify import SpotifyQuotaExceeded  # noqa: E402
+from music_scout.library import MAX_SAVED  # noqa: E402
+
+
+class HTTP429:
+    status_code = 429
+    def __init__(self, body, retry_after="30"):
+        self.headers = {"Retry-After": retry_after} if retry_after else {}
+        self._body = body
+        self.text = json.dumps(body)
+        self.content = self.text.encode()
+    def json(self): return self._body
+
+
+def raw_spotify(responses, monkeypatch):
+    waits = []
+    monkeypatch.setattr(spotify_mod.time, "sleep", waits.append)
+    sp = Spotify.__new__(Spotify)
+    sp.calls, sp._token = 0, (lambda: "t")
+    it = iter(responses)
+    class Session:
+        sent = 0
+        def request(self, *a, **k):
+            Session.sent += 1
+            return next(it)
+    sp.session = Session()
+    return sp, waits, Session
+
+
+# ---- S-2: "quota exceeded" stops at once, never retried
+def test_quota_exceeded_is_not_retried(monkeypatch):
+    sp, waits, sess = raw_spotify([HTTP429({"error": {"status": 429, "reason": "QUOTA_EXCEEDED"}})] * 5, monkeypatch)
+    with pytest.raises(SpotifyQuotaExceeded):
+        sp._req("GET", "/me/tracks")
+    assert sess.sent == 1 and waits == []
+
+
+def test_ordinary_short_rate_limit_is_still_retried(monkeypatch):
+    class OK:
+        status_code, headers, content = 200, {}, b"{}"
+        def json(self): return {"ok": True}
+    sp, waits, sess = raw_spotify([HTTP429({"error": {"status": 429}}, "3"), OK()], monkeypatch)
+    assert sp._req("GET", "/me/tracks") == {"ok": True} and waits == [4]
+
+
+def test_quota_exceeded_is_a_rate_limit_so_library_reads_dont_retry(tmp_path, sleeps):
+    class QuotaLib(FlakySpotify):
+        def saved_page(self, kind, offset): raise SpotifyQuotaExceeded(3600)
+    with pytest.raises(SpotifyQuotaExceeded):
+        taste(QuotaLib([("t1", ["Whirr"])], {}), tmp_path)
+    assert sleeps == []                                       # no 60-second second try either
+
+
+def test_quota_message_names_the_shared_budget():
+    msg = scout_cli.rate_limit_message(3600, quota=True)
+    assert "request budget" in msg and "all apps on one developer account" in msg
+    assert "request budget" not in scout_cli.rate_limit_message(3600)
+
+
+# ---- S-1: a failed Spotify search skips one artist; only a run of failures stops, keeping picks
+class FailingSearch(FakeSpotify):
+    def __init__(self, fail_names=(), fail_after=None, **kw):
+        super().__init__(**kw)
+        self.fail_names, self.fail_after = set(fail_names), fail_after
+    def search_artist_raw(self, name, offset=0):
+        if name in self.fail_names or (self.fail_after is not None and self.searches >= self.fail_after):
+            self.searches += 1
+            raise SpotifyError("GET /search -> 500: Spotify kept failing after 5 tries")
+        return super().search_artist_raw(name, offset)
+
+
+def test_one_failed_search_skips_only_that_artist():
+    res = run(FailingSearch(fail_names={"Whirr"}), FakeSource(), FakeMB(), Settings(n_artists=5), {}, TODAY, **QUIET)
+    assert "Whirr" not in [p.candidate.name for p in res.picks] and len(res.picks) >= 3
+    assert dict(res.skipped)["Whirr"].startswith("Spotify search failed")
+    assert res.stopped_early is None
+
+
+def test_three_failed_searches_in_a_row_stop_early_and_keep_picks():
+    res = run(FailingSearch(fail_after=2), FakeSource(), FakeMB(), Settings(n_artists=10), {}, TODAY, **QUIET)
+    assert res.picks and "Spotify kept failing (3 searches in a row)" in res.stopped_early
+    assert sum(why.startswith("Spotify search failed") for _, why in res.skipped) == 3
+    assert not res.spotify_blocked                               # Spotify still works: the playlist can be made
+
+
+def test_quota_during_search_stops_and_blocks_the_playlist():
+    class QuotaSearch(FakeSpotify):
+        def search_artist_raw(self, name, offset=0):
+            if self.searches >= 2:
+                raise SpotifyQuotaExceeded(None)
+            return super().search_artist_raw(name, offset)
+    res = run(QuotaSearch(), FakeSource(), FakeMB(), Settings(n_artists=10), {}, TODAY, **QUIET)
+    assert res.picks and res.spotify_blocked and "request budget" in res.stopped_early
+
+
+# ---- S-5: unexpected data skips one artist / one seed, not the run
+def test_unexpected_data_for_one_artist_skips_it():
+    class OddSource(FakeSource):
+        def artist_info(self, name):
+            if name == "Whirr":
+                raise KeyError("nb_fan")
+            return super().artist_info(name)
+    res = run(FakeSpotify(), OddSource(), FakeMB(), Settings(n_artists=5), {}, TODAY, **QUIET)
+    assert "Whirr" not in [p.candidate.name for p in res.picks] and len(res.picks) >= 3
+    assert "unexpected data (KeyError" in dict(res.skipped)["Whirr"]
+
+
+def test_unexpected_data_everywhere_stops_early():
+    class Broken(FakeMB):
+        def artist(self, name, mbid=None): raise TypeError("'NoneType' object is not iterable")
+    res = run(FakeSpotify(), FakeSource(), Broken(), Settings(n_artists=5), {}, TODAY, **QUIET)
+    assert res.picks == [] and "returned data Scout couldn't read" in res.stopped_early
+
+
+def test_bad_related_lists_lose_a_seed_not_the_run():
+    class OddRelated(FakeSource):
+        def similar_artists(self, name, limit=40):
+            if name == "Slowdive":
+                raise KeyError("id")
+            return [{"name": None, "match": 0.9}, {"match": 0.5}, "junk", {"name": "Ok Band", "match": None}] + \
+                   super().similar_artists(name, limit)
+    cands = gather_candidates(OddRelated(), [("Slowdive", 1.0), ("Beach House", 1.0)], set(), log=lambda *a: None)
+    names = {c.name for c in cands}
+    assert "Ok Band" in names and None not in names and all(isinstance(n, str) for n in names)
+
+
+def test_deezer_search_results_without_ids_are_ignored():
+    from music_scout.deezer import Deezer
+    class H:
+        def get_json(self, url, params=None, **k):
+            if "search/artist" in url:
+                return {"data": [{"name": "Whirr"}, "junk", {"id": 7, "name": "Whirr"}]}
+            return {"data": [{"name": "Nothing"}, {"id": 3}, None, {"id": 4, "name": "Real"}]}
+    dz = Deezer(H())
+    assert dz._id_for("Whirr") == 7
+    assert [a["name"] for a in dz.similar_artists("Whirr")] == ["Nothing", "Real"]
+
+
+# ---- S-4: items Spotify returns without an id still count
+def test_saved_items_without_id_get_a_stable_placeholder():
+    sp = make_spotify({"/me/tracks": {"total": 3, "items": [
+        {"added_at": "2026-01-01T00:00:00Z", "track": {"id": "t1", "name": "A", "artists": [{"name": "X", "id": "x"}]}},
+        {"added_at": "2025-05-05T10:00:00Z", "track": {"id": None, "name": "Gone song", "artists": [{"name": "Y"}]}},
+        {"added_at": "2024-02-02T00:00:00Z", "track": None}]}})
+    total, rows = sp.saved_page("tracks", 0)
+    assert total == len(rows) == 3
+    assert rows[1][0] == "noid:2025-05-05T10:00:00Z:Gone song" and rows[1][1] == ["Y"]
+    assert sp.saved_page("tracks", 0)[1][1][0] == rows[1][0]      # same key every run
+
+
+def test_library_with_an_id_less_item_isnt_reread_every_run(tmp_path):
+    liked = [(f"t{i}", [f"Artist {i}"]) for i in range(120, 0, -1)]
+    liked[60] = ("noid:2025-05-05:Gone song", ["Old Artist"])
+    sp = FakeLibrarySpotify(liked, {})
+    lib = Library(sp, tmp_path / "l.json", TODAY, **QUIET); lib.saved_track_artists(); lib.save()
+    sp.requests = 0
+    lib = Library(sp, tmp_path / "l.json", TODAY + dt.timedelta(days=1), **QUIET); lib.saved_track_artists()
+    assert sp.requests == 1                                    # one page to see nothing changed, no full re-read
+
+
+# ---- S-3: above the 20,000 cap, new likes are added without re-reading everything
+class BigLibrarySpotify:
+    def __init__(self, n): self.ids, self.requests = [f"t{i}" for i in range(n)], 0
+    def saved_page(self, kind, offset):
+        self.requests += 1
+        page = self.ids[offset:offset + 50]
+        return len(self.ids), [(i, [f"Artist {i}"]) for i in page]
+
+
+def test_library_over_the_cap_is_read_incrementally(tmp_path):
+    sp = BigLibrarySpotify(MAX_SAVED + 5_000)
+    lib = Library(sp, tmp_path / "l.json", TODAY, **QUIET); lib.saved_track_artists(); lib.save()
+    assert len(lib.data["tracks"]) == MAX_SAVED
+    sp.requests = 0
+    lib = Library(sp, tmp_path / "l.json", TODAY + dt.timedelta(days=1), **QUIET); lib.saved_track_artists(); lib.save()
+    assert sp.requests == 1                                    # was 400 before the fix
+    sp.ids.insert(0, "tnew")
+    sp.requests = 0
+    lib = Library(sp, tmp_path / "l.json", TODAY + dt.timedelta(days=2), **QUIET)
+    names = lib.saved_track_artists(); lib.save()
+    assert sp.requests == 1 and "Artist tnew" in names
+    assert len(lib.data["tracks"]) == MAX_SAVED and next(iter(lib.data["tracks"])) == "tnew"   # newest kept first

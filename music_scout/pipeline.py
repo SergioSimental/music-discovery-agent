@@ -1,21 +1,25 @@
 """The agent loop: learn your taste -> learn from past picks -> fan out to similar artists
--> vet each one -> pick tracks.
+-> vet each one -> pick tracks -> balance the playlist.
 
-`source` is the discovery service: Deezer (default, free) or Last.fm (optional, needs Pro).
-`dates` supplies release dates for the release-pace check (Deezer).
-`feedback` (optional) is the FeedbackStore that learns from what you did with earlier Scout playlists.
+`source`   discovery service: Deezer (default, free) or Last.fm (optional, needs Pro)
+`dates`    Deezer, for release dates and track popularity
+`extra`    Wikidata / Wikipedia / Discogs clients (optional) for the AI check
+`feedback` FeedbackStore that learns from what you did with earlier Scout playlists (optional)
 Spotify is only touched to read your library and, for artists that pass vetting, to find tracks.
 """
 from __future__ import annotations
 
 import datetime as dt
+import math
+import time
 from collections import defaultdict
 from dataclasses import dataclass, field
 
 from .http import ServiceUnavailable
-from .spotify import SpotifyError, SpotifyRateLimited
-from .util import norm
-from .vetting import Evidence, Vetting, vet
+from .spotify import SpotifyError, SpotifyQuotaExceeded, SpotifyRateLimited
+from .tracks import choose_tracks
+from .util import norm, spotify_artist_id
+from .vetting import VERSION as VETTING_VERSION, Evidence, Vetting, vet
 
 RANGE_WEIGHTS = {"short_term": 1.2, "medium_term": 1.0, "long_term": 0.8}
 
@@ -29,10 +33,16 @@ KNOWN_SOURCES = [
 ]
 
 OVERLAP_BONUS = 0.35      # per extra seed a candidate is related to
-HIT_NEAR_BONUS = 0.15     # per past hit a candidate is related to
+HIT_NEAR_BONUS = 0.15     # per past hit a candidate is related to (that isn't already one of its seeds)
 MISS_NEAR_PENALTY = 0.10  # per past miss a candidate is related to
+MAX_LEARNED_BOOST = 1.30
 MAX_HIT_SEEDS = 10
-MAX_OUTAGE_STREAK = 5   # stop after this many artists in a row couldn't be checked
+MAX_PER_SEED = 3          # picks found mainly through any one seed
+MAX_OUTAGE_STREAK = 5     # stop after this many artists in a row couldn't be checked
+MAX_UNEXPECTED_STREAK = 5    # stop after this many artists in a row hit unexpected data
+MAX_SPOTIFY_ERROR_STREAK = 3  # stop after this many Spotify search failures in a row (each already retried 5 times)
+EXTRA_SOURCE_STRIKES = 3  # stop asking an extra source (Wikidata, Discogs...) after this many failures in a row
+VERDICT_DAYS = 14         # remember rejected artists this long
 
 
 @dataclass
@@ -44,7 +54,9 @@ class Settings:
     adapt_max_listeners: bool = False   # let past hits move the mainstream cutoff
     include_unverified: bool = False
     repeat_after_days: int = 180
+    balance: float = 0.6                # share of the playlist reserved for your own taste
     lastfm_user: str | None = None
+    preview: bool = False               # dry run: don't save long-term changes like the learned cutoff
     extra_known: tuple[str, ...] = ()   # names from data/known_artists.txt
     manual_plus: dict = field(default_factory=dict)    # from data/feedback.txt: {key: name}
     manual_minus: dict = field(default_factory=dict)
@@ -57,17 +69,25 @@ class Candidate:
     mbid: str | None = None
     score: float = 0.0
     because: list[str] = field(default_factory=list)
+    contrib: dict = field(default_factory=dict)        # seed -> points it contributed
+    own_taste: bool = False                            # found through one of your top artists
     near_hits: list[str] = field(default_factory=list)
     near_misses: list[str] = field(default_factory=list)
+    link_solid: bool = False   # linked to Spotify through an id or recording codes, not just a name
 
     @property
     def adjust(self) -> float:
-        return max(0.2, 1 + HIT_NEAR_BONUS * len(self.near_hits) - MISS_NEAR_PENALTY * len(self.near_misses))
+        raw = 1 + HIT_NEAR_BONUS * len(self.near_hits) - MISS_NEAR_PENALTY * len(self.near_misses)
+        return min(MAX_LEARNED_BOOST, max(0.2, raw))
 
     @property
     def rank_score(self) -> float:
         # Artists near several of your favourites beat one-off matches; past hits and misses nudge it.
         return self.score * (1 + OVERLAP_BONUS * (len(set(self.because)) - 1)) * self.adjust
+
+    @property
+    def main_seed(self) -> str:
+        return max(self.contrib, key=self.contrib.get) if self.contrib else ""
 
 
 @dataclass
@@ -79,6 +99,8 @@ class Pick:
     tags: list[str]
     spotify_url: str | None
     audience_label: str = "fans"
+    link_note: str | None = None
+    spotify_id: str | None = None
 
 
 @dataclass
@@ -89,56 +111,114 @@ class Result:
     dropped: list[tuple[Candidate, Vetting]] = field(default_factory=list)
     skipped: list[tuple[str, str]] = field(default_factory=list)
     stopped_early: str | None = None
+    notices: list[str] = field(default_factory=list)   # run-level messages, e.g. a source that was skipped
+    aliases: list[tuple[str, str, str]] = field(default_factory=list)   # (other name, Spotify artist name, since)
     spotify_blocked: bool = False
     new_removals: int = 0
     max_listeners: int | None = None
     max_listeners_learned: bool = False
+    cutoff_line: str | None = None      # plain explanation of the mainstream cutoff for the report
+    balance: float = 0.6
 
 
-def build_taste(library, source, lastfm_user: str | None = None, extra_known=(), log=print):
+# When Spotify keeps failing on one part of your library (after its 5 quick retries), wait this long
+# and try that part once more. Then fall back to last run's saved copy. Never more than one extra try.
+RETRY_WAIT_SECONDS = 60
+
+
+def _read_with_retry(read, label: str, log, wait: float):
+    """read() once; if it fails (not a rate-limit block), wait and try exactly once more.
+    Returns (result, None) or (None, the last error)."""
+    for attempt in (1, 2):
+        try:
+            return read(), None
+        except SpotifyRateLimited:
+            raise   # no point continuing: every further request would fail too
+        except Exception as e:  # noqa: BLE001
+            if attempt == 2:
+                return None, e
+            log(f"  (couldn't read {label}: {str(e)[:120]}; trying once more in {wait:.0f}s)")
+            time.sleep(wait)
+    return None, None
+
+
+def build_taste(library, source, lastfm_user: str | None = None, extra_known=(), log=print,
+                retry_wait: float = RETRY_WAIT_SECONDS):
     """Returns (artists you already know, [(seed, weight)] strongest first, view of your library).
     The view maps each part of your library (liked, albums, followed, playlists, recent, top_short)
-    to the artist keys in it; feedback uses it to see what you did with past recommendations."""
+    to the artist keys in it, plus "_names": {key: display name}."""
     known: set[str] = set()
     weights: dict[str, float] = defaultdict(float)
-    display: dict[str, str] = {}
-    view: dict[str, set[str]] = {}
+    names: dict[str, str] = {}
+    view: dict = {"_fresh": set(), "_notices": []}
     for time_range, w in RANGE_WEIGHTS.items():
-        artists = library.top_artists(time_range)
+        artists, err = _read_with_retry(lambda: library.top_artists(time_range), f"top artists ({time_range})",
+                                        log, retry_wait)
+        if err is not None:
+            raise SpotifyError(f"couldn't read your top artists after a second try: {str(err)[:200]}")
         n = max(len(artists), 1)
         keys = set()
         for rank, a in enumerate(artists):
             k = norm(a["name"])
-            display.setdefault(k, a["name"])
+            names.setdefault(k, a["name"])
             keys.add(k)
             weights[k] += w * (1 - rank / n)
         known |= keys
         if time_range == "short_term":
             view["top_short"] = keys
+            view["_fresh"].add("top_short")
     # Everything else in your library counts as "already known". Each part is optional:
-    # if Spotify refuses one (endpoint changed, permission missing), the rest still work.
+    # if Spotify refuses one (endpoint changed, permission missing, an outage), the rest still work.
+    # A part that fails twice is taken from last run's saved copy when there is one. Either way it's
+    # left out of "_fresh", so learning never mistakes a failed read for you removing things.
     for label, method, part in KNOWN_SOURCES:
-        try:
-            names = {norm(n) for n in getattr(library, method)()}
-            view[part] = names
-            known.update(names)
-            log(f"  {len(names):>5} artists from {label}")
-        except SpotifyRateLimited:
-            raise   # no point continuing: every further request would fail too
-        except Exception as e:  # noqa: BLE001
-            log(f"  (couldn't read {label}: {str(e)[:120]})")
+        found, err = _read_with_retry(lambda: list(getattr(library, method)()), label, log, retry_wait)
+        fresh = err is None
+        if not fresh:
+            cached = library.cached_artists(part) if hasattr(library, "cached_artists") else None
+            reason = str(err)[:120]
+            if cached is None:
+                log(f"  (couldn't read {label}: {reason}; no saved copy, so it's left out this run)")
+                view["_notices"].append(f"Spotify wouldn't give your {label}, even on a second try, and there "
+                                        f"was no saved copy. Artists from it may be recommended, and reactions "
+                                        f"there weren't updated this run.")
+                continue
+            found, saved_on = cached
+            when = f" from {_day(saved_on)}" if saved_on else ""
+            log(f"  (couldn't read {label}: {reason}; using the saved copy{when})")
+            view["_notices"].append(f"Spotify wouldn't give your {label}, even on a second try: used the saved "
+                                    f"copy{when} instead. Reactions there weren't updated this run.")
+        for n_ in found:
+            names.setdefault(norm(n_), n_)
+        keys = {norm(n_) for n_ in found}
+        view[part] = keys
+        known |= keys
+        if fresh:
+            view["_fresh"].add(part)
+            log(f"  {len(keys):>5} artists from {label}")
+        else:
+            log(f"  {len(keys):>5} artists from {label} (saved copy)")
     if lastfm_user:
-        known.update(norm(n) for n in source.user_top_artists(lastfm_user))
-    known.update(norm(n) for n in extra_known if n.strip())
+        known.update(norm(n_) for n_ in source.user_top_artists(lastfm_user))
+    known.update(norm(n_) for n_ in extra_known if n_.strip())
+    view["_names"] = names
+    if hasattr(library, "known_artist_ids"):
+        view["_ids"] = library.known_artist_ids()   # Spotify artist id -> name
     ranked = sorted(weights, key=weights.get, reverse=True)
-    return known, [(display[k], weights[k]) for k in ranked], view
+    return known, [(names[k], weights[k]) for k in ranked], view
 
 
 def learn_from_feedback(feedback, spotify, library, view, settings: Settings, today: dt.date, log) -> int:
     """Update the feedback memory with what you did since last run. Returns new removals found."""
+    feedback.repair_names(view.get("_names", {}))
     feedback.observe_library(view, today)
     feedback.observe_manual(settings.manual_plus, settings.manual_minus, today)
     snapshots = getattr(library, "scout_snapshots", None)
+    events = getattr(library, "recent_events", None)
+    if events is not None:
+        feedback.observe_plays(events, feedback.scout_playlist_ids() | set(snapshots or {}), today)
+    else:
+        feedback.observe_recent(view.get("recent", set()), today)
     if snapshots is None:   # playlists couldn't be read this run: don't mistake that for deletions
         return 0
     new = 0
@@ -156,9 +236,12 @@ def learn_from_feedback(feedback, spotify, library, view, settings: Settings, to
     return new
 
 
-def gather_candidates(source, seeds, exclude: set[str], log=print) -> list[Candidate]:
+def gather_candidates(source, seeds, exclude: set[str], log=print, own_seeds: set[str] = None) -> list[Candidate]:
+    """seeds: [(name, weight)]. own_seeds: names of seeds that are your own top artists
+    (the rest come from past Scout hits). Defaults to all seeds being your own."""
     if not seeds:
         return []
+    own_seeds = {s for s, _ in seeds} if own_seeds is None else own_seeds
     max_w = max(w for _, w in seeds) or 1.0
     cands: dict[str, Candidate] = {}
     for seed_name, w in seeds:
@@ -167,61 +250,243 @@ def gather_candidates(source, seeds, exclude: set[str], log=print) -> list[Candi
         except ServiceUnavailable as e:
             log(f"  (skipped seed {seed_name}: {e})")
             continue
-        for sim in similar:
-            k = norm(sim["name"])
+        except Exception as e:  # noqa: BLE001 - unexpected data from the source: lose one seed, not the run
+            log(f"  (skipped seed {seed_name}: unexpected data, {type(e).__name__}: {str(e)[:80]})")
+            continue
+        for sim in similar or []:
+            name = sim.get("name") if isinstance(sim, dict) else None
+            if not isinstance(name, str) or not name.strip():
+                continue
+            k = norm(name)
             if not k or k in exclude:
                 continue
             c = cands.get(k)
             if c is None:
-                c = cands[k] = Candidate(sim["name"], k, sim.get("mbid"))
-            c.score += sim["match"] * (w / max_w)
+                c = cands[k] = Candidate(name, k, sim.get("mbid"))
+            match = sim.get("match")
+            pts = (match if isinstance(match, (int, float)) else 0.0) * (w / max_w)
+            c.score += pts
+            c.contrib[seed_name] = c.contrib.get(seed_name, 0) + pts
             c.because.append(seed_name)
+            c.own_taste = c.own_taste or seed_name in own_seeds
     return list(cands.values())
 
 
 def mark_neighbours(cands: list[Candidate], source, hits: dict, misses: dict) -> None:
-    """Note which past hits / misses each candidate is related to (Deezer lists are cached)."""
+    """Note which past hits / misses each candidate is related to (Deezer lists are cached).
+    A hit that's already one of the candidate's seeds isn't counted again."""
     by_key = {c.key: c for c in cands}
     for names, attr in ((hits, "near_hits"), (misses, "near_misses")):
         for name in names.values():
             try:
                 similar = source.similar_artists(name, limit=40)
-            except ServiceUnavailable:
-                continue   # just no adjustment from this one
-            for sim in similar:
+            except Exception:  # noqa: BLE001 - outage or unexpected data: just no adjustment from this one
+                continue
+            for sim in similar or []:
+                if not isinstance(sim, dict) or not isinstance(sim.get("name"), str):
+                    continue
                 c = by_key.get(norm(sim["name"]))
-                if c is not None and name not in getattr(c, attr):
-                    getattr(c, attr).append(name)
+                if c is None or name in getattr(c, attr):
+                    continue
+                if attr == "near_hits" and name in c.because:
+                    continue   # already counted once, as a seed
+                getattr(c, attr).append(name)
+
+
+class ExtraSourceGuard:
+    """Stops asking an extra source for the rest of the run once it has failed several times in a row,
+    so one refusing service doesn't slow every artist down with retries."""
+    def __init__(self, log=print, notices=None):
+        self.strikes: dict[str, int] = {}
+        self.off: dict[str, str] = {}
+        self.log, self.notices = log, notices if notices is not None else []
+
+    def call(self, label: str, fn, notes: list[str]):
+        if label in self.off:
+            return None
+        try:
+            value = fn()
+            self.strikes[label] = 0
+            return value
+        except ServiceUnavailable as e:
+            self.strikes[label] = self.strikes.get(label, 0) + 1
+            notes.append(f"({label} not checked: {e.reason})")
+            if self.strikes[label] >= EXTRA_SOURCE_STRIKES:
+                self.off[label] = e.reason
+                msg = (f"{label} was skipped for the rest of this run after {EXTRA_SOURCE_STRIKES} failures "
+                       f"in a row ({e.host}: {e.reason})")
+                self.notices.append(msg)
+                self.log(f"  ! {msg}")
+            return None
+
+
+def gather_evidence(c: Candidate, source, dates, mb, extra, today: dt.date, guard: ExtraSourceGuard | None = None):
+    """Collect everything the AI check looks at. Core sources (Deezer/Last.fm, MusicBrainz) must answer,
+    or ServiceUnavailable is raised. Extra sources (Wikidata, Wikipedia, Discogs) are best effort."""
+    guard = guard or ExtraSourceGuard(log=lambda *_: None)
+    info = source.artist_info(c.name) or {}
+    mb_artist = mb.artist(c.name, c.mbid or info.get("mbid"))
+    release_dates = dates.release_dates(c.name)
+    wd = dc = None
+    bio = info.get("bio", "")
+    notes = []
+    if extra is not None and mb_artist:
+        if mb_artist.get("wikidata") and extra.wikidata:
+            wd = guard.call("Wikidata", lambda: extra.wikidata.artist(mb_artist["wikidata"]), notes)
+            if wd and wd.get("enwiki_title") and extra.wikipedia:
+                summary = guard.call("Wikipedia", lambda: extra.wikipedia.summary(wd["enwiki_title"]), notes)
+                bio = (bio + " " + (summary or "")).strip()
+        if mb_artist.get("discogs") and extra.discogs:
+            dc = guard.call("Discogs", lambda: extra.discogs.artist(mb_artist["discogs"]), notes)
+    ev = Evidence(
+        name=c.name, today=today, tags=info.get("tags", []), bio=bio, audience=info.get("listeners"),
+        audience_label=source.audience_label, audience_tiers=source.audience_tiers, source_name=source.name,
+        mb=mb_artist, wikidata=wd, discogs=dc, release_dates=release_dates, notes=notes,
+        discogs_linked=bool((mb_artist or {}).get("discogs")) and extra is not None and getattr(extra, "discogs", None) is not None
+                       and "Discogs" not in getattr(guard, "off", {}),
+    )
+    return info, ev, mb_artist, wd
+
+
+def link_spotify(c: Candidate, spotify, dates, mb_artist, wd, n: int, used: set[str] = frozenset()):
+    """Find the artist on Spotify and choose their tracks. Tries, in order: MusicBrainz's Spotify link,
+    the name, Wikidata's Spotify link, then exact recording codes (ISRC) from Deezer.
+    Tracks already put in an earlier Scout playlist (`used`) aren't picked again.
+    Returns (tracks, artist url, note) or (None, None, reason)."""
+    try:
+        popularity = dates.top_tracks_detail(c.name)
+    except ServiceUnavailable:
+        popularity = []
+    mb_ids = list((mb_artist or {}).get("spotify_ids", []))
+    wd_ids = [i for i in (wd or {}).get("spotify_ids", []) if i not in mb_ids]
+
+    raw = spotify.search_artist_raw(c.name)
+    r = choose_tracks(raw, c.name, n, popularity, mb_ids[0] if mb_ids else None, exclude=used)
+    if r and len([t for t in r["tracks"] if t["role"] == "own"]) < n and len(raw) >= 10:
+        raw = raw + spotify.search_artist_raw(c.name, offset=10)     # not enough of their own songs yet
+        r = choose_tracks(raw, c.name, n, popularity, r["artist_id"], exclude=used) or r
+    note = None
+    c.link_solid = bool(r and r["how"] == "id" and mb_ids and not r.get("warning"))
+    if r and r["how"] == "name" and mb_ids:
+        note = "MusicBrainz's Spotify link didn't match; matched by name"
+    if r and r.get("warning"):
+        note = (note + ". " if note else "") + r["warning"] + " (check it's the right artist)"
+
+    if not r or not r["tracks"]:
+        for wid in wd_ids:
+            r = choose_tracks(raw, c.name, n, popularity, wid, exclude=used)
+            if r and r["how"] == "id" and r["tracks"]:
+                note = "linked through Wikidata's Spotify link"
+                c.link_solid = True
+                break
+            r = None
+
+    if not r or not r["tracks"]:
+        found = []
+        for p in [p for p in popularity if p.get("own")][:3]:
+            isrc = p.get("isrc")
+            if not isrc and p.get("id"):
+                try:
+                    isrc = dates.track_isrc(p["id"])
+                except ServiceUnavailable:
+                    isrc = None
+            if isrc:
+                t = spotify.search_isrc(isrc)
+                if t:
+                    found.append(t)
+        if found:
+            counts: dict[str, int] = {}
+            for t in found:
+                for a in t["artists"]:
+                    counts[a["id"]] = counts.get(a["id"], 0) + 1
+            best = max(counts, key=counts.get)
+            r = choose_tracks(found, c.name, n, popularity, best, exclude=used)
+            if r and r["tracks"]:
+                note = "linked by exact recording codes (ISRC)"
+                c.link_solid = True
+
+    if not r or not r["tracks"]:
+        return None, None, "couldn't link to Spotify (tried MusicBrainz link, name, Wikidata link, recording codes)"
+    return r["tracks"], r["artist_url"], note
+
+
+def _target_name(why: str) -> str:
+    """'same Spotify artist as Ariel Pink, recommended Dec 7' -> 'Ariel Pink'."""
+    for lead in ("same Spotify artist as ", "already in your Spotify library as "):
+        if why.startswith(lead):
+            return why[len(lead):].split(", ")[0]
+    return ""
+
+
+def _day(iso: str) -> str:
+    d = dt.date.fromisoformat(iso)
+    return f"{d:%b} {d.day}"
+
+
+def spotify_id_exclusions(feedback, view: dict, recent: set[str], blocked: set[str], hits: dict) -> dict[str, str]:
+    """Spotify artist id -> why an artist with that id shouldn't be picked. Names differ between sites
+    ("Ariel Pink's Haunted Graffiti" on Deezer is "Ariel Pink" on Spotify), ids don't."""
+    out: dict[str, str] = {}
+    if feedback is not None:
+        for sid, key in feedback.spotify_index().items():
+            a = feedback.data["artists"][key]
+            if key in blocked:
+                out[sid] = f"same Spotify artist as {a['name']}, which you removed or marked '-'"
+            elif key in hits:
+                out[sid] = f"same Spotify artist as {a['name']}, already one of your Scout hits"
+            elif key in recent:
+                out[sid] = f"same Spotify artist as {a['name']}, recommended {_day(max(a['recommended']))}"
+    for sid, name in (view.get("_ids") or {}).items():
+        out.setdefault(sid, f"already in your Spotify library as {name}")
+    return out
 
 
 def run(spotify, source, mb, settings: Settings, history: dict[str, str], today: dt.date,
-        log=print, library=None, dates=None, feedback=None) -> Result:
+        log=print, library=None, dates=None, feedback=None, extra=None, verdicts: dict | None = None,
+        retry_wait: float | None = None) -> Result:
     library = library or spotify
     dates = dates or source
+    verdicts = {} if verdicts is None else verdicts
+    used_tracks = {t["uri"] for p in (feedback.data["playlists"] if feedback is not None else []) for t in p["tracks"]}
     log("Reading your Spotify library...")
-    known, seeds, view = build_taste(library, source, settings.lastfm_user, settings.extra_known, log)
+    known, seeds, view = build_taste(library, source, settings.lastfm_user, settings.extra_known, log,
+                                     **({"retry_wait": retry_wait} if retry_wait is not None else {}))
     if hasattr(library, "save"):
         library.save()
     seeds = seeds[: settings.n_seeds]
-    result = Result(seeds=[s for s, _ in seeds])
+    own_seeds = {s for s, _ in seeds}
+    result = Result(seeds=[s for s, _ in seeds], balance=settings.balance)
+    result.notices.extend(view.get("_notices", []))
+    guard = ExtraSourceGuard(log, result.notices)
+    # Which extra sources this run can use. A remembered rejection only counts if it was made with the
+    # same sources: when a source is added (e.g. a Discogs token), rejected artists are checked again.
+    sources_used = ",".join(n for n in ("wikidata", "wikipedia", "discogs") if extra is not None and getattr(extra, n, None))
 
     # ---- learn from earlier Scout playlists ----------------------------------
     hits, misses, blocked = {}, {}, set()
     result.max_listeners = settings.max_listeners
     if feedback is not None:
         result.new_removals = learn_from_feedback(feedback, spotify, library, view, settings, today, log)
-        hits = {k: v[0] for k, v in feedback.hits(today).items()}
+        all_hits = feedback.hits(today)
+        hits = {k: v[0] for k, v in all_hits.items()}
         misses = feedback.misses(today)
         blocked = feedback.blocked()
         seed_keys = {norm(s) for s, _ in seeds}
-        for key, (name, aff) in list(feedback.hits(today).items())[:MAX_HIT_SEEDS]:
+        for key, (name, aff) in list(all_hits.items())[:MAX_HIT_SEEDS]:
             if key not in seed_keys:
                 seeds.append((name, min(aff / 4, 2.0)))   # a liked discovery becomes a starting point
                 result.hit_seeds.append(name)
         if settings.adapt_max_listeners and settings.max_listeners:
-            learned = feedback.suggested_max_audience(today, settings.max_listeners)
-            if learned:
+            learned = feedback.learned_max_audience(today, settings.max_listeners, commit=not settings.preview)
+            if learned and learned != settings.max_listeners:
                 result.max_listeners, result.max_listeners_learned = learned, True
+            result.cutoff_line = feedback.cutoff_explanation()
+        elif settings.max_listeners:
+            result.cutoff_line = f"Mainstream cutoff: {settings.max_listeners:,} fans (set with --max-listeners)."
+        else:
+            result.cutoff_line = "Mainstream cutoff: none (--max-listeners 0)."
+        if result.cutoff_line:
+            log(f"  {result.cutoff_line}")
         log(f"  learning from {len(hits)} past hits and {len(misses)} misses"
             + (f"; {result.new_removals} newly removed tracks" if result.new_removals else ""))
 
@@ -231,69 +496,164 @@ def run(spotify, source, mb, settings: Settings, history: dict[str, str], today:
     }
     log(f"  {len(known)} artists you already know; seeding from: {', '.join(s for s, _ in seeds[:8])}...")
 
+    # The same artists, recognised by Spotify id: catches other spellings of a name.
+    id_reasons = spotify_id_exclusions(feedback, view, recent, blocked, hits)
+    # Other names seen before for the same Spotify artist: dropped straight away while the reason holds,
+    # for up to 90 days. After that the name is checked again from scratch.
+    aliases = feedback.current_aliases(today) if feedback is not None else {}
+    same_as = {k for k, a in aliases.items() if a.get("id") in id_reasons}
+    result.aliases = sorted((aliases[k]["name"], aliases[k].get("as", ""), aliases[k]["date"]) for k in same_as)
+
     log(f"Looking for nearby artists on {source.name}...")
-    cands = gather_candidates(source, seeds, known | recent | blocked | set(hits), log)
+    cands = gather_candidates(source, seeds, known | recent | blocked | set(hits) | same_as, log, own_seeds)
     if hits or misses:
         mark_neighbours(cands, source, hits, misses)
     cands.sort(key=lambda c: c.rank_score, reverse=True)
     log(f"  {len(cands)} new-to-you candidates")
 
-    max_checks = settings.n_artists * 10
-    outage_streak = 0
-    for i, c in enumerate(cands):
-        if len(result.picks) >= settings.n_artists or i >= max_checks:
-            break
+    # ---- vet and pick, keeping the playlist balanced ----------------------------
+    total = settings.n_artists
+    learned_slots = total - math.ceil(total * settings.balance)
+    per_seed: dict[str, int] = defaultdict(int)
+    state = {"checks": 0, "outage_streak": 0, "learned": 0, "spotify_errors": 0}
+    picked_ids: dict[str, str] = {}   # Spotify id -> name, picks in this run
+    max_checks = total * 10
 
-        # 1. Vet with Deezer/Last.fm + MusicBrainz only: no Spotify requests for rejected artists.
+    def try_pick(c: Candidate) -> bool | None:
+        """Vet and link one candidate. True = picked, False = not, None = stop the run."""
+        cached = verdicts.get(c.key)
+        if (cached and cached.get("version") == VETTING_VERSION
+                and cached.get("sources") == sources_used
+                and (today - dt.date.fromisoformat(cached["date"])).days < VERDICT_DAYS
+                and not (settings.include_unverified and cached["verdict"] == "unverified")):
+            result.dropped.append((c, Vetting(cached["verdict"], cached["score"],
+                                              cached["reasons"] + [f"(checked {cached['date']})"])))
+            return False
+        state["checks"] += 1
         try:
-            info = source.artist_info(c.name) or {}
-            listeners = info.get("listeners")
-            if result.max_listeners and listeners and listeners > result.max_listeners:
-                result.skipped.append((c.name, f"too mainstream ({listeners:,} {source.audience_label})"))
-                continue
-            mb_artist = mb.artist(c.name, c.mbid or info.get("mbid"))
-            release_dates = dates.release_dates(c.name)
-            preferred = source.top_tracks(c.name, limit=8)
+            info, ev, mb_artist, wd = gather_evidence(c, source, dates, mb, extra, today, guard)
         except ServiceUnavailable as e:
             # Never vet on partial evidence: skip this artist rather than guess.
-            outage_streak += 1
+            state["outage_streak"] += 1
             result.skipped.append((c.name, f"couldn't be checked ({e})"))
             log(f"  ? {c.name}: skipped, {e}")
-            if outage_streak >= MAX_OUTAGE_STREAK:
+            if state["outage_streak"] >= MAX_OUTAGE_STREAK:
                 result.stopped_early = f"{e.host} stopped responding after {len(result.picks)} artists"
                 log(f"  ! {result.stopped_early}; keeping what was found so far")
-                break
-            continue
-        outage_streak = 0
-        v = vet(Evidence(
-            name=c.name,
-            today=today,
-            tags=info.get("tags", []),
-            bio=info.get("bio", ""),
-            audience=listeners,
-            audience_label=source.audience_label,
-            audience_tiers=source.audience_tiers,
-            source_name=source.name,
-            mb=mb_artist,
-            release_dates=release_dates,
-        ))
+                return None
+            return False
+        state["outage_streak"] = 0
+        listeners = info.get("listeners")
+        if result.max_listeners and listeners and listeners > result.max_listeners:
+            result.skipped.append((c.name, f"too mainstream ({listeners:,} {source.audience_label})"))
+            return False
+        v = vet(ev)
         if not (v.keep or (settings.include_unverified and v.verdict == "unverified")):
             result.dropped.append((c, v))
+            if not ev.notes and not guard.off:
+                # Only remember verdicts made on complete evidence: if a source failed, check again next time.
+                verdicts[c.key] = {"date": today.isoformat(), "version": VETTING_VERSION, "sources": sources_used,
+                                   "verdict": v.verdict, "score": v.score, "reasons": v.reasons}
             log(f"  x {c.name}: {v.verdict}")
-            continue
-
-        # 2. Only now ask Spotify: one (cached) search for this artist's tracks.
-        spotify_id = next(iter((mb_artist or {}).get("spotify_ids", [])), None)
+            return False
         try:
-            tracks, url = spotify.artist_tracks(c.name, settings.tracks_per_artist, preferred, spotify_id)
+            tracks, url, note = link_spotify(c, spotify, dates, mb_artist, wd, settings.tracks_per_artist, used_tracks)
+        except SpotifyQuotaExceeded:
+            result.stopped_early = (f"Spotify's request budget for your developer account ran out after "
+                                    f"{len(result.picks)} artists")
+            result.spotify_blocked = True
+            log(f"  ! {result.stopped_early}; keeping what was found so far")
+            return None
         except SpotifyRateLimited as e:
             result.stopped_early = f"Spotify rate limit after {len(result.picks)} artists (asked to wait {e.retry_after:,}s)"
             result.spotify_blocked = True
             log(f"  ! {result.stopped_early}; keeping what was found so far")
-            break
+            return None
+        except SpotifyError as e:
+            # Spotify already retried this 5 times. Skip just this artist; only a run of failures stops the run.
+            state["spotify_errors"] += 1
+            result.skipped.append((c.name, f"Spotify search failed ({str(e)[:80]})"))
+            log(f"  ? {c.name}: Spotify search failed, skipped")
+            if state["spotify_errors"] >= MAX_SPOTIFY_ERROR_STREAK:
+                result.stopped_early = (f"Spotify kept failing ({MAX_SPOTIFY_ERROR_STREAK} searches in a row) after "
+                                        f"{len(result.picks)} artists")
+                log(f"  ! {result.stopped_early}; keeping what was found so far")
+                return None
+            return False
+        state["spotify_errors"] = 0
         if not tracks:
-            result.skipped.append((c.name, "not found on Spotify"))
+            result.skipped.append((c.name, note))
+            return False
+        sid = spotify_artist_id(url)
+        why = id_reasons.get(sid) if sid else None
+        if sid and why is None and sid in picked_ids:
+            why = f"same Spotify artist as {picked_ids[sid]}, already in this playlist"
+        if why:
+            result.skipped.append((c.name, why))
+            if feedback is not None and c.link_solid:
+                # Remembered only when the link is solid: a wrong same-name match mustn't hide an artist.
+                feedback.add_alias(c.key, c.name, sid, _target_name(why), today)
+                result.aliases.append((c.name, _target_name(why), today.isoformat()))
+            log(f"  = {c.name}: {why}")
+            return False
+        if sid:
+            picked_ids[sid] = c.name
+        result.picks.append(Pick(c, v, tracks, listeners, info.get("tags", [])[:4], url, source.audience_label,
+                                 note, sid))
+        per_seed[c.main_seed] += 1
+        if not c.own_taste:
+            state["learned"] += 1
+        log(f"  + {c.name} ({v.verdict}, score {v.score}{', learned' if not c.own_taste else ''})")
+        return True
+
+    def guarded_pick(c: Candidate) -> bool | None:
+        """try_pick, but unexpected data from any source (a missing field, a wrong type) skips this one
+        artist instead of crashing the run. Several in a row stop the run early, keeping what was found."""
+        try:
+            outcome = try_pick(c)
+        except (SpotifyRateLimited, KeyboardInterrupt):
+            raise
+        except Exception as e:  # noqa: BLE001
+            state["unexpected"] = state.get("unexpected", 0) + 1
+            result.skipped.append((c.name, f"skipped: unexpected data ({type(e).__name__}: {str(e)[:80]})"))
+            log(f"  ? {c.name}: unexpected data, skipped ({type(e).__name__}: {e})")
+            if state["unexpected"] >= MAX_UNEXPECTED_STREAK:
+                result.stopped_early = (f"{MAX_UNEXPECTED_STREAK} artists in a row returned data Scout couldn't read, "
+                                        f"after {len(result.picks)} artists")
+                return None
+            return False
+        state["unexpected"] = 0
+        return outcome
+
+    # Pass 1: respect the balance and the per-seed cap; set aside what doesn't fit yet.
+    waiting = []
+    for c in cands:
+        if len(result.picks) >= total or state["checks"] >= max_checks:
+            break
+        if not c.own_taste and state["learned"] >= learned_slots:
+            waiting.append(c)
             continue
-        result.picks.append(Pick(c, v, tracks, listeners, info.get("tags", [])[:4], url, source.audience_label))
-        log(f"  + {c.name} ({v.verdict}, score {v.score})")
+        if per_seed[c.main_seed] >= MAX_PER_SEED:
+            waiting.append(c)
+            continue
+        if guarded_pick(c) is None:
+            return result
+    # Pass 2: if the playlist isn't full, use the best of what was set aside: first anything needed to
+    # reach your own-taste share (even past the per-seed cap), then the best of the rest.
+    own_quota = total - learned_slots
+    tried = set()
+    for c in [c for c in waiting if c.own_taste]:
+        own_now = sum(1 for p in result.picks if p.candidate.own_taste)
+        if own_now >= own_quota or len(result.picks) >= total or state["checks"] >= max_checks:
+            break
+        tried.add(c.key)
+        if guarded_pick(c) is None:
+            return result
+    for c in waiting:
+        if c.key in tried:
+            continue
+        if len(result.picks) >= total or state["checks"] >= max_checks:
+            break
+        if guarded_pick(c) is None:
+            return result
     return result

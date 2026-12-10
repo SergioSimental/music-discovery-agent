@@ -10,12 +10,14 @@ Spotify (your top artists + saved tracks)
    -> learn from earlier Scout playlists: what you followed, liked, saved, played or removed
    -> Deezer "related artists" from your top 20 + past discoveries you liked
       (discovery: Spotify's own API no longer allows this)
-   -> rank: closeness to your taste, boosted near past hits, lowered near past misses
+   -> rank: closeness to your taste, nudged up near past hits and down near past misses
    -> drop anything you already know: liked songs, saved albums, followed artists,
       your own playlists, recently played, plus data/known_artists.txt
    -> drop anything recommended in the last 180 days
-   -> vet each candidate: MusicBrainz history and links, Deezer release pace and fan count
-   -> one Spotify search per artist that passes -> 2 tracks each
+   -> vet each candidate against MusicBrainz, Wikidata, Wikipedia, Discogs and Deezer
+   -> link it to Spotify and pick its 2 best tracks (own songs first, one version per song)
+   -> check the Spotify artist id too: the same artist under another name is dropped
+   -> keep the playlist balanced: 60% found through your own top artists, the rest open
    -> new Spotify playlist + reports/scout-DATE.md
 ```
 
@@ -28,7 +30,8 @@ Last.fm is an optional upgrade (see "Using Last.fm instead" below).
   developer-mode apps since February 2026. You can also have only one developer-mode app, with up
   to 5 users.
 - **Python 3.10+**
-- Nothing else. Deezer and MusicBrainz need no account.
+- Nothing else is required. Deezer, MusicBrainz, Wikidata and Wikipedia need no account.
+  A free Discogs token is recommended (see "How the AI filter works").
 
 ## Setup (about 10 minutes)
 
@@ -92,7 +95,8 @@ SPOTIFY_CLIENT_ID=your client id
 SPOTIFY_CLIENT_SECRET=your client secret
 SPOTIFY_REDIRECT_URI=http://127.0.0.1:8888/callback
 ```
-Leave the Last.fm lines blank to use Deezer. Never share or commit `.env`: it holds your secret.
+Leave the Last.fm lines blank to use Deezer. Adding a free Discogs token as `DISCOGS_TOKEN=` is
+recommended (see "How the AI filter works"). Never share or commit `.env`: it holds your secret.
 
 ## Every session
 
@@ -115,8 +119,12 @@ Open a terminal, go to the folder, and turn on the environment. Your prompt then
 
 Inside an activated environment, plain `python` also works on macOS and Linux.
 
+Reports go in the `reports` folder: `scout-DATE.md` for a real run, `scout-DATE-preview.md` for a dry
+run. A second run on the same day gets `-2`, `-3`..., so a report is never overwritten.
+
 The first run opens a browser to log in to Spotify, once per computer. It's also slow (several
-minutes): it reads your whole Spotify library, and MusicBrainz allows 1 request per second. After that,
+minutes): it reads your whole Spotify library, MusicBrainz allows 1 request per second, and Discogs
+60 a minute. After that,
 the script remembers your library in `.cache/library.json` and only reads what changed: new liked songs
 and saved albums, and playlists you edited. If you unliked something, that list is re-read in full, so
 the picture stays complete. Every 30 days, or with `--refresh-library`, it re-reads everything.
@@ -130,6 +138,7 @@ Useful options (add them to the run command):
 | `--max-listeners 100000` | lower = more underground. `0` = no limit (default 1,000,000 Deezer fans) |
 | `--include-unverified` | keep artists it couldn't confirm either way (flagged in the report) |
 | `--public` | make the playlist public |
+| `--balance 70` | percent of the playlist reserved for artists found through your own top artists (default 60) |
 | `--lastfm-user NAME` | Last.fm source only: also skip artists from your Last.fm history |
 | `--repeat-after-days 90` | when an artist can come back (default 180) |
 | `--refresh-library` | re-read your whole Spotify library instead of only what changed |
@@ -146,6 +155,37 @@ Spotify requests; the count is printed at the end.
 If Spotify blocks the app anyway, the script stops and tells you how long to wait. Don't run it again
 before then, because further requests can extend the block. If MusicBrainz or Deezer drops out, the
 script retries, skips any artist it can't check, and still makes the playlist from what it found.
+
+Since July 2026, Spotify counts its request budget per developer account, not per app: every app on
+your developer account shares one budget. Heavy use of another app of yours can use up Music Scout's
+share too.
+
+If that budget runs out, Spotify answers "quota exceeded". Scout stops at once (Spotify asks apps not to
+retry), keeps the artists found so far in the report, and makes no playlist that run.
+
+### When something fails during a run
+
+- **A Spotify search fails** (after Spotify's own 5 retries): that one artist is skipped and listed under
+  "Skipped". Three failures in a row stop the run early; the artists found so far still become the
+  playlist and report.
+- **Deezer, MusicBrainz or another source sends data Scout can't read** (a missing field, say): that
+  artist, or that seed, is skipped and noted. Five artists in a row stop the run early, keeping what
+  was found.
+- **Very large libraries:** Scout keeps the newest 20,000 liked songs and 20,000 saved albums. Above that,
+  each run reads only what's new; the monthly full re-read catches anything you removed.
+
+### When Spotify fails on part of your library
+
+Each Spotify request is tried 5 times (waiting 1, 2, 4, 8, 16 seconds). If one part of your library
+still can't be read (liked songs, saved albums, follows or your playlists), Scout waits 60 seconds and
+tries that part **once** more. If that fails too, it uses the copy saved on the last run and says so in
+the report: "Spotify wouldn't give your liked songs, even on a second try: used the saved copy from
+Dec 9 instead."
+
+A part read from the saved copy still counts as "already known", so nothing you have is recommended.
+But reactions in it aren't updated that run: a failed read is never taken as you un-liking or
+un-following things. The next good run picks them up. A rate-limit block is never retried; the run
+stops as described above.
 
 ## Maintenance
 
@@ -175,6 +215,32 @@ Each computer has its own login, cache and learning memory. `.env`, `.cache` and
 Git on purpose. On a new computer, create `.env` again. To carry over what it has learned, copy the
 `data` folder across by hand. The first run on a new computer re-reads your whole library, so don't
 run two computers back to back.
+
+### Sharing it with someone else
+
+Give each person their own copy of the project folder, so their logins, likes, removals and learning
+stay separate from yours. Best: they create their own Spotify developer app (since July 2026 each
+account can have up to 25), so they get their own request budget; the app owner needs Premium. Or they
+use yours: add their Spotify account under your app's **User Management** tab (up to 5 people besides
+you), and they log in as themselves on their first run. Their requests then count against your budget.
+
+Never hand over your own `.env`, `.cache` or `data` folders: see "Keeping your keys safe".
+
+### Keeping your keys safe
+
+Three things would let someone use your accounts: `.cache/spotify_token.json` (your Spotify sign-in),
+and `SPOTIFY_CLIENT_SECRET` and `DISCOGS_TOKEN` in `.env`. They're excluded from git by `.gitignore`,
+and Scout warns at start-up if git is tracking any of them (or your `data` and `reports`).
+
+- To share the project, send a fresh download from GitHub, or delete `.env`, `.cache` and `data` from
+  the copy first.
+- To check they were never committed: `git log --all --oneline -- .env .cache data` should print nothing.
+- If one leaks:
+    - **Spotify sign-in:** on your Spotify account page, open Manage apps and remove Music Scout's
+      access. The next run asks you to sign in again.
+    - **App secret:** in the Spotify developer dashboard, open the app and reset the client secret,
+      then put the new one in `.env`.
+    - **Discogs:** in Discogs settings, under Developers, generate a new token and put it in `.env`.
 
 ## Make it run automatically
 
@@ -208,38 +274,71 @@ Every artist it recommends is remembered in `data/scout_log.json`. Each run chec
 | `+ Artist` in `data/feedback.txt` | +4 |
 | Liked any of their tracks, or added them to one of your playlists | +3 |
 | They're in your top artists of the last 4 weeks | +3 |
-| Played them (each day seen in your recent plays, up to 5 days) | +1 |
+| Played them from anywhere *other* than a Scout playlist (album, artist page, your playlists) | +1 per day, up to 5 days |
+| Played a track from a Scout playlist | +0.25 the first time, +0.5 each replay, up to +2 in total |
 | **Removed one of their tracks from a Scout playlist** | **−3, and never recommended again** |
 | `- Artist` in `data/feedback.txt` | −3, and never recommended again |
 | Unliked a track you'd liked | −1 |
 | No reaction at all 4 weeks after the recommendation | −0.5 |
 
 Points fade over time (worth half after 90 days), so your current taste counts most. The total is
-the artist's **affinity**: 2 or more is a **hit**, −0.5 or less is a **miss**. Then:
+the artist's **affinity**: 2 or more is a **hit**, −0.5 or less is a **miss**.
+
+**Why Scout-playlist plays count so little:** playing a Scout playlist through puts every artist in
+it into your recent plays, liked or not. So one play-through barely counts, but coming back to the
+same track again and again adds up and shows.
+
+A play from a Scout playlist counts only for the artist that track was picked for. If the track also
+features another artist from your log (Goodie Mob on a Dungeon Family track, say), that artist gets
+nothing from it: you heard it because of the pick, not because of them. Tracks you add to a Scout
+playlist yourself, and plays from anywhere else, count for every artist credited on the track.
+
+**What it does with that:**
 
 - **Hits become extra starting points** (up to 10), next to your top artists. A discovery you liked
   leads to more music near it.
 - **Candidates near hits rank higher, candidates near misses a little lower:**
-  `rank × (1 + 0.15 × hits nearby − 0.10 × misses nearby)`. "Nearby" means on the same Deezer
-  related-artist lists.
-- **The mainstream cutoff tunes itself.** Once you have 5 or more hits, it moves to 3× the fan count
-  of your bigger hits (between 50,000 and 1,000,000), unless you set `--max-listeners` yourself.
-- The report shows how each recent Scout playlist did, which hits it learned from, and the
-  adjustment applied to each pick.
+  `rank × (1 + 0.15 × hits nearby − 0.10 × misses nearby)`, capped at ×1.30. "Nearby" means on the
+  same Deezer related-artist lists. A hit that's already one of a candidate's starting points
+  isn't counted a second time.
+- **The playlist stays balanced.** At least 60% of each playlist is reserved for artists found through
+  your own top artists; the rest is open to the best candidates from anywhere, which in practice
+  means picks learned from your past hits. Change it with `--balance` (e.g. `--balance 70`). If your
+  own taste can't fill its share, the rest is filled from the best remaining candidates.
+- **No more than 3 picks come mainly through any one starting point**, so one artist can't take
+  over the playlist.
+- **The mainstream cutoff tunes itself, slowly.** Once there are 10 or more hits you actually acted
+  on (likes, saves, follows, playlist adds, `+`; plays don't count) from at least 2 different
+  playlists, it moves toward 3× the fan count of your bigger hits, between 50,000 and 1,000,000.
+  It moves at most one step a week, never drops by more than half in a step, and previews
+  (`--dry-run`) never move it. Setting `--max-listeners` yourself turns this off. Every report
+  explains the current cutoff in one line: whether it's the default, when and why it last changed
+  (with the evidence it used), or what a real run would change it to. Each change is also recorded
+  in `data/scout_log.json` under `learned_max_history`.
 
 **Removing a track is the fastest way to teach it.** Spotify doesn't tell apps what you skipped,
 but the script knows exactly what it put in each Scout playlist, so a removal is a clear "no."
 Deleting a whole Scout playlist is *not* counted against its artists. It just stops being tracked.
 
 **Plays:** Spotify only shows the last 50 songs you played, so a weekly run misses most of your
-listening. The optional daily `--log-plays` task (one request) fills that gap.
+listening, including the replays that show interest. The optional daily `--log-plays` task (one
+request) fills that gap.
 
 **`data/feedback.txt`:** for artists you have an opinion about outside Spotify. One per line,
 `+ Artist` or `- Artist`. Delete a line to take it back. A `+` artist is never recommended to you
 (you already know them) but becomes a starting point.
 
-It needs a few weeks of real playlists before there's much to learn from, so early runs behave like
-before.
+### Reading "How your recent Scout playlists did"
+
+Every artist in a playlist lands in exactly one column, so the columns add up to the artist count:
+
+| Column | Meaning |
+|---|---|
+| Hits | Liked, saved, followed, or kept playing (affinity 2 or more) |
+| Some interest | A reaction, but not a hit yet (e.g. played from elsewhere once, or replayed) |
+| Removed | You removed at least one of their tracks (track count in brackets) |
+| Waiting | No reaction yet, and the playlist is under 4 weeks old |
+| No interest | Still no reaction after 4 weeks: these count as small misses |
 
 ## Artists you already know
 
@@ -251,6 +350,32 @@ Spotify only shows a script the contents of playlists you created yourself, not 
 For artists you know from anywhere else, add them to `data/known_artists.txt`, one per line.
 The file is created on the first run.
 
+### The same artist under another name
+
+Sites don't always agree on names: Deezer calls one act "Ariel Pink's Haunted Graffiti", Spotify
+calls the same page "Ariel Pink". So, besides names, the script compares **Spotify artist ids**.
+After linking a candidate to Spotify, it is skipped if that Spotify artist:
+
+- was recommended in the last 180 days ("same Spotify artist as Ariel Pink, recommended Dec 7"),
+- is one of your Scout hits, or one you removed or marked `-`,
+- is already in your Spotify library ("already in your Spotify library as Ariel Pink"),
+- or is already in this playlist under its other name.
+
+The other name is remembered (`aliases` in `data/scout_log.json`), so the next run skips it straight
+away, with no lookups. Artists that only share a similar name have different ids and aren't affected.
+
+To keep a wrong match from hiding a real artist, another name is only remembered when the Spotify link
+is solid (through MusicBrainz's or Wikidata's Spotify link, or exact recording codes), never from a
+match by name alone. Each one is checked again from scratch after 90 days. The report lists the
+current ones under "Remembered as the same artist".
+
+Where the ids come from: every pick's id is saved in `data/scout_log.json`. Picks from before this
+was added get theirs filled in automatically from your reports (real runs only, not previews) and
+from the cached Spotify searches; any left over are still checked by name, as before. Your library's
+ids are kept in `.cache/library.json` as items are read: new and changed items straight away, the
+rest at the next monthly full re-read. To fill them all in now, run once with `--refresh-library`
+(this re-reads your whole library, so it takes a few minutes and more Spotify requests).
+
 ## What's saved where
 
 | File | What it is | Safe to delete? |
@@ -259,21 +384,67 @@ The file is created on the first run.
 | `.cache/library.json` | Your library, so only changes are read | Yes: the next run re-reads everything |
 | `.cache/spotify_searches.json` | Spotify track searches, kept 14 days | Yes |
 | `.cache/deezer/`, `.cache/musicbrainz/` | Deezer (3 days) and MusicBrainz (14 days) answers | Yes |
+| `.cache/wikidata/`, `.cache/wikipedia/`, `.cache/discogs/` | Answers from the extra sources, kept 14 days | Yes |
+| `.cache/verdicts.json` | Artists rejected by the AI check, remembered 14 days | Yes: they'll be checked again |
 | `data/scout_log.json` | Every recommendation and your reactions: the learning memory | **No**: it forgets what it learned |
+| `data/scout_log.json.bak` | The previous version of the learning memory, used if the main file is damaged | Only together with `scout_log.json` |
 | `data/feedback.txt`, `data/known_artists.txt` | Your own lists | Only if you want to clear them |
+
+Every file is saved safely: written to a temporary file first, then swapped in, so stopping a run
+(Ctrl+C, a crash, sleep) never leaves a half-written file. If the learning memory can't be read, Scout
+restores it from `scout_log.json.bak` and says so. If neither can be read, it stops without changing
+either file. A damaged cache file is simply fetched again.
 
 ## How the AI filter works
 
-Each candidate gets points, and every point appears in the report:
+Each candidate is checked against several independent sources, mostly through the links MusicBrainz
+already holds for it, and gets points. Every point appears in the report.
 
-- **+** in MusicBrainz, active before 2023, release history before 2023, links to independent sites
-  (Bandcamp, Discogs, Wikidata, Songkick...), a real audience (Deezer fans).
-- With the Last.fm source only: **dropped immediately** if its Last.fm tags or bio say it's AI
-  ("AI-generated", Suno, Udio, "AI artist"...).
-- **-** 12 or more releases in the past year (content-farm pace), a catalog that only starts in
-  2024+ with no outside footprint, almost no listeners.
-- Score 3 or more = **verified** (kept). -2 or less = **suspicious** (dropped). In between =
-  **unverified** (dropped unless you pass `--include-unverified`).
+| Evidence | Points |
+|---|---|
+| Listed in MusicBrainz | +1 |
+| On Wikidata | +1 |
+| Has a Wikipedia article (any language) | +1 |
+| On Discogs with releases as main artist (or, with none, on 3+ releases by others: features, remixes...) | +1 |
+| Has physical releases (vinyl, CD, cassette) | +1 |
+| Career started 2022 or earlier | +1 |
+| Links to independent sites: 1–2 / 3 or more (Bandcamp, Discogs, official site, Songkick...) | +1 / +2 |
+| Audience: decent / strong / almost none | +1 / +2 / −1 |
+| 12 or more releases in the past year | −1 if documented (4+ points of other evidence, a Wikipedia article, or physical releases), otherwise −3 |
+| Catalog only starts in 2024+, with no footprint on MusicBrainz, Wikidata or Discogs | −1 |
+| Wikipedia (or Last.fm, if used) describes it as AI-generated | dropped |
+
+**Fast releasers:** content farms upload dozens of releases a year under one name, but so do many real
+artists in fast-moving scenes. What separates them is everything else: a farm has almost no footprint,
+a real artist has one. So the release-pace penalty is only the full −3 when there's little other
+evidence; a documented artist gets −1 and still passes. The report says which applied and why.
+
+**Discogs results are always explained** when an artist has a Discogs link, including "0 releases as
+main artist (N in other roles)" or "link leads to a missing or empty page", so a missing point is
+never silent.
+
+**Career start** is the earliest of: the career start recorded on Wikidata, when a group formed, or
+the first release on MusicBrainz, Discogs or Deezer. It's never a birth date. MusicBrainz records a
+solo artist's birth date in the same field as a band's formation date, so that field is only used
+for groups. Generative music tools went mainstream in 2023–24, so a career from before then counts.
+
+Score 3 or more = **verified** (kept). −2 or less = **suspicious** (dropped). In between =
+**unverified** (dropped unless you pass `--include-unverified`). Rejected artists are remembered
+for 14 days, so they aren't checked again every run. A rejection is only remembered when every
+source answered, and only counts while the same sources are in use: if a source failed, or you add
+one (like a Discogs token), those artists are checked again.
+
+A new artist can pass without an early career: for example MusicBrainz + Discogs + Bandcamp and
+social links + a small audience = 5.
+
+**Wikidata and Wikipedia** are free and need no account. **Discogs** needs a free personal token:
+sign in at discogs.com, go to Settings → Developers, click "Generate new token", and put it in `.env`
+as `DISCOGS_TOKEN=`. Without a token, Discogs is skipped (the report says so) and artists simply
+can't earn the two Discogs points. If any of these three can't be reached, the artist
+is still checked with the rest, and the report notes what was missing and why. After 3 failures in a
+row, that source is skipped for the rest of the run, so one unavailable service doesn't slow everything
+down; the report says so at the top. If Discogs keeps refusing with "HTTP 403", set
+`MUSIC_SCOUT_USER_AGENT=` in `.env` to something unique, such as `MusicScout/0.2 (you@example.com)`.
 
 For a second opinion, paste the finished playlist link into Deezer's free AI music detector, which
 supports Spotify playlists.
@@ -281,12 +452,30 @@ supports Spotify playlists.
 **Limits to know about:**
 - It reliably catches content farms, and much less reliably catches a real-seeming project that's
   partly AI-made. No current tool catches those well.
-- The strictness favours established artists. Genuinely new human artists from 2024 onwards can
-  land in "unverified". Use `--include-unverified` if you want them anyway.
-- An artist whose bio mentions "artificial intelligence" as a theme can be filtered by mistake. It
-  shows in the "Filtered out" section of the report.
-- When two artists share a name, the Spotify ID from MusicBrainz is used where it exists.
-  Otherwise the first exact name match is used, which can occasionally be the wrong act.
+- Very new artists with almost no footprint anywhere can land in "unverified". Use
+  `--include-unverified` if you want them anyway.
+
+## How tracks are chosen
+
+For each artist, two tracks (or `--tracks-per-artist`) are picked by:
+
+```
+track score = popularity × role weight
+   popularity  = how played the song is on Deezer, relative to the artist's most played song
+   role weight = 1.0 for the artist's own song, 0.6 when they're a featured guest
+```
+
+So an artist's own songs come first, but a feature that's far more popular than anything else they've
+done can still make it. **One version per song:** remasters, live takes, edits and sped-up versions
+count as the same song, and the original is chosen. **No repeats:** a track that was already in an
+earlier Scout playlist isn't picked again. **Remixes belong to the remixer:** a "Skrillex
+Remix" of someone's song can be picked for Skrillex, never for the original artist.
+
+**Finding the artist on Spotify** tries, in order: the Spotify link on MusicBrainz, the artist's name,
+the Spotify link on Wikidata, then exact recording codes (ISRC, a code every commercial recording
+has) taken from Deezer. If none works, the artist is left out and the report says so. When two
+different Spotify artists share a name, the one with the most matching tracks is used and the report
+asks you to check it.
 
 ## Using Last.fm instead
 

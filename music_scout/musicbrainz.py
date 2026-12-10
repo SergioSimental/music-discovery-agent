@@ -11,6 +11,8 @@ from .util import norm, year_of
 
 BASE = "https://musicbrainz.org/ws/2/"
 SPOTIFY_ARTIST_RE = re.compile(r"open\.spotify\.com/artist/([A-Za-z0-9]+)")
+WIKIDATA_RE = re.compile(r"wikidata\.org/wiki/(Q\d+)")
+DISCOGS_RE = re.compile(r"discogs\.com/artist/(\d+)")
 
 
 class MusicBrainz:
@@ -45,11 +47,15 @@ class MusicBrainz:
 
 def summarize(a: dict) -> dict:
     urls = [r for r in a.get("relations", []) if r.get("target-type") == "url"]
-    spotify_ids = []
+    spotify_ids, wikidata, discogs = [], None, None
     for r in urls:
-        m = SPOTIFY_ARTIST_RE.search((r.get("url") or {}).get("resource", ""))
-        if m:
+        resource = (r.get("url") or {}).get("resource", "")
+        if m := SPOTIFY_ARTIST_RE.search(resource):
             spotify_ids.append(m.group(1))
+        if (m := WIKIDATA_RE.search(resource)) and not wikidata:
+            wikidata = m.group(1)
+        if (m := DISCOGS_RE.search(resource)) and not discogs:
+            discogs = m.group(1)
     years = [year_of(rg.get("first-release-date")) for rg in a.get("release-groups", [])]
     return {
         "id": a.get("id"),
@@ -60,4 +66,6 @@ def summarize(a: dict) -> dict:
         "url_types": sorted({r.get("type") for r in urls if r.get("type")}),
         "release_years": sorted(y for y in years if y),
         "spotify_ids": spotify_ids,
+        "wikidata": wikidata,
+        "discogs": discogs,
     }

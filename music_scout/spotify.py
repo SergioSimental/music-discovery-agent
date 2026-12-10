@@ -23,6 +23,7 @@ import requests
 from spotipy.cache_handler import CacheFileHandler
 from spotipy.oauth2 import SpotifyOAuth
 
+from . import safeio
 from .util import norm
 
 API = "https://api.spotify.com/v1"
@@ -42,6 +43,26 @@ class SpotifyRateLimited(SpotifyError):
     def __init__(self, retry_after: int):
         self.retry_after = retry_after
         super().__init__(f"Spotify rate limit: it asks to wait {retry_after:,} seconds")
+
+
+class SpotifyQuotaExceeded(SpotifyRateLimited):
+    """Spotify's request budget for your developer account is used up (shared by all your apps, since
+    July 2026). Spotify asks apps not to retry automatically, so the run stops straight away."""
+
+    def __init__(self, retry_after: int | None):
+        SpotifyError.__init__(self, "Spotify's request budget (quota) for your developer account is used up")
+        self.retry_after = retry_after
+
+
+def _quota_exceeded(r) -> bool:
+    """A 429 whose body says "reason": "QUOTA_EXCEEDED" (Spotify, July 2026), not an ordinary rate limit."""
+    try:
+        body = r.json() if r.content else {}
+    except ValueError:
+        return "QUOTA_EXCEEDED" in (getattr(r, "text", "") or "")
+    err = body.get("error") if isinstance(body, dict) else None
+    reason = (err.get("reason") if isinstance(err, dict) else None) or (body.get("reason") if isinstance(body, dict) else None)
+    return reason == "QUOTA_EXCEEDED"
 
 
 class Spotify:
@@ -74,8 +95,7 @@ class Spotify:
 
     def save_search_cache(self) -> None:
         if self._search_path:
-            self._search_path.parent.mkdir(parents=True, exist_ok=True)
-            self._search_path.write_text(json.dumps(self._searches), encoding="utf-8")
+            safeio.write_json(self._search_path, self._searches)
 
     def _token(self) -> str:
         with self._token_lock:
@@ -98,7 +118,12 @@ class Spotify:
                 time.sleep(2 ** attempt)
                 continue
             if r.status_code == 429:
-                retry = int(r.headers.get("Retry-After", 2))
+                try:
+                    retry = int(r.headers.get("Retry-After", 2))
+                except (TypeError, ValueError):
+                    retry = 2
+                if _quota_exceeded(r):
+                    raise SpotifyQuotaExceeded(retry if "Retry-After" in r.headers else None)
                 if retry > 60:
                     raise SpotifyRateLimited(retry)
                 time.sleep(retry + 1)
@@ -125,20 +150,27 @@ class Spotify:
     def _artist_names(obj: dict | None) -> list[str]:
         return [a["name"] for a in (obj or {}).get("artists", []) if a.get("name")]
 
+    @staticmethod
+    def _credits(obj: dict | None) -> list[list[str]]:
+        """[[name, Spotify artist id]] for every credited artist. The id is None for local files."""
+        return [[a["name"], a.get("id")] for a in (obj or {}).get("artists", []) if a.get("name")]
+
     # ---- your library (cached by library.py) ---------------------------------
     def top_artists(self, time_range: str) -> list[dict]:
         return self._req("GET", "/me/top/artists", params={"limit": 50, "time_range": time_range}).get("items", [])
 
-    def saved_page(self, kind: str, offset: int) -> tuple[int, list[tuple[str, list[str]]]]:
+    def saved_page(self, kind: str, offset: int) -> tuple[int, list[tuple]]:
         """One page of liked songs (kind='tracks') or saved albums (kind='albums'), newest first.
-        Returns (total in library, [(id, [artist names])])."""
+        Returns (total in library, [(id, [artist names], [[artist name, artist id]])])."""
         key = "track" if kind == "tracks" else "album"
         page = self._req("GET", f"/me/{kind}", params={"limit": 50, "offset": offset})
         rows = []
         for it in page.get("items", []):
             obj = it.get(key) or {}
-            if obj.get("id"):
-                rows.append((obj["id"], self._artist_names(obj)))
+            # Every item gets a row, even one Spotify returns without an id (removed from the catalog, say):
+            # the saved copy must count exactly what Spotify counts, or every run re-reads the whole list.
+            item_id = obj.get("id") or f"noid:{it.get('added_at', '')}:{obj.get('name', '')}"
+            rows.append((item_id, self._artist_names(obj), self._credits(obj)))
         return page.get("total", 0), rows
 
     def my_playlists(self) -> list[dict]:
@@ -158,11 +190,14 @@ class Spotify:
         return [(e.get("item") or e.get("track") or {}).get("uri") for e in self._pages(url, 5_000)
                 if (e.get("item") or e.get("track") or {}).get("uri")]
 
-    PLAYLIST_FIELDS = "next,items(item(artists(name)),track(artists(name)))"
+    PLAYLIST_FIELDS = "next,items(item(artists(name,id)),track(artists(name,id)))"
 
     def playlist_item_artists(self, playlist_id: str, max_items: int = 5_000) -> list[str]:
-        """Artist names in one playlist. Asks for artist names only, which keeps responses small.
-        Since Feb 2026 Spotify only returns the contents of playlists you own."""
+        return [name for name, _ in self.playlist_item_credits(playlist_id, max_items)]
+
+    def playlist_item_credits(self, playlist_id: str, max_items: int = 5_000) -> list[list[str]]:
+        """[[artist name, artist id]] in one playlist. Asks for artist names and ids only, which keeps
+        responses small. Since Feb 2026 Spotify only returns the contents of playlists you own."""
         base = f"{API}/playlists/{playlist_id}/items?limit=50"
         try:
             entries = list(self._pages(f"{base}&fields={self.PLAYLIST_FIELDS}", max_items))
@@ -170,59 +205,66 @@ class Spotify:
             raise
         except SpotifyError:
             entries = list(self._pages(base, max_items))   # in case the fields filter is refused
-        names = []
+        credits = []
         for entry in entries:
-            names += self._artist_names(entry.get("item") or entry.get("track"))
-        return names
+            credits += self._credits(entry.get("item") or entry.get("track"))
+        return credits
 
     def followed_artists(self, max_artists: int = 5_000) -> list[str]:
+        return [name for name, _ in self.followed_credits(max_artists)]
+
+    def followed_credits(self, max_artists: int = 5_000) -> list[list[str]]:
         url = f"{API}/me/following?type=artist&limit=50"
-        return [a["name"] for a in self._pages(url, max_artists, unwrap=lambda p: p.get("artists", {}))]
+        return [[a.get("name", ""), a.get("id")]
+                for a in self._pages(url, max_artists, unwrap=lambda p: p.get("artists", {})) if a.get("name")]
 
     def recent_artists(self) -> list[str]:
-        names = []
-        for item in self._req("GET", "/me/player/recently-played", params={"limit": 50}).get("items", []):
-            names += self._artist_names(item.get("track"))
-        return names
+        return [a for play in self.recent_plays() for a in play["artists"]]
 
-    # ---- finding tracks: one search per artist --------------------------------
-    def artist_tracks(self, name: str, n: int, preferred: list[str] = (), artist_id: str | None = None):
-        """Find up to n of an artist's tracks with a single search.
-        Tracks named in `preferred` (e.g. Deezer's top tracks) come first.
-        Returns ([{uri, name, url}], artist page url or None).
-        Results are cached for 14 days, so an artist that comes up again costs no Spotify request."""
-        key = f"{norm(name)}|{artist_id or ''}"
+    # ---- finding an artist's tracks (cached 14 days) ------------------------------
+    def _cached(self, key: str, fetch):
         hit = self._searches.get(key)
         if hit and (dt.date.today() - dt.date.fromisoformat(hit["date"])).days < self.SEARCH_TTL_DAYS:
-            matches, artist_url = hit["matches"], hit["artist_url"]
-        else:
-            matches, artist_url = self._search_artist_tracks(name, artist_id)
-            self._searches[key] = {"date": dt.date.today().isoformat(), "matches": matches, "artist_url": artist_url}
-        rank = {norm(p): i for i, p in enumerate(preferred)}
-        matches.sort(key=lambda t: rank.get(norm(t.get("name", "")), len(rank)))   # stable: keeps Spotify's order otherwise
-        out, seen = [], set()
-        for t in matches:
-            k = norm(t.get("name", ""))
-            if k in seen:
-                continue
-            seen.add(k)
-            out.append(dict(t))
-            if len(out) >= n:
-                break
-        return out, artist_url
+            return hit["value"]
+        value = fetch()
+        self._searches[key] = {"date": dt.date.today().isoformat(), "value": value}
+        return value
 
-    def _search_artist_tracks(self, name: str, artist_id: str | None):
-        res = self._req("GET", "/search", params={"q": f'artist:"{name.replace(chr(34), "")}"', "type": "track", "limit": 10})
-        matches, artist_url = [], None
-        for t in res.get("tracks", {}).get("items", []):
-            for a in t.get("artists", []):
-                if (artist_id and a.get("id") == artist_id) or (not artist_id and norm(a.get("name", "")) == norm(name)):
-                    artist_id = artist_id or a.get("id")   # lock onto the first exact match
-                    artist_url = artist_url or (a.get("external_urls") or {}).get("spotify")
-                    matches.append({"uri": t["uri"], "name": t["name"],
-                                    "url": (t.get("external_urls") or {}).get("spotify")})
-                    break
-        return matches, artist_url
+    @staticmethod
+    def _raw_track(t: dict) -> dict:
+        return {
+            "uri": t["uri"], "name": t.get("name", ""), "url": (t.get("external_urls") or {}).get("spotify"),
+            "artists": [{"id": a.get("id"), "name": a.get("name", ""),
+                         "url": (a.get("external_urls") or {}).get("spotify")} for a in t.get("artists", [])],
+        }
+
+    def search_artist_raw(self, name: str, offset: int = 0) -> list[dict]:
+        """One search for tracks credited to this artist name (10 results, Spotify's maximum)."""
+        def fetch():
+            q = f'artist:"{name.replace(chr(34), "")}"'
+            res = self._req("GET", "/search", params={"q": q, "type": "track", "limit": 10, "offset": offset})
+            return [self._raw_track(t) for t in res.get("tracks", {}).get("items", [])]
+        return self._cached(f"v2|artist|{norm(name)}|{offset}", fetch)
+
+    def search_isrc(self, isrc: str) -> dict | None:
+        """The exact recording, by its international recording code."""
+        def fetch():
+            res = self._req("GET", "/search", params={"q": f"isrc:{isrc}", "type": "track", "limit": 1})
+            items = res.get("tracks", {}).get("items", [])
+            return self._raw_track(items[0]) if items else None
+        return self._cached(f"v2|isrc|{isrc}", fetch)
+
+    def recent_plays(self) -> list[dict]:
+        """Your last 50 plays: [{uri, artists, playlist (id it was played from, or None), played_at}]."""
+        out = []
+        for item in self._req("GET", "/me/player/recently-played", params={"limit": 50}).get("items", []):
+            ctx = item.get("context") or {}
+            playlist = ctx.get("uri", "").split(":")[-1] if ctx.get("type") == "playlist" else None
+            track = item.get("track") or {}
+            out.append({"uri": track.get("uri"), "artists": self._artist_names(track),
+                        "credits": self._credits(track),
+                        "playlist": playlist, "played_at": item.get("played_at")})
+        return out
 
     # ---- output -----------------------------------------------------------
     def create_playlist(self, name: str, description: str, public: bool = False) -> dict:

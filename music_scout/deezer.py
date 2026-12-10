@@ -37,8 +37,8 @@ class Deezer:
         if key not in self._ids:
             self._ids[key] = None
             res = self._get("/search/artist", q=name, limit=10)
-            for a in (res or {}).get("data", []):
-                if norm(a.get("name", "")) == key:
+            for a in (res or {}).get("data") or []:
+                if isinstance(a, dict) and a.get("id") and norm(a.get("name") or "") == key:
                     self._ids[key] = a["id"]
                     break
         return self._ids[key]
@@ -48,10 +48,10 @@ class Deezer:
         if not artist_id:
             return []
         res = self._get(f"/artist/{artist_id}/related", limit=limit)
-        items = (res or {}).get("data", [])
+        items = [a for a in ((res or {}).get("data") or []) if isinstance(a, dict) and a.get("name")]
         out = []
         for i, a in enumerate(items):
-            self._ids.setdefault(norm(a.get("name", "")), a.get("id"))
+            self._ids.setdefault(norm(a["name"]), a.get("id"))
             # Deezer gives an ordered list, not a score: closest = 1.0, fading to 0.3 at the end.
             out.append({"name": a.get("name", ""), "match": 1 - 0.7 * i / max(len(items), 1), "mbid": None})
         return out
@@ -78,6 +78,26 @@ class Deezer:
             return []
         res = self._get(f"/artist/{artist_id}/top", limit=limit)
         return [t["title"] for t in (res or {}).get("data", []) if t.get("title")]
+
+    def top_tracks_detail(self, name: str, limit: int = 25) -> list[dict]:
+        """The artist's most played tracks on Deezer, most popular first:
+        [{title, rank (play-based popularity), isrc (recording code, may be missing), own (True if a main artist), id}]"""
+        artist_id = self._id_for(name)
+        if not artist_id:
+            return []
+        res = self._get(f"/artist/{artist_id}/top", limit=limit)
+        out = []
+        for t in (res or {}).get("data", []):
+            contributors = t.get("contributors") or []
+            role = next((c.get("role") for c in contributors if c.get("id") == artist_id), None)
+            own = role == "Main" if role else (t.get("artist") or {}).get("id") == artist_id
+            out.append({"title": t.get("title", ""), "rank": t.get("rank") or 0, "isrc": t.get("isrc"),
+                        "own": own, "id": t.get("id")})
+        return out
+
+    def track_isrc(self, track_id) -> str | None:
+        t = self._get(f"/track/{track_id}")
+        return (t or {}).get("isrc")
 
     def release_dates(self, name: str, max_items: int = 300) -> list:
         """Release dates of the artist's albums, EPs and singles, for the release-pace check."""

@@ -10,8 +10,19 @@ from urllib.parse import urlparse
 
 import requests
 
-USER_AGENT = "MusicScout/0.1 (personal music discovery script)"
+from . import safeio
+
+import os
+
+# Some services (Discogs especially) refuse requests whose User-Agent looks generic. Set
+# MUSIC_SCOUT_USER_AGENT in .env to identify yourself, e.g. "MusicScout/0.2 (you@example.com)".
+DEFAULT_USER_AGENT = "MusicScout/0.2 (personal music discovery tool; python-requests)"
+
+
+def user_agent() -> str:
+    return os.getenv("MUSIC_SCOUT_USER_AGENT") or DEFAULT_USER_AGENT   # read late, after .env is loaded
 ATTEMPTS = 6
+_BROKEN = object()   # a cache file that exists but can't be read (a cached "null" is a real answer)
 
 
 class ServiceUnavailable(RuntimeError):
@@ -19,11 +30,14 @@ class ServiceUnavailable(RuntimeError):
 
     def __init__(self, url: str, reason: str):
         self.host = urlparse(url).netloc
+        self.reason = reason
         super().__init__(f"{self.host} unreachable: {reason}")
 
 
 class CachedClient:
-    def __init__(self, cache_dir: Path, min_interval: float = 0.0, ttl_hours: float = 72):
+    def __init__(self, cache_dir: Path, min_interval: float = 0.0, ttl_hours: float = 72,
+                 headers: dict | None = None):
+        self.extra_headers = headers or {}
         self.session = self._new_session()
         self.cache_dir = Path(cache_dir)
         self.cache_dir.mkdir(parents=True, exist_ok=True)
@@ -31,10 +45,10 @@ class CachedClient:
         self.ttl = ttl_hours * 3600
         self._last = 0.0
 
-    @staticmethod
-    def _new_session() -> requests.Session:
+    def _new_session(self) -> requests.Session:
         s = requests.Session()
-        s.headers["User-Agent"] = USER_AGENT
+        s.headers["User-Agent"] = user_agent()
+        s.headers.update(getattr(self, "extra_headers", {}))
         return s
 
     def get_json(self, url: str, params: dict | None = None, cache: bool = True, retry_if=None):
@@ -44,7 +58,10 @@ class CachedClient:
         key = hashlib.sha256((url + json.dumps(params or {}, sort_keys=True)).encode()).hexdigest()
         path = self.cache_dir / f"{key}.json"
         if cache and path.exists() and time.time() - path.stat().st_mtime < self.ttl:
-            return json.loads(path.read_text(encoding="utf-8"))
+            cached = safeio.read_json(path, default=_BROKEN)
+            if cached is not _BROKEN:
+                return cached
+            # half-written or garbled: ask again and replace it
 
         reason = "unknown error"
         for attempt in range(ATTEMPTS):
@@ -72,7 +89,9 @@ class CachedClient:
             if resp.status_code == 404:
                 data = None
                 break
-            resp.raise_for_status()
+            if resp.status_code >= 400:
+                # Refused (bad request, forbidden...): retrying won't help, and it must not crash the run.
+                raise ServiceUnavailable(url, f"HTTP {resp.status_code}")
             try:
                 data = resp.json()
             except ValueError:
@@ -88,5 +107,5 @@ class CachedClient:
             raise ServiceUnavailable(url, f"{reason} after {ATTEMPTS} tries")
 
         if cache:
-            path.write_text(json.dumps(data), encoding="utf-8")
+            safeio.write_json(path, data)
         return data

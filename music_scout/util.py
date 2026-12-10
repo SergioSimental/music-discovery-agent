@@ -47,3 +47,10 @@ def parse_release_date(value: str) -> dt.date | None:
 
 def strip_html(text: str) -> str:
     return re.sub(r"<[^>]+>", " ", text or "").strip()
+
+
+def spotify_artist_id(url: str | None) -> str | None:
+    """'https://open.spotify.com/artist/5H0YoDsPDi9fObFmJtTjfN?si=x' -> '5H0YoDsPDi9fObFmJtTjfN'."""
+    if not url or "/artist/" not in url:
+        return None
+    return url.split("/artist/", 1)[1].split("?")[0].split("/")[0].strip() or None
