@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 
 from .http import ServiceUnavailable
 from .spotify import SpotifyError, SpotifyQuotaExceeded, SpotifyRateLimited
-from .tracks import choose_tracks
+from .tracks import SongMemory, choose_tracks
 from .util import norm, spotify_artist_id
 from .vetting import VERSION as VETTING_VERSION, Evidence, Vetting, vet
 
@@ -68,6 +68,7 @@ class Candidate:
     key: str
     mbid: str | None = None
     score: float = 0.0
+    source_id: str | int | None = None   # the exact artist page the source suggested (Deezer id)
     because: list[str] = field(default_factory=list)
     contrib: dict = field(default_factory=dict)        # seed -> points it contributed
     own_taste: bool = False                            # found through one of your top artists
@@ -263,6 +264,8 @@ def gather_candidates(source, seeds, exclude: set[str], log=print, own_seeds: se
             c = cands.get(k)
             if c is None:
                 c = cands[k] = Candidate(name, k, sim.get("mbid"))
+            if c.source_id is None and sim.get("source_id") is not None:
+                c.source_id = sim["source_id"]
             match = sim.get("match")
             pts = (match if isinstance(match, (int, float)) else 0.0) * (w / max_w)
             c.score += pts
@@ -330,6 +333,17 @@ def gather_evidence(c: Candidate, source, dates, mb, extra, today: dt.date, guar
     wd = dc = None
     bio = info.get("bio", "")
     notes = []
+    # Parts of a core source's answer that held the wrong kind of value: the rest is used, and the note
+    # means a rejection isn't remembered, so the artist is checked again next run.
+    if mb_artist and mb_artist.get("unreadable"):
+        notes.append(f"(MusicBrainz: {', '.join(mb_artist['unreadable'])} unreadable)")
+    deezer_parts = []
+    for s in (source, dates):
+        for part in (s.unreadable_parts(c.name) if hasattr(s, "unreadable_parts") else []):
+            if part not in deezer_parts:
+                deezer_parts.append(part)
+    if deezer_parts:
+        notes.append(f"(Deezer: {', '.join(deezer_parts)} unreadable)")
     if extra is not None and mb_artist:
         if mb_artist.get("wikidata") and extra.wikidata:
             wd = guard.call("Wikidata", lambda: extra.wikidata.artist(mb_artist["wikidata"]), notes)
@@ -351,7 +365,8 @@ def gather_evidence(c: Candidate, source, dates, mb, extra, today: dt.date, guar
 def link_spotify(c: Candidate, spotify, dates, mb_artist, wd, n: int, used: set[str] = frozenset()):
     """Find the artist on Spotify and choose their tracks. Tries, in order: MusicBrainz's Spotify link,
     the name, Wikidata's Spotify link, then exact recording codes (ISRC) from Deezer.
-    Tracks already put in an earlier Scout playlist (`used`) aren't picked again.
+    Songs already put in an earlier Scout playlist (`used`, a SongMemory) aren't picked again, even when
+    released twice under different track ids.
     Returns (tracks, artist url, note) or (None, None, reason)."""
     try:
         popularity = dates.top_tracks_detail(c.name)
@@ -361,10 +376,19 @@ def link_spotify(c: Candidate, spotify, dates, mb_artist, wd, n: int, used: set[
     wd_ids = [i for i in (wd or {}).get("spotify_ids", []) if i not in mb_ids]
 
     raw = spotify.search_artist_raw(c.name)
+    used_url = None   # the artist's page when it was found but every song of theirs was already used
+
+    def note_used(r):
+        nonlocal used_url
+        if r and r.get("all_used"):
+            used_url = used_url or r.get("artist_url") or "found"
+
     r = choose_tracks(raw, c.name, n, popularity, mb_ids[0] if mb_ids else None, exclude=used)
+    note_used(r)
     if r and len([t for t in r["tracks"] if t["role"] == "own"]) < n and len(raw) >= 10:
         raw = raw + spotify.search_artist_raw(c.name, offset=10)     # not enough of their own songs yet
         r = choose_tracks(raw, c.name, n, popularity, r["artist_id"], exclude=used) or r
+        note_used(r)
     note = None
     c.link_solid = bool(r and r["how"] == "id" and mb_ids and not r.get("warning"))
     if r and r["how"] == "name" and mb_ids:
@@ -375,6 +399,8 @@ def link_spotify(c: Candidate, spotify, dates, mb_artist, wd, n: int, used: set[
     if not r or not r["tracks"]:
         for wid in wd_ids:
             r = choose_tracks(raw, c.name, n, popularity, wid, exclude=used)
+            if r and r["how"] == "id":
+                note_used(r)
             if r and r["how"] == "id" and r["tracks"]:
                 note = "linked through Wikidata's Spotify link"
                 c.link_solid = True
@@ -401,11 +427,15 @@ def link_spotify(c: Candidate, spotify, dates, mb_artist, wd, n: int, used: set[
                     counts[a["id"]] = counts.get(a["id"], 0) + 1
             best = max(counts, key=counts.get)
             r = choose_tracks(found, c.name, n, popularity, best, exclude=used)
+            note_used(r)
             if r and r["tracks"]:
                 note = "linked by exact recording codes (ISRC)"
                 c.link_solid = True
 
     if not r or not r["tracks"]:
+        if used_url:   # the artist was found, so return its page: it may be another name of an artist already picked
+            return (None, used_url if used_url != "found" else None,
+                    "every song found for them is already in a Scout playlist")
         return None, None, "couldn't link to Spotify (tried MusicBrainz link, name, Wikidata link, recording codes)"
     return r["tracks"], r["artist_url"], note
 
@@ -447,7 +477,7 @@ def run(spotify, source, mb, settings: Settings, history: dict[str, str], today:
     library = library or spotify
     dates = dates or source
     verdicts = {} if verdicts is None else verdicts
-    used_tracks = {t["uri"] for p in (feedback.data["playlists"] if feedback is not None else []) for t in p["tracks"]}
+    used_tracks = feedback.song_memory() if feedback is not None else SongMemory()
     log("Reading your Spotify library...")
     known, seeds, view = build_taste(library, source, settings.lastfm_user, settings.extra_known, log,
                                      **({"retry_wait": retry_wait} if retry_wait is not None else {}))
@@ -521,7 +551,10 @@ def run(spotify, source, mb, settings: Settings, history: dict[str, str], today:
 
     def try_pick(c: Candidate) -> bool | None:
         """Vet and link one candidate. True = picked, False = not, None = stop the run."""
-        cached = verdicts.get(c.key)
+        # Rejections are remembered per artist page (name + Deezer id), so another act with the same name
+        # is checked on its own. Entries saved by name only (before this) are used until they expire.
+        vkey = f"{c.key}#{c.source_id}" if c.source_id is not None else c.key
+        cached = verdicts.get(vkey) or verdicts.get(c.key)
         if (cached and cached.get("version") == VETTING_VERSION
                 and cached.get("sources") == sources_used
                 and (today - dt.date.fromisoformat(cached["date"])).days < VERDICT_DAYS
@@ -538,7 +571,9 @@ def run(spotify, source, mb, settings: Settings, history: dict[str, str], today:
             result.skipped.append((c.name, f"couldn't be checked ({e})"))
             log(f"  ? {c.name}: skipped, {e}")
             if state["outage_streak"] >= MAX_OUTAGE_STREAK:
-                result.stopped_early = f"{e.host} stopped responding after {len(result.picks)} artists"
+                result.stopped_early = (f"{e.host} kept sending answers Scout couldn't read, after {len(result.picks)} "
+                                        f"artists (its format may have changed: please report it)"
+                                        if e.unreadable else f"{e.host} stopped responding after {len(result.picks)} artists")
                 log(f"  ! {result.stopped_early}; keeping what was found so far")
                 return None
             return False
@@ -552,7 +587,7 @@ def run(spotify, source, mb, settings: Settings, history: dict[str, str], today:
             result.dropped.append((c, v))
             if not ev.notes and not guard.off:
                 # Only remember verdicts made on complete evidence: if a source failed, check again next time.
-                verdicts[c.key] = {"date": today.isoformat(), "version": VETTING_VERSION, "sources": sources_used,
+                verdicts[vkey] = {"date": today.isoformat(), "version": VETTING_VERSION, "sources": sources_used,
                                    "verdict": v.verdict, "score": v.score, "reasons": v.reasons}
             log(f"  x {c.name}: {v.verdict}")
             return False
@@ -581,7 +616,7 @@ def run(spotify, source, mb, settings: Settings, history: dict[str, str], today:
                 return None
             return False
         state["spotify_errors"] = 0
-        if not tracks:
+        if not tracks and not url:
             result.skipped.append((c.name, note))
             return False
         sid = spotify_artist_id(url)
@@ -596,8 +631,13 @@ def run(spotify, source, mb, settings: Settings, history: dict[str, str], today:
                 result.aliases.append((c.name, _target_name(why), today.isoformat()))
             log(f"  = {c.name}: {why}")
             return False
+        if not tracks:
+            result.skipped.append((c.name, note))
+            return False
         if sid:
             picked_ids[sid] = c.name
+        for t in tracks:   # no song twice in this playlist either
+            used_tracks.add(t["uri"], t.get("name"), t.get("artist_ids", ()), t.get("isrc"))
         result.picks.append(Pick(c, v, tracks, listeners, info.get("tags", [])[:4], url, source.audience_label,
                                  note, sid))
         per_seed[c.main_seed] += 1

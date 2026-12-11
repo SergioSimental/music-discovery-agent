@@ -95,7 +95,25 @@ def private_files_warning(files: list[str]) -> str | None:
             "reset the secrets: see \"Keeping your keys safe\" in the README.")
 
 
+def protect_private_files(root: Path = ROOT) -> None:
+    """macOS/Linux: owner-only access to your keys, Spotify sign-in, listening history and reports."""
+    for rel in (".env", ".cache", "data", "reports"):
+        path = root / rel
+        safeio.make_private(path)
+        if path.is_dir():
+            for f in path.rglob("*"):
+                safeio.make_private(f)
+
+
 def main() -> int:
+    protect_private_files()
+    try:
+        return _main()
+    finally:
+        protect_private_files()   # the Spotify sign-in file is created during the run
+
+
+def _main() -> int:
     load_dotenv(ROOT / ".env")
     git_warning = private_files_warning(tracked_private_files())
     if git_warning:
@@ -137,6 +155,7 @@ def main() -> int:
         os.getenv("SPOTIFY_REDIRECT_URI", "http://127.0.0.1:8888/callback"),
         str(cache / "spotify_token.json"),
         search_cache=str(cache / "spotify_searches.json"),
+        public=args.public,
     )
     today = dt.date.today()
 
@@ -152,6 +171,11 @@ def main() -> int:
     filled = feedback.backfill_spotify_ids(ROOT / "reports", spotify._searches)
     if filled:
         print(f"Filled in the Spotify id of {filled} past picks (from your reports and cached searches).")
+    # Past Scout tracks recorded before titles were saved: fill them in, so the same song isn't picked twice.
+    titled = feedback.backfill_track_details(ROOT / "reports", spotify._searches)
+    if titled:
+        print(f"Filled in the title of {titled} past Scout tracks (from your cached searches and reports).")
+    if filled or titled:
         feedback.save()
 
     if args.log_plays:
@@ -223,33 +247,19 @@ def main() -> int:
     if git_warning:
         result.notices.insert(0, git_warning)
 
-    if not result.picks:
-        print("No artists made it through the filters. Try --include-unverified or a higher --max-listeners.")
-        return 0
-
+    exit_code = 0
     playlist_url = None
-    if result.spotify_blocked and not args.dry_run:
+    quota = "request budget" in (result.stopped_early or "")
+    if not result.picks:
+        # Say why, and keep the report: it holds every artist that was filtered or skipped.
+        message, exit_code = explain_no_picks(result)
+        print(message)
+    elif result.spotify_blocked and not args.dry_run:
         print("\nSpotify blocked further requests, so no playlist was created this time.")
-        print(rate_limit_message(None, "request budget" in (result.stopped_early or "")))
+        print(rate_limit_message(None, quota))
+        exit_code = 2
     elif not args.dry_run:
-        uris = [t["uri"] for pick in result.picks for t in pick.tracks]
-        names = ", ".join(pk.candidate.name for pk in result.picks[:4])
-        try:
-            playlist = spotify.create_playlist(
-                f"Scout: {today:%b %d, %Y}",
-                f"{len(result.picks)} new-to-you artists, vetted for AI-generated music. Featuring {names} and more.",
-                public=args.public,
-            )
-            snapshot = spotify.add_items(playlist["id"], uris)
-        except SpotifyRateLimited as e:
-            print(rate_limit_message(e.retry_after, isinstance(e, SpotifyQuotaExceeded)), file=sys.stderr)
-            return 2
-        playlist_url = (playlist.get("external_urls") or {}).get("spotify")
-        feedback.record_playlist(playlist["id"], snapshot, today, [
-            (pk.candidate.key, pk.candidate.name, pk.listeners, [t["uri"] for t in pk.tracks], pk.spotify_id)
-            for pk in result.picks
-        ])
-        feedback.save()
+        playlist_url, exit_code = make_playlist(spotify, feedback, result, today, args.public)
 
     report = write_report(result, report_path(today, args.dry_run), today, playlist_url, feedback)
     print(f"\n{len(result.picks)} artists, {sum(len(p.tracks) for p in result.picks)} tracks "
@@ -257,7 +267,68 @@ def main() -> int:
     print(f"Report: {report}")
     if playlist_url:
         print(f"Playlist: {playlist_url}")
-    return 0
+    return exit_code
+
+
+def explain_no_picks(result) -> tuple[str, int]:
+    """What to tell you when a run found no artists, and the exit code (2 = something went wrong)."""
+    if result.spotify_blocked:
+        quota = "request budget" in (result.stopped_early or "")
+        return ("\nSpotify blocked further requests before any artist was found." + rate_limit_message(None, quota), 2)
+    if result.stopped_early:
+        return f"\nNo artists this time: {result.stopped_early}.", 2
+    return ("\nNo artists made it through the filters. Try --include-unverified or a higher --max-listeners.", 0)
+
+
+def make_playlist(spotify, feedback, result, today: dt.date, public: bool) -> tuple[str | None, int]:
+    """Create the playlist and add the tracks. Every Spotify failure is caught: the report is always
+    written, with a note saying what went wrong, and only picks whose tracks really landed are recorded.
+    Returns (playlist link or None, exit code)."""
+    uris = [t["uri"] for pick in result.picks for t in pick.tracks]
+    names = ", ".join(pk.candidate.name for pk in result.picks[:4])
+    try:
+        playlist = spotify.create_playlist(
+            f"Scout: {today:%b %d, %Y}",
+            f"{len(result.picks)} new-to-you artists, vetted for AI-generated music. Featuring {names} and more.",
+            public=public,
+        )
+    except SpotifyError as e:
+        why = _spotify_failure(e)
+        result.notices.insert(0, f"Spotify wouldn't create the playlist ({why}). Nothing was recorded, so these "
+                                 f"artists can come up again")
+        print(f"\nSpotify wouldn't create the playlist ({why}).", file=sys.stderr)
+        if isinstance(e, SpotifyRateLimited):
+            print(rate_limit_message(e.retry_after, isinstance(e, SpotifyQuotaExceeded)), file=sys.stderr)
+        return None, 2
+    playlist_url = (playlist.get("external_urls") or {}).get("spotify")
+    exit_code, added, snapshot = 0, len(uris), None
+    try:
+        snapshot = spotify.add_items(playlist["id"], uris)
+    except SpotifyError as e:
+        added = getattr(e, "added", 0)
+        why = _spotify_failure(e)
+        state = "is empty: you can delete it" if added == 0 else f"has the first {added} of {len(uris)} tracks"
+        result.notices.insert(0, f"Spotify created the playlist but refused the tracks ({why}). The playlist "
+                                 f"{state}. Only artists whose tracks were added are recorded; the rest can come up again")
+        print(f"\nSpotify refused the tracks ({why}); the playlist {state}.", file=sys.stderr)
+        if isinstance(e, SpotifyRateLimited):
+            print(rate_limit_message(e.retry_after, isinstance(e, SpotifyQuotaExceeded)), file=sys.stderr)
+        exit_code = 2
+    landed = set(uris[:added])
+    recorded = [(pk.candidate.key, pk.candidate.name, pk.listeners, pk.tracks, pk.spotify_id)
+                for pk in result.picks if pk.tracks and all(t["uri"] in landed for t in pk.tracks)]
+    if recorded:
+        feedback.record_playlist(playlist["id"], snapshot, today, recorded)
+        feedback.save()
+    return playlist_url, exit_code
+
+
+def _spotify_failure(e: Exception) -> str:
+    if isinstance(e, SpotifyQuotaExceeded):
+        return "request budget used up"
+    if isinstance(e, SpotifyRateLimited):
+        return "rate limit"
+    return str(e)[:120]
 
 
 def report_path(today: dt.date, dry_run: bool) -> Path:

@@ -5,17 +5,34 @@ import datetime as dt
 from pathlib import Path
 
 from . import safeio
-
 from .pipeline import Result
+
+# Line breaks (including Unicode ones) and other control characters all become spaces.
+_CONTROL = {c: " " for c in [*range(32), 0x7F, 0x85, 0x2028, 0x2029]}
+
+
+def md(text) -> str:
+    """Make outside text (artist and track names from Deezer, MusicBrainz, Spotify...) safe in a Markdown report:
+    one line only, so it can't start a fake heading, and no [ ] < > that could form a link or HTML."""
+    s = str(text if text is not None else "").translate(_CONTROL)
+    s = s.replace("\\", "\\\\")
+    for ch in "[]<>":
+        s = s.replace(ch, "\\" + ch)
+    return " ".join(s.split())
+
+
+def mds(items) -> str:
+    return ", ".join(md(x) for x in items)
+
 
 
 def write_report(result: Result, path: Path, today: dt.date, playlist_url: str | None, feedback=None) -> Path:
     lines = [f"# Music Scout: {today:%B %d, %Y}", ""]
     if playlist_url:
         lines += [f"Playlist: {playlist_url}", ""]
-    lines += [f"Seeded from your Spotify favourites: {', '.join(result.seeds)}", ""]
+    lines += [f"Seeded from your Spotify favourites: {mds(result.seeds)}", ""]
     if result.hit_seeds:
-        lines += [f"Also seeded from past Scout discoveries you liked: {', '.join(result.hit_seeds)}", ""]
+        lines += [f"Also seeded from past Scout discoveries you liked: {mds(result.hit_seeds)}", ""]
     if result.cutoff_line:
         lines += [result.cutoff_line, ""]
     elif result.max_listeners_learned:
@@ -24,6 +41,11 @@ def write_report(result: Result, path: Path, today: dt.date, playlist_url: str |
         lines += [f"**Stopped early:** {result.stopped_early}.", ""]
     for notice in result.notices:
         lines += [f"**Note:** {notice}.", ""]
+    odd = sum(1 for _, why in result.skipped if why.startswith("skipped: unexpected data"))
+    if odd:
+        lines += [f"**Note:** {odd} artist{'s were' if odd != 1 else ' was'} skipped because a source returned data "
+                  f"Scout couldn't read (see Skipped). If this keeps happening on every run, it may be a bug in "
+                  f"Scout rather than in the data.", ""]
     if result.picks:
         own = sum(1 for p in result.picks if p.candidate.own_taste)
         lines += [f"Balance: {own} found through your own top artists, {len(result.picks) - own} through past "
@@ -48,14 +70,17 @@ def write_report(result: Result, path: Path, today: dt.date, playlist_url: str |
             hits = feedback.hits(today)
             if hits:
                 lines.append("Hits so far (affinity): " + ", ".join(
-                    f"{name} ({aff:.1f}: {', '.join(feedback.reasons(k))})" for k, (name, aff) in list(hits.items())[:12]))
+                    f"{md(name)} ({aff:.1f}: {', '.join(feedback.reasons(k))})" for k, (name, aff) in list(hits.items())[:12]))
                 lines.append("")
 
     lines += [f"## New artists ({len(result.picks)})", ""]
+    if not result.picks:
+        lines += ["No new artists this time" + (": see why above." if result.stopped_early else
+                                                 ". Everything found was filtered out or skipped (below)."), ""]
     for p in result.picks:
         c = p.candidate
-        because = ", ".join(dict.fromkeys(c.because))
-        head = f"### [{c.name}]({p.spotify_url})" if p.spotify_url else f"### {c.name}"
+        because = mds(dict.fromkeys(c.because))
+        head = f"### [{md(c.name)}]({p.spotify_url})" if p.spotify_url else f"### {md(c.name)}"
         lines.append(head)
         if p.vetting.verdict != "verified":
             lines.append("**Unverified: could not confirm this is a human act.**")
@@ -63,30 +88,30 @@ def write_report(result: Result, path: Path, today: dt.date, playlist_url: str |
         if c.near_hits or c.near_misses:
             parts = []
             if c.near_hits:
-                parts.append(f"near past hits {', '.join(c.near_hits)}")
+                parts.append(f"near past hits {mds(c.near_hits)}")
             if c.near_misses:
-                parts.append(f"near past misses {', '.join(c.near_misses)}")
+                parts.append(f"near past misses {mds(c.near_misses)}")
             lines.append(f"- Learned adjustment ×{c.adjust:.2f}: {'; '.join(parts)}")
         if p.tags:
-            lines.append(f"- Tags: {', '.join(p.tags)}")
+            lines.append(f"- Tags: {mds(p.tags)}")
         if p.listeners is not None:
             lines.append(f"- {p.audience_label}: {p.listeners:,}")
         lines.append("- Tracks: " + "; ".join(
-            (f"[{t['name']}]({t['url']})" if t.get("url") else t["name"]) + (" (feature)" if t.get("role") == "feature" else "")
+            (f"[{md(t['name'])}]({t['url']})" if t.get("url") else md(t["name"])) + (" (feature)" if t.get("role") == "feature" else "")
             for t in p.tracks))
         if p.link_note:
             lines.append(f"- Spotify: {p.link_note}")
-        lines.append(f"- Human-made check (score {p.vetting.score}): " + "; ".join(p.vetting.reasons))
+        lines.append(f"- Human-made check (score {p.vetting.score}): " + "; ".join(md(r) for r in p.vetting.reasons))
         lines.append("")
 
     if result.dropped:
         lines += ["## Filtered out", ""]
         for c, v in result.dropped:
-            lines.append(f"- **{c.name}**: {v.verdict} (score {v.score}). {'; '.join(v.reasons)}")
+            lines.append(f"- **{md(c.name)}**: {v.verdict} (score {v.score}). {'; '.join(md(r) for r in v.reasons)}")
         lines.append("")
     if result.skipped:
         lines += ["## Skipped", ""]
-        lines += [f"- {name}: {why}" for name, why in result.skipped]
+        lines += [f"- {md(name)}: {md(why)}" for name, why in result.skipped]
         lines.append("")
 
     if getattr(result, "aliases", None):
@@ -96,8 +121,8 @@ def write_report(result: Result, path: Path, today: dt.date, playlist_url: str |
         for name, same_as, since in result.aliases:
             d = dt.date.fromisoformat(since)
             again = d + dt.timedelta(days=90)
-            target = f" = {same_as}" if same_as else ""
-            lines.append(f"- {name}{target} (since {d:%b} {d.day}, checked again after {again:%b} {again.day})")
+            target = f" = {md(same_as)}" if same_as else ""
+            lines.append(f"- {md(name)}{target} (since {d:%b} {d.day}, checked again after {again:%b} {again.day})")
         lines.append("")
 
     safeio.write_text(path, "\n".join(lines))

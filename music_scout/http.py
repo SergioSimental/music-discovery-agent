@@ -31,7 +31,9 @@ class ServiceUnavailable(RuntimeError):
     def __init__(self, url: str, reason: str):
         self.host = urlparse(url).netloc
         self.reason = reason
-        super().__init__(f"{self.host} unreachable: {reason}")
+        # It answered, but with something that can't be read (see musicbrainz.py): handled like an outage.
+        self.unreadable = reason.startswith("unreadable")
+        super().__init__(f"{self.host} sent an {reason}" if self.unreadable else f"{self.host} unreachable: {reason}")
 
 
 class CachedClient:
@@ -51,15 +53,18 @@ class CachedClient:
         s.headers.update(getattr(self, "extra_headers", {}))
         return s
 
-    def get_json(self, url: str, params: dict | None = None, cache: bool = True, retry_if=None):
+    def get_json(self, url: str, params: dict | None = None, cache: bool = True, retry_if=None, valid=None):
         """retry_if: optional function(data) -> True when the response is a 'slow down' error
         reported inside a normal 200 response (Deezer does this). Such responses are retried, never cached.
+        valid: optional function(data) -> True when the answer has the shape the caller can read. An answer
+        that fails it is still returned (the caller uses what it can and notes the rest) but never cached,
+        and a cached copy that fails it is fetched again: one bad answer mustn't repeat for weeks.
         Raises ServiceUnavailable if the service can't be reached after several tries."""
         key = hashlib.sha256((url + json.dumps(params or {}, sort_keys=True)).encode()).hexdigest()
         path = self.cache_dir / f"{key}.json"
         if cache and path.exists() and time.time() - path.stat().st_mtime < self.ttl:
             cached = safeio.read_json(path, default=_BROKEN)
-            if cached is not _BROKEN:
+            if cached is not _BROKEN and (cached is None or valid is None or _safe_valid(valid, cached)):
                 return cached
             # half-written or garbled: ask again and replace it
 
@@ -106,6 +111,13 @@ class CachedClient:
         else:
             raise ServiceUnavailable(url, f"{reason} after {ATTEMPTS} tries")
 
-        if cache:
+        if cache and (data is None or valid is None or _safe_valid(valid, data)):
             safeio.write_json(path, data)
         return data
+
+
+def _safe_valid(valid, data) -> bool:
+    try:
+        return bool(valid(data))
+    except Exception:  # noqa: BLE001 - a checker that trips over the data means the data isn't readable
+        return False

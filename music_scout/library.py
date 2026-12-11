@@ -25,8 +25,16 @@ from pathlib import Path
 from . import safeio
 
 FULL_REFRESH_DAYS = 30
-WORKERS = 3          # parallel requests: faster, while staying gentle with Spotify's limits
+WORKERS = 2          # parallel requests during a full read: faster, while staying gentle with Spotify's limits
+PAGE_PAUSE = 0.2     # seconds each worker waits before every page of a full read, to avoid bursts
 MAX_SAVED = 20_000   # safety cap per list
+
+
+def _paced(fn, *args):
+    """A short pause before each page of a full read, so parallel workers don't burst."""
+    if PAGE_PAUSE:
+        time.sleep(PAGE_PAUSE)
+    return fn(*args)
 
 
 class Library:
@@ -143,7 +151,7 @@ class Library:
         read = (lambda pl: self.sp.playlist_item_credits(pl["id"])) if with_ids else \
                (lambda pl: [[n, None] for n in self.sp.playlist_item_artists(pl["id"])])
         with ThreadPoolExecutor(WORKERS) as pool:
-            fetched = dict(zip([pl["id"] for pl in stale], pool.map(read, stale)))
+            fetched = dict(zip([pl["id"] for pl in stale], pool.map(lambda pl: _paced(read, pl), stale)))
         new_cache = {}
         for pl in current:   # playlists you deleted simply drop out
             if pl["id"] in fetched:
@@ -179,6 +187,8 @@ class Library:
                 credits.update(added_credits)
                 self.log(f"        ({len(added)} new {kind} since last run; keeping the newest {MAX_SAVED:,})")
             else:
+                self.log(f"        (re-reading all {kind}: the saved copy no longer matches Spotify's count, "
+                         f"{len(items) + len(added):,} vs {total:,})")
                 items, credits = self._read_all(kind)   # something was removed or reordered: start over
         else:
             items, credits = self._read_all(kind)
@@ -213,7 +223,7 @@ class Library:
         total, first = self.sp.saved_page(kind, 0)
         offsets = range(len(first), min(total, MAX_SAVED), 50) if first else []
         with ThreadPoolExecutor(WORKERS) as pool:
-            pages = list(pool.map(lambda off: self.sp.saved_page(kind, off)[1], offsets))
+            pages = list(pool.map(lambda off: _paced(self.sp.saved_page, kind, off)[1], offsets))
         items, credits = {}, {}
         for rows in [first] + pages:
             for row in rows:

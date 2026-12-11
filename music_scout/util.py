@@ -6,15 +6,28 @@ import re
 import unicodedata
 
 
+# Letters that Unicode doesn't split into a base letter plus an accent, so they'd otherwise vanish
+# ("MØ" would become "m", the same as "M").
+_LETTERS = str.maketrans({"ø": "o", "æ": "ae", "œ": "oe", "ł": "l", "ß": "ss", "đ": "d", "ð": "d",
+                          "þ": "th", "ı": "i", "ħ": "h", "ŧ": "t", "ŋ": "ng", "ĸ": "k"})
+
+
 def norm(name: str) -> str:
     """Normalise an artist/track name so 'The Beatles', 'beatles' and 'Béatles' compare equal."""
     if not name:
         return ""
     s = unicodedata.normalize("NFKD", name)
     s = "".join(ch for ch in s if not unicodedata.combining(ch)).lower().strip()
+    s = s.translate(_LETTERS)
     s = s.replace("&", "and")
-    s = re.sub(r"^the\s+", "", s)
-    return re.sub(r"[^0-9a-z]+", "", s) or name.lower().strip()
+    rest = re.sub(r"^the\s+", "", s)
+    if norm_core(rest) not in ("", "the"):   # "The The" stays "thethe", not "the"
+        s = rest
+    return norm_core(s) or name.lower().strip()
+
+
+def norm_core(s: str) -> str:
+    return re.sub(r"[^0-9a-z]+", "", s)
 
 
 def as_list(value) -> list:

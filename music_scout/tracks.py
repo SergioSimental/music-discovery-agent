@@ -7,6 +7,10 @@
   One version per song: remasters, live takes, edits, sped-up versions etc. count as the same song,
   and the original is chosen.
   Remixes belong to the remixer: "Starlight - Skrillex Remix" is Skrillex's track, not Danny L Harle's.
+
+  No song twice across Scout playlists: a song counts as already used when an earlier pick had the same
+  recording code (ISRC), or the same title (tags like "Remastered" or "feat." ignored) with an artist in common.
+  So a collaboration released by each artist, or as a single and again on the album, is only picked once.
 """
 from __future__ import annotations
 
@@ -60,12 +64,48 @@ def split_title(title: str) -> tuple[str, str | None, bool]:
     return base, remixer, is_version
 
 
+class SongMemory:
+    """The songs already used in Scout playlists (and earlier in this run)."""
+
+    def __init__(self):
+        self.uris: set[str] = set()
+        self.isrcs: set[str] = set()
+        self.by_title: dict[str, set[str]] = {}    # base title -> Spotify ids of artists credited on it
+
+    def add(self, uri: str | None, name: str | None = None, artist_ids=(), isrc: str | None = None) -> None:
+        if isinstance(uri, str) and uri:
+            self.uris.add(uri)
+        if isinstance(isrc, str) and isrc:
+            self.isrcs.add(isrc.upper())
+        if isinstance(name, str) and name:
+            base = split_title(name)[0]
+            ids = {i for i in artist_ids if isinstance(i, str) and i}
+            if base and ids:
+                self.by_title.setdefault(base, set()).update(ids)
+
+    def has(self, uri: str | None, name: str | None = None, artist_ids=(), isrc: str | None = None) -> bool:
+        if isinstance(uri, str) and uri in self.uris:
+            return True
+        if isinstance(isrc, str) and isrc and isrc.upper() in self.isrcs:
+            return True
+        if isinstance(name, str) and name:
+            base = split_title(name)[0]
+            if base and self.by_title.get(base, set()) & {i for i in artist_ids if isinstance(i, str) and i}:
+                return True
+        return False
+
+    def __contains__(self, uri) -> bool:   # lets a SongMemory stand in for a plain set of URIs
+        return isinstance(uri, str) and uri in self.uris
+
+
 def choose_tracks(raw: list[dict], artist_name: str, n: int, popularity: list[dict] = (),
                   artist_id: str | None = None, exclude=frozenset()) -> dict | None:
     """raw: Spotify tracks [{uri, name, url, artists: [{id, name, url}]}].
     popularity: Deezer top tracks [{title, rank, own}].
     Returns {artist_id, artist_url, tracks: [{uri, name, url, role}], how, warning} or None if the artist
-    isn't in these results. Tracks whose URI is in `exclude` (already used in an earlier playlist) are skipped."""
+    isn't in these results. `exclude` is a SongMemory (or a plain set of URIs): songs already used in an earlier
+    Scout playlist are skipped, and the next-best song is taken instead. When the artist matches but every song
+    found was already used, returns {..., tracks: [], all_used: True}."""
     key = norm(artist_name)
     how, warning = None, None
     if artist_id and any(a.get("id") == artist_id for t in raw for a in t.get("artists", [])):
@@ -89,11 +129,16 @@ def choose_tracks(raw: list[dict], artist_name: str, n: int, popularity: list[di
         base = split_title(p.get("title", ""))[0]
         pop_by_base[base] = max(pop_by_base.get(base, 0), (p.get("rank") or 0) / top_rank)
 
-    artist_url, groups = None, {}
+    artist_url, groups, used = None, {}, 0
     for i, t in enumerate(raw):
         credits = t.get("artists", [])
         ids = [a.get("id") for a in credits]
-        if artist_id not in ids or t.get("uri") in exclude:
+        if artist_id not in ids:
+            continue
+        if (exclude.has(t.get("uri"), t.get("name"), ids, t.get("isrc")) if isinstance(exclude, SongMemory)
+                else t.get("uri") in exclude):
+            artist_url = artist_url or credits[ids.index(artist_id)].get("url")
+            used += 1
             continue
         me = credits[ids.index(artist_id)]
         artist_url = artist_url or me.get("url")
@@ -104,11 +149,16 @@ def choose_tracks(raw: list[dict], artist_name: str, n: int, popularity: list[di
         popularity_score = pop_by_base.get(base, 0.2 * (1 - i / max(len(raw), 1)))
         score = popularity_score * (OWN if own else FEATURE)
         entry = {"uri": t["uri"], "name": t["name"], "url": t.get("url"), "role": "own" if own else "feature",
-                 "score": score, "original": not is_version}
+                 "artist_ids": [i for i in ids if i], "score": score, "original": not is_version}
+        if t.get("isrc"):
+            entry["isrc"] = t["isrc"]
         g = groups.setdefault(base, [])
         g.append(entry)
 
     if not groups:
+        if used:
+            return {"artist_id": artist_id, "artist_url": artist_url, "tracks": [], "how": how, "warning": warning,
+                    "all_used": True}
         return None
     picks = []
     for base, entries in groups.items():

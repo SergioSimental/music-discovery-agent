@@ -29,8 +29,9 @@ from .util import norm
 API = "https://api.spotify.com/v1"
 SCOPES = (
     "user-top-read user-library-read user-follow-read user-read-recently-played "
-    "playlist-read-private playlist-read-collaborative playlist-modify-private playlist-modify-public"
+    "playlist-read-private playlist-read-collaborative playlist-modify-private"
 )
+PUBLIC_SCOPE = "playlist-modify-public"   # asked for only when you run with --public
 
 
 class SpotifyError(RuntimeError):
@@ -69,12 +70,12 @@ class Spotify:
     SEARCH_TTL_DAYS = 14
 
     def __init__(self, client_id: str, client_secret: str, redirect_uri: str, token_cache: str,
-                 search_cache: str | None = None):
+                 search_cache: str | None = None, public: bool = False):
         self.auth = SpotifyOAuth(
             client_id=client_id,
             client_secret=client_secret,
             redirect_uri=redirect_uri,
-            scope=SCOPES,
+            scope=SCOPES + (" " + PUBLIC_SCOPE if public else ""),
             cache_handler=CacheFileHandler(cache_path=token_cache),
             open_browser=True,
         )
@@ -192,10 +193,10 @@ class Spotify:
 
     PLAYLIST_FIELDS = "next,items(item(artists(name,id)),track(artists(name,id)))"
 
-    def playlist_item_artists(self, playlist_id: str, max_items: int = 5_000) -> list[str]:
+    def playlist_item_artists(self, playlist_id: str, max_items: int = 20_000) -> list[str]:
         return [name for name, _ in self.playlist_item_credits(playlist_id, max_items)]
 
-    def playlist_item_credits(self, playlist_id: str, max_items: int = 5_000) -> list[list[str]]:
+    def playlist_item_credits(self, playlist_id: str, max_items: int = 20_000) -> list[list[str]]:
         """[[artist name, artist id]] in one playlist. Asks for artist names and ids only, which keeps
         responses small. Since Feb 2026 Spotify only returns the contents of playlists you own."""
         base = f"{API}/playlists/{playlist_id}/items?limit=50"
@@ -232,11 +233,15 @@ class Spotify:
 
     @staticmethod
     def _raw_track(t: dict) -> dict:
-        return {
+        out = {
             "uri": t["uri"], "name": t.get("name", ""), "url": (t.get("external_urls") or {}).get("spotify"),
             "artists": [{"id": a.get("id"), "name": a.get("name", ""),
                          "url": (a.get("external_urls") or {}).get("spotify")} for a in t.get("artists", [])],
         }
+        isrc = (t.get("external_ids") or {}).get("isrc")
+        if isinstance(isrc, str) and isrc:
+            out["isrc"] = isrc   # recording code: the same recording released twice shares it
+        return out
 
     def search_artist_raw(self, name: str, offset: int = 0) -> list[dict]:
         """One search for tracks credited to this artist name (10 results, Spotify's maximum)."""
@@ -274,5 +279,10 @@ class Spotify:
         """Returns the playlist's new snapshot id, so later edits (your removals) can be spotted."""
         snapshot = None
         for i in range(0, len(uris), 100):
-            snapshot = self._req("POST", f"/playlists/{playlist_id}/items", json={"uris": uris[i:i + 100]}).get("snapshot_id")
+            try:
+                snapshot = self._req("POST", f"/playlists/{playlist_id}/items",
+                                     json={"uris": uris[i:i + 100]}).get("snapshot_id")
+            except SpotifyError as e:
+                e.added = i          # tracks already in the playlist when this batch was refused
+                raise
         return snapshot

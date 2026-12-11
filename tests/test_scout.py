@@ -23,6 +23,13 @@ QUIET = dict(log=lambda *_: None)
 
 
 # ================================================================= basics
+
+@pytest.fixture(autouse=True)
+def _no_page_pause(monkeypatch):
+    """Full library reads pause between pages to be gentle with Spotify; tests don't need to wait."""
+    import music_scout.library as library_mod
+    monkeypatch.setattr(library_mod, "PAGE_PAUSE", 0)
+
 def test_norm():
     assert norm("The Beatles") == norm("beatles") == norm("BEATLES")
     assert norm("Sigur Rós") == norm("Sigur Ros")
@@ -123,7 +130,7 @@ class CannedHttp:
     def __init__(self, answers):
         self.answers, self.calls = answers, []
 
-    def get_json(self, url, params=None, cache=True, retry_if=None):
+    def get_json(self, url, params=None, cache=True, retry_if=None, valid=None):
         self.calls.append(url)
         for prefix, answer in self.answers.items():
             if url.startswith(prefix):
@@ -369,7 +376,7 @@ def test_spotify_long_rate_limit_stops_immediately(monkeypatch):
 
 # ================================================================= Deezer client and network
 class DeezerHttp:
-    def get_json(self, url, params=None, cache=True, retry_if=None):
+    def get_json(self, url, params=None, cache=True, retry_if=None, valid=None):
         path = url.replace("https://api.deezer.com", "")
         if path == "/search/artist":
             return {"data": [{"id": 9, "name": "Slowdive Tribute Band"}, {"id": 1, "name": "Slowdive"}]} \
@@ -1950,7 +1957,7 @@ def test_wrong_credits_already_in_the_log_are_removed_once(tmp_path):
     assert arts["goodiemob"]["scout_plays"] == {"gm1": ["2026-12-08T01:12:03Z"], "earlier plays": ["2026-12-08"]}
     assert arts["graceives"]["scout_plays"] == {}
     assert arts["dungeonfamily"]["scout_plays"] == {DF_TRACK: ["2026-12-09T18:10:36Z"]}   # the right owner keeps it
-    assert fb.data["version"] == 3 and fb.remove_wrong_play_credits() == 0             # nothing left the second time
+    assert fb.data["version"] == 4 and fb.remove_wrong_play_credits() == 0             # nothing left the second time
 
 
 # ================================================================= stress-test fixes (Dec 10)
@@ -2138,3 +2145,781 @@ def test_library_over_the_cap_is_read_incrementally(tmp_path):
     names = lib.saved_track_artists(); lib.save()
     assert sp.requests == 1 and "Artist tnew" in names
     assert len(lib.data["tracks"]) == MAX_SAVED and next(iter(lib.data["tracks"])) == "tnew"   # newest kept first
+
+
+# ================================================================= remaining issues (Dec 10, evening)
+from music_scout.pipeline import Result  # noqa: E402
+from music_scout.report import md  # noqa: E402
+from music_scout.feedback import valid_log  # noqa: E402
+from music_scout.util import norm as _norm  # noqa: E402
+import os, stat  # noqa: E402,E401
+from pathlib import Path  # noqa: E402
+
+
+def _picks(n=3, tracks=2):
+    res = run(FakeSpotify(), FakeSource(), FakeMB(), Settings(n_artists=n, tracks_per_artist=tracks), {}, TODAY, **QUIET)
+    assert len(res.picks) == n
+    return res
+
+
+class PlaylistSpotify:
+    def __init__(self, create_error=None, add_error_at=None, add_error=None):
+        self.create_error, self.add_error_at, self.add_error = create_error, add_error_at, add_error
+        self.added = []
+    def create_playlist(self, name, description, public=False):
+        if self.create_error:
+            raise self.create_error
+        return {"id": "pl1", "external_urls": {"spotify": "https://open.spotify.com/playlist/pl1"}}
+    def add_items(self, pid, uris):
+        for i in range(0, len(uris), 2):           # batches of 2 to exercise partial adds
+            if self.add_error_at is not None and i >= self.add_error_at:
+                e = self.add_error
+                e.added = i
+                raise e
+            self.added += uris[i:i + 2]
+        return "snap"
+
+
+# ---- Bug C: playlist creation and filling
+def test_playlist_created_and_filled_normally(tmp_path):
+    res, fb = _picks(), FeedbackStore(tmp_path / "log.json")
+    url, code = scout_cli.make_playlist(PlaylistSpotify(), fb, res, TODAY, False)
+    assert code == 0 and url.endswith("pl1") and len(fb.data["playlists"][0]["tracks"]) == 6
+    assert res.notices == []
+
+
+def test_playlist_creation_refused_records_nothing_and_notes_it(tmp_path):
+    res, fb = _picks(), FeedbackStore(tmp_path / "log.json")
+    url, code = scout_cli.make_playlist(PlaylistSpotify(create_error=SpotifyError("POST /me/playlists -> 403")), fb, res, TODAY, False)
+    assert (url, code) == (None, 2) and fb.data["playlists"] == []
+    assert "Spotify wouldn't create the playlist (POST /me/playlists -> 403)" in res.notices[0]
+    text = write_report(res, tmp_path / "r.md", TODAY, url, fb).read_text(encoding="utf-8")
+    assert "wouldn't create the playlist" in text and "## New artists (3)" in text   # picks kept in the report
+
+
+def test_tracks_refused_entirely_leaves_empty_playlist_noted(tmp_path):
+    res, fb = _picks(), FeedbackStore(tmp_path / "log.json")
+    url, code = scout_cli.make_playlist(PlaylistSpotify(add_error_at=0, add_error=SpotifyError("POST items -> 400")), fb, res, TODAY, False)
+    assert code == 2 and url.endswith("pl1") and fb.data["playlists"] == []
+    assert "The playlist is empty: you can delete it" in res.notices[0]
+
+
+def test_tracks_partly_added_records_only_complete_picks(tmp_path):
+    res, fb = _picks(n=3, tracks=2), FeedbackStore(tmp_path / "log.json")
+    url, code = scout_cli.make_playlist(PlaylistSpotify(add_error_at=4, add_error=SpotifyError("POST items -> 500")), fb, res, TODAY, False)
+    recorded = {t["artist"] for t in fb.data["playlists"][0]["tracks"]}
+    assert code == 2 and recorded == {res.picks[0].candidate.key, res.picks[1].candidate.key}
+    assert "has the first 4 of 6 tracks" in res.notices[0]
+
+
+def test_rate_limit_while_adding_is_handled_too(tmp_path, capsys):
+    res, fb = _picks(), FeedbackStore(tmp_path / "log.json")
+    _, code = scout_cli.make_playlist(PlaylistSpotify(add_error_at=0, add_error=SpotifyQuotaExceeded(None)), fb, res, TODAY, False)
+    assert code == 2 and "request budget used up" in res.notices[0]
+    assert "request budget (quota)" in capsys.readouterr().err
+
+
+# ---- S-6: zero picks explain why, and the report is still written
+def test_zero_picks_after_an_early_stop_says_why():
+    r = Result(seeds=[]); r.stopped_early = "Spotify kept failing (3 searches in a row) after 0 artists"
+    msg, code = scout_cli.explain_no_picks(r)
+    assert "No artists this time: Spotify kept failing" in msg and code == 2
+
+
+def test_zero_picks_because_of_quota_shows_the_quota_message():
+    r = Result(seeds=[]); r.stopped_early = "Spotify's request budget for your developer account ran out after 0 artists"
+    r.spotify_blocked = True
+    msg, code = scout_cli.explain_no_picks(r)
+    assert "request budget (quota)" in msg and code == 2
+
+
+def test_zero_picks_after_filtering_keeps_the_old_hint():
+    msg, code = scout_cli.explain_no_picks(Result(seeds=[]))
+    assert "Try --include-unverified" in msg and code == 0
+
+
+def test_zero_pick_report_is_written_with_the_reason(tmp_path):
+    class Broken(FakeMB):
+        def artist(self, name, mbid=None): raise TypeError("bad data")
+    res = run(FakeSpotify(), FakeSource(), Broken(), Settings(n_artists=5), {}, TODAY, **QUIET)
+    text = write_report(res, tmp_path / "r.md", TODAY, None).read_text(encoding="utf-8")
+    assert "**Stopped early:**" in text and "No new artists this time: see why above." in text
+
+
+# ---- N-1: unexpected-data skips are called out
+def test_unexpected_data_skips_get_a_notice(tmp_path):
+    class OddSource(FakeSource):
+        def artist_info(self, name):
+            if name == "Whirr":
+                raise KeyError("nb_fan")
+            return super().artist_info(name)
+    res = run(FakeSpotify(), OddSource(), FakeMB(), Settings(n_artists=5), {}, TODAY, **QUIET)
+    text = write_report(res, tmp_path / "r.md", TODAY, None).read_text(encoding="utf-8")
+    assert "1 artist was skipped because a source returned data Scout couldn't read" in text
+
+
+# ---- S-10: wrong-shaped learning logs fall back to the backup
+@pytest.mark.parametrize("bad", ['{"artists": 5}', '{"artists": {}, "playlists": 3}', '{"artists": {"x": 1}}',
+                                 '{"artists": {"x": {"recommended": "2026"}}}', '{"artists": {}, "aliases": []}',
+                                 '{"artists": {}, "playlists": [{"id": "p", "tracks": [5]}]}', '[]', '"text"'])
+def test_wrong_shaped_log_uses_backup_or_stops_safely(tmp_path, bad):
+    path = tmp_path / "scout_log.json"
+    path.write_text(bad, encoding="utf-8")
+    with pytest.raises(LogUnreadable):
+        FeedbackStore(path)
+    assert path.read_text(encoding="utf-8") == bad                       # never overwritten
+    fb = whirr_log(tmp_path.parent / (tmp_path.name + "-ok")); fb.save(); fb.save()
+    fb.path.write_text(bad, encoding="utf-8")
+    back = FeedbackStore(fb.path)
+    assert back.recovered and "whirr" in back.data["artists"]
+
+
+def test_valid_logs_pass_the_shape_check():
+    real = json.loads(Path("/mnt/user-data/uploads/80dd6ed9-scout_log.json").read_text(encoding="utf-8")) \
+        if Path("/mnt/user-data/uploads/80dd6ed9-scout_log.json").exists() else None
+    assert valid_log({"version": 1, "playlists": [], "artists": {}})
+    if real is not None:
+        assert valid_log(real)
+
+
+# ---- S3 / S-7: names can't break the report or fool the ID backfill
+@pytest.mark.parametrize("name,expected", [
+    ("Line\n### [Act 1](https://open.spotify.com/artist/FAKE)", "Line ### \\[Act 1\\](https://open.spotify.com/artist/FAKE)"),
+    ("Evil](https://evil.example) [x", "Evil\\](https://evil.example) \\[x"),
+    ("<img src=x onerror=alert(1)>", "\\<img src=x onerror=alert(1)\\>"),
+    ("a ### b", "a ### b"), ("Sigur Rós (Live)", "Sigur Rós (Live)"), ("Ke$ha", "Ke$ha"), (None, ""),
+])
+def test_md_cleans_names(name, expected):
+    assert md(name) == expected
+
+
+def test_hostile_name_cannot_plant_a_spotify_id(tmp_path):
+    class EvilSource(FakeSource):
+        SIM = {**FakeSource.SIM, "Slowdive": [("Line\n### [Lush](https://open.spotify.com/artist/FAKEID)", 0.99)]
+               + FakeSource.SIM["Slowdive"]}
+    class EvilMB(FakeMB):
+        def artist(self, name, mbid=None):
+            return mb(begin="2010", url_types=["bandcamp", "discogs", "wikidata"], release_years=[2012]) if "Line" in name \
+                else super().artist(name, mbid)
+    class EvilSpotify(FakeSpotify):
+        def search_artist_raw(self, name, offset=0):
+            if "Line" in name and not offset:
+                self.searches += 1
+                return [raw_track(t, ("Line ### [Lush]", "evil1")) for t in ("A", "B")]
+            return super().search_artist_raw(name, offset)
+    res = run(EvilSpotify(), EvilSource(), EvilMB(), Settings(n_artists=10), {}, TODAY, **QUIET)
+    reports = tmp_path / "reports"; reports.mkdir()
+    write_report(res, reports / f"scout-{TODAY}.md", TODAY, None)
+    text = (reports / f"scout-{TODAY}.md").read_text(encoding="utf-8")
+    assert "\n### [Lush](https://open.spotify.com/artist/FAKEID)" not in text
+    fb = FeedbackStore(tmp_path / "log.json"); fb.artist("lush", "Lush")["recommended"].append(TODAY.isoformat())
+    fb.backfill_spotify_ids(reports)
+    assert fb.data["artists"]["lush"].get("spotify_id") != "FAKEID"
+
+
+# ---- S-12: no stray backup temp file
+def test_interrupted_backup_copy_leaves_no_temp_file(tmp_path, monkeypatch):
+    path = tmp_path / "scout_log.json"
+    safeio.write_json(path, {"artists": {}})
+    def fail(*a, **k): raise OSError("disk full")
+    monkeypatch.setattr(safeio.shutil, "copyfile", lambda src, dst: (Path(dst).write_text("partial"), fail()))
+    with pytest.raises(OSError):
+        safeio.write_json(path, {"artists": {"a": {}}}, backup=True)
+    assert sorted(f.name for f in tmp_path.iterdir()) == ["scout_log.json"]
+
+
+# ---- S2: owner-only files on macOS/Linux
+@pytest.mark.skipif(os.name == "nt", reason="Windows user folders are private already")
+def test_files_scout_writes_are_owner_only(tmp_path):
+    safeio.write_json(tmp_path / "data" / "scout_log.json", {"artists": {}}, backup=True)
+    safeio.write_json(tmp_path / "data" / "scout_log.json", {"artists": {}}, backup=True)
+    mode = lambda p: stat.S_IMODE(p.stat().st_mode)
+    assert mode(tmp_path / "data") == 0o700
+    assert mode(tmp_path / "data" / "scout_log.json") == 0o600 and mode(tmp_path / "data" / "scout_log.json.bak") == 0o600
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows user folders are private already")
+def test_existing_secret_files_are_made_owner_only(tmp_path):
+    (tmp_path / ".env").write_text("SPOTIFY_CLIENT_SECRET=x"); os.chmod(tmp_path / ".env", 0o644)
+    (tmp_path / ".cache").mkdir(); (tmp_path / ".cache" / "spotify_token.json").write_text("{}")
+    os.chmod(tmp_path / ".cache" / "spotify_token.json", 0o644)
+    scout_cli.protect_private_files(tmp_path)
+    assert stat.S_IMODE((tmp_path / ".env").stat().st_mode) == 0o600
+    assert stat.S_IMODE((tmp_path / ".cache" / "spotify_token.json").stat().st_mode) == 0o600
+    assert stat.S_IMODE((tmp_path / ".cache").stat().st_mode) == 0o700
+
+
+# ---- R2: rejections remembered per Deezer artist page
+def test_rejection_is_kept_per_deezer_artist(tmp_path):
+    verdicts = {}
+    class Src(FakeSource):
+        page = 101
+        def similar_artists(self, name, limit=40):
+            return [{**s, "source_id": self.page if s["name"] == "Ambient AI Moods" else None}
+                    for s in super().similar_artists(name, limit)]
+    run(FakeSpotify(), Src(), FakeMB(), Settings(n_artists=3), {}, TODAY, verdicts=verdicts, **QUIET)
+    assert "ambientaimoods#101" in verdicts and "ambientaimoods" not in verdicts
+    m = PinkMB({})
+    other = Src(); other.page = 202                         # a different act that's also called "Ambient AI Moods"
+    run(FakeSpotify(), other, m, Settings(n_artists=3), {}, TODAY, verdicts=verdicts, **QUIET)
+    assert "Ambient AI Moods" in m.calls                    # checked on its own, not skipped by the other's verdict
+    m2 = PinkMB({})
+    run(FakeSpotify(), Src(), m2, Settings(n_artists=3), {}, TODAY, verdicts=verdicts, **QUIET)
+    assert "Ambient AI Moods" not in m2.calls               # the same page is still remembered
+
+
+def test_old_name_only_verdicts_still_apply_until_they_expire():
+    verdicts = {}
+    run(FakeSpotify(), FakeSource(), FakeMB(), Settings(n_artists=3), {}, TODAY, verdicts=verdicts, **QUIET)
+    assert "ambientaimoods" in verdicts                     # FakeSource gives no Deezer page id: saved by name, as before
+    old = dict(verdicts)
+    class Src(FakeSource):
+        def similar_artists(self, name, limit=40):
+            return [{**s, "source_id": 7} for s in super().similar_artists(name, limit)]
+    m = PinkMB({})
+    run(FakeSpotify(), Src(), m, Settings(n_artists=3), {}, TODAY, verdicts=dict(old), **QUIET)
+    assert "Ambient AI Moods" not in m.calls                # the old name-only entry is still honoured
+
+
+# ---- S-9: no tiny cutoff moves
+def test_cutoff_ignores_moves_under_ten_percent(tmp_path):
+    fb = FeedbackStore(tmp_path / "log.json")
+    fb.data["learned_max"], fb.data["learned_max_date"] = 810_936, "2026-11-01"
+    for i in range(12):
+        a = fb.artist(f"a{i}", f"A{i}"); a["recommended"].append("2026-11-20"); a["signals"]["like"] = "2026-11-21"
+        a["audience"] = 270_000
+    fb.data["playlists"] = [{"id": f"p{i % 3}", "created": "2026-11-20", "tracks": [{"artist": f"a{i}", "uri": f"u{i}"}]}
+                            for i in range(12)]
+    assert fb.learned_max_audience(TODAY, 1_000_000) == 810_936          # target 810,000: under 10% away
+    assert fb.cutoff_info["state"] == "steady"
+    for i in range(12):
+        fb.data["artists"][f"a{i}"]["audience"] = 200_000              # target 600,000: a real shift
+    assert fb.learned_max_audience(TODAY, 1_000_000) == 600_000
+
+
+# ---- S-11: names that used to merge
+@pytest.mark.parametrize("a,b", [("MØ", "M"), ("The The", "The"), ("Łona", "Ona"), ("Røyksopp", "Ryksopp"),
+                                 ("Æthelred", "Thelred"), ("Straßenjungs", "Straenjungs")])
+def test_distinct_names_stay_distinct(a, b):
+    assert _norm(a) != _norm(b)
+
+
+@pytest.mark.parametrize("a,b", [("The Beatles", "Beatles"), ("Sigur Rós", "sigur ros"), ("Simon & Garfunkel", "Simon and Garfunkel"),
+                                 ("B.T.S.", "BTS"), ("MØ", "MO"), ("Røyksopp", "Royksopp"), ("Céu", "ceu")])
+def test_spellings_of_one_name_still_match(a, b):
+    assert _norm(a) == _norm(b)
+
+
+def test_existing_logs_are_rekeyed_once(tmp_path):
+    path = tmp_path / "log.json"
+    fb = FeedbackStore(path)
+    fb.artist("m", "MØ")["recommended"].append("2026-12-01")        # stored under the old key
+    fb.artist("the", "The The")["recommended"].append("2026-12-01")
+    fb.artist("mo", "Mo")["recommended"].append("2026-12-01")       # different artist, already at "mo"? keep both
+    fb.data["playlists"] = [{"id": "p", "created": "2026-12-01", "tracks": [{"artist": "m", "uri": "u1"}, {"artist": "the", "uri": "u2"}]}]
+    fb.data["aliases"] = {"themø": {"id": "x", "name": "The MØ"}}
+    fb.data["version"] = 3
+    fb.save()
+    fb = FeedbackStore(path)
+    arts = fb.data["artists"]
+    assert "thethe" in arts and "the" not in arts
+    assert arts["mo"]["name"] == "Mo" and arts["m"]["name"] == "MØ"   # "mo" was taken: MØ is left alone, not merged
+    assert [t["artist"] for t in fb.data["playlists"][0]["tracks"]] == ["m", "thethe"]
+    assert fb.data["version"] == 4 and fb.rekey_names() == {}
+
+
+# ---- S-8, R3 fix 3, N-3, S4
+def test_big_playlists_are_read_in_full():
+    import inspect
+    assert inspect.signature(Spotify.playlist_item_credits).parameters["max_items"].default == 20_000
+
+
+def test_full_reads_are_paced(tmp_path, monkeypatch):
+    import music_scout.library as library_mod
+    waits = []
+    monkeypatch.setattr(library_mod, "PAGE_PAUSE", 0.2)
+    monkeypatch.setattr(library_mod.time, "sleep", waits.append)
+    sp = BigLibrarySpotify(500)
+    Library(sp, tmp_path / "l.json", TODAY, **QUIET).saved_track_artists()
+    assert library_mod.WORKERS == 2 and len(waits) == 9 and set(waits) == {0.2}   # every page after the first
+
+
+def test_full_reread_says_why(tmp_path):
+    msgs = []
+    sp = FakeLibrarySpotify([(f"t{i}", [f"A{i}"]) for i in range(60)], {})
+    lib = Library(sp, tmp_path / "l.json", TODAY, **QUIET); lib.saved_track_artists(); lib.save()
+    sp.liked = sp.liked[:30] + sp.liked[31:]                               # one removed: counts no longer match
+    Library(sp, tmp_path / "l.json", TODAY + dt.timedelta(days=1), log=msgs.append).saved_track_artists()
+    assert any("re-reading all tracks: the saved copy no longer matches Spotify's count" in m for m in msgs)
+
+
+def test_public_permission_only_requested_with_public():
+    from music_scout.spotify import SCOPES, PUBLIC_SCOPE
+    assert PUBLIC_SCOPE not in SCOPES
+    sp = Spotify("id", "secret", "http://127.0.0.1:8888/callback", "/tmp/nonexistent-token.json")
+    assert PUBLIC_SCOPE not in sp.auth.scope
+    sp = Spotify("id", "secret", "http://127.0.0.1:8888/callback", "/tmp/nonexistent-token.json", public=True)
+    assert PUBLIC_SCOPE in sp.auth.scope
+
+
+def test_existing_sign_in_still_works_without_public():
+    """Tokens saved before this change include the public permission. Asking for less is a subset,
+    so spotipy keeps using the saved sign-in: no extra login."""
+    from music_scout.spotify import SCOPES, PUBLIC_SCOPE
+    sp = Spotify("id", "secret", "http://127.0.0.1:8888/callback", "/tmp/nonexistent-token.json")
+    assert sp.auth._is_scope_subset(sp.auth.scope, SCOPES + " " + PUBLIC_SCOPE)
+
+
+def test_a_wrong_shaped_log_never_replaces_the_good_backup(tmp_path):
+    fb = whirr_log(tmp_path); fb.save(); fb.save()                       # good log + good backup
+    good_backup = safeio.backup_path(fb.path).read_text(encoding="utf-8")
+    fb.path.write_text('{"artists": 5}', encoding="utf-8")              # a hand edit gone wrong
+    back = FeedbackStore(fb.path)
+    assert back.recovered
+    back.save()                                                          # must not copy the broken file into .bak
+    assert safeio.backup_path(fb.path).read_text(encoding="utf-8") == good_backup
+    assert "whirr" in FeedbackStore(fb.path).data["artists"]
+
+
+# ================================================================= same song twice (Level Select)
+from music_scout.tracks import SongMemory
+
+TRASH, PIZZA, OTHER = "trashiii-id", "pizza-id", "other-id"
+
+
+def test_song_memory_matches_title_and_shared_artist():
+    m = SongMemory()
+    m.add("spotify:track:t1", "Level Select", [TRASH, PIZZA])
+    assert m.has("spotify:track:p1", "Level Select", [PIZZA, TRASH])                  # re-release, other track id
+    assert m.has("spotify:track:p2", "Level Select (feat. Trashiii)", [PIZZA, TRASH])  # tags ignored
+    assert m.has("spotify:track:p3", "Level Select - Remastered 2024", [PIZZA])
+    assert m.has("spotify:track:p4", "LEVEL SELECT", [TRASH])
+    assert not m.has("spotify:track:p5", "Level Select", [OTHER])                       # same title, no shared artist
+    assert not m.has("spotify:track:p6", "Level Select Part 2", [PIZZA])                # a different song
+    assert m.has("spotify:track:t1")                                                    # the exact track
+    assert "spotify:track:t1" in m and "spotify:track:p1" not in m
+
+
+def test_song_memory_matches_recording_code_without_shared_artist():
+    m = SongMemory()
+    m.add("u1", "Intro", [TRASH], isrc="usabc2400001")
+    assert m.has("u2", "Something Else", [OTHER], isrc="USABC2400001")
+    assert not m.has("u3", "Intro", [OTHER])                                            # two unrelated "Intro"s
+
+
+def test_song_memory_ignores_bad_values():
+    m = SongMemory()
+    m.add("u1", None, [None, 5], isrc=7)
+    m.add(None, 12, "abc")
+    assert not m.has("u2", "x", [None]) and not m.has("u2", None, [], None) and m.has("u1")
+
+
+def _pizza_raw():
+    return [raw_track("Level Select", ("Pizza Hotline", PIZZA), ("Trashiii", TRASH), uri="spotify:track:3ophx"),
+            raw_track("DUALSHOCK", ("Pizza Hotline", PIZZA), uri="spotify:track:dual"),
+            raw_track("Hyper Room", ("Pizza Hotline", PIZZA), uri="spotify:track:hyper")]
+
+
+def test_used_song_is_skipped_and_next_best_taken():
+    m = SongMemory()
+    m.add("spotify:track:05AGJ", "Level Select", [TRASH, PIZZA])
+    top = [{"title": "Level Select", "rank": 900}, {"title": "DUALSHOCK", "rank": 500}, {"title": "Hyper Room", "rank": 100}]
+    r = choose_tracks(_pizza_raw(), "Pizza Hotline", 2, top, PIZZA, exclude=m)
+    assert [t["name"] for t in r["tracks"]] == ["DUALSHOCK", "Hyper Room"]
+    # Without the memory, Level Select would have been first
+    assert choose_tracks(_pizza_raw(), "Pizza Hotline", 2, top, PIZZA)["tracks"][0]["name"] == "Level Select"
+
+
+def test_plain_uri_set_still_works_as_exclude():
+    r = choose_tracks(_pizza_raw(), "Pizza Hotline", 3, (), PIZZA, exclude={"spotify:track:dual"})
+    assert "DUALSHOCK" not in [t["name"] for t in r["tracks"]]
+
+
+def test_tracks_carry_artist_ids_and_recording_code():
+    raw = _pizza_raw()
+    raw[1]["isrc"] = "QZ1234"
+    r = choose_tracks(raw, "Pizza Hotline", 3, (), PIZZA)
+    by = {t["name"]: t for t in r["tracks"]}
+    assert by["Level Select"]["artist_ids"] == [PIZZA, TRASH] and by["DUALSHOCK"]["isrc"] == "QZ1234"
+
+
+def test_every_song_already_used_gives_a_clear_reason():
+    m = SongMemory()
+    for t in _pizza_raw():
+        m.add(t["uri"], t["name"], [PIZZA])
+    r = choose_tracks(_pizza_raw(), "Pizza Hotline", 2, (), PIZZA, exclude=m)
+    assert r["tracks"] == [] and r["all_used"]
+    tracks, url, note = link_spotify(Candidate("Pizza Hotline", "pizzahotline"), LinkSpotify(_pizza_raw()), LinkDeezer(),
+                                     {"spotify_ids": [PIZZA]}, None, 2, m)
+    assert tracks is None and url.endswith(PIZZA) and "already in a Scout playlist" in note
+
+
+def test_raw_track_keeps_the_recording_code():
+    t = Spotify._raw_track({"uri": "u", "name": "n", "artists": [], "external_ids": {"isrc": "GBAYE0601498"}})
+    assert t["isrc"] == "GBAYE0601498"
+    assert "isrc" not in Spotify._raw_track({"uri": "u", "name": "n", "artists": [], "external_ids": {"isrc": None}})
+
+
+class CollabSpotify(FakeSpotify):
+    """Trashiii and Pizza Hotline share 'Level Select', released by each under a different track id."""
+    def search_artist_raw(self, name, offset=0):
+        if offset or name not in ("Whirr", "Hatchie"):
+            return super().search_artist_raw(name, offset)
+        self.searches += 1
+        me = (name, norm(name))
+        other = ("Hatchie", "hatchie") if name == "Whirr" else ("Whirr", "whirr")
+        return [raw_track("Level Select", me, other, uri=f"spotify:track:ls-{norm(name)}"),
+                raw_track("Own Song", me, uri=f"spotify:track:own-{norm(name)}"),
+                raw_track("Second Song", me, uri=f"spotify:track:sec-{norm(name)}")]
+
+
+class CollabMB(FakeMB):
+    def artist(self, name, mbid=None):
+        r = super().artist(name, mbid)
+        if r is not None and name in ("Whirr", "Hatchie"):
+            r["spotify_ids"] = [norm(name)]
+        return r
+
+
+def _names(res, who):
+    return [t["name"] for p in res.picks if p.candidate.name == who for t in p.tracks]
+
+
+def test_same_song_not_picked_twice_in_one_playlist():
+    res = run(CollabSpotify(), FakeSource(), CollabMB(), Settings(n_artists=10), {}, TODAY, **QUIET)
+    titles = [split_title(t["name"])[0] for p in res.picks for t in p.tracks]
+    assert titles.count("levelselect") == 1
+    assert len(_names(res, "Whirr")) == 2 and len(_names(res, "Hatchie")) == 2   # the other got its next-best song
+
+
+def test_same_song_from_an_earlier_playlist_is_not_picked_again(tmp_path):
+    fb = FeedbackStore(tmp_path / "log.json")
+    fb.record_playlist("old", "s", TODAY - dt.timedelta(days=7), [
+        ("someone", "Someone", 1, [{"uri": "spotify:track:ls-original", "name": "Level Select",
+                                    "artist_ids": ["someone", "whirr"]}])])
+    res = run(CollabSpotify(), FakeSource(), CollabMB(), Settings(n_artists=10), {}, TODAY, feedback=fb, **QUIET)
+    # Both new copies credit Whirr, who is on the old one: neither is picked, both artists get other songs
+    titles = [split_title(t["name"])[0] for p in res.picks for t in p.tracks]
+    assert titles.count("levelselect") == 0
+    assert _names(res, "Whirr") == ["Own Song", "Second Song"] and len(_names(res, "Hatchie")) == 2
+
+
+def test_same_title_by_unrelated_artists_is_still_allowed(tmp_path):
+    fb = FeedbackStore(tmp_path / "log.json")
+    fb.record_playlist("old", "s", TODAY - dt.timedelta(days=7), [
+        ("someone", "Someone", 1, [{"uri": "spotify:track:ls-original", "name": "Level Select",
+                                    "artist_ids": ["someone"]}])])
+    res = run(CollabSpotify(), FakeSource(), CollabMB(), Settings(n_artists=10), {}, TODAY, feedback=fb, **QUIET)
+    titles = [split_title(t["name"])[0] for p in res.picks for t in p.tracks]
+    assert titles.count("levelselect") == 1
+
+
+def test_track_details_are_recorded_and_survive_a_reload(tmp_path):
+    fb = FeedbackStore(tmp_path / "log.json")
+    fb.record_playlist("p1", "s", TODAY, [("pizzahotline", "Pizza Hotline", 1,
+                                           [{"uri": "spotify:track:3ophx", "name": "Level Select", "url": None,
+                                             "role": "own", "artist_ids": [PIZZA, TRASH], "isrc": "QZ1"}], PIZZA),
+                                          ("old", "Old", 1, ["spotify:track:plain"])])
+    fb.save()
+    back = FeedbackStore(fb.path)
+    assert not back.recovered
+    t = back.data["playlists"][0]["tracks"]
+    assert t[0] == {"uri": "spotify:track:3ophx", "artist": "pizzahotline", "name": "Level Select",
+                    "artist_ids": [PIZZA, TRASH], "isrc": "QZ1"}
+    assert t[1] == {"uri": "spotify:track:plain", "artist": "old"}
+    assert back.song_memory().has("spotify:track:05AGJ", "Level Select", [TRASH])
+
+
+def test_track_details_with_wrong_types_make_the_log_unreadable(tmp_path):
+    from music_scout.feedback import valid_log
+    fb = FeedbackStore(tmp_path / "log.json")
+    fb.record_playlist("p1", "s", TODAY, [("a", "A", 1, [{"uri": "u", "name": "N", "artist_ids": ["x"]}])])
+    assert valid_log(fb.data)
+    for field, bad in (("name", 5), ("artist_ids", "x"), ("artist_ids", [1]), ("isrc", 3)):
+        broken = json_copy(fb.data)
+        broken["playlists"][0]["tracks"][0][field] = bad
+        assert not valid_log(broken), field
+
+
+def json_copy(d):
+    import json
+    return json.loads(json.dumps(d))
+
+
+def test_song_memory_uses_the_picks_artist_id_for_older_tracks(tmp_path):
+    fb = FeedbackStore(tmp_path / "log.json")
+    fb.record_playlist("p1", "s", TODAY, [("trashiii", "Trashiii", 1, ["spotify:track:05AGJ"], TRASH)])
+    fb.data["playlists"][0]["tracks"][0]["name"] = "Level Select"      # title filled in from a report
+    assert fb.song_memory().has("spotify:track:other", "Level Select", [PIZZA, TRASH])
+    assert not fb.song_memory().has("spotify:track:other", "Level Select", [PIZZA])
+
+
+def test_backfill_track_details_from_cached_searches(tmp_path):
+    fb = FeedbackStore(tmp_path / "log.json")
+    fb.record_playlist("p1", "s", TODAY, [("trashiii", "Trashiii", 1, ["spotify:track:05AGJ", "spotify:track:nope"])])
+    searches = {"v2|artist|trashiii|0": {"date": "2026-12-10", "value": [
+        {"uri": "spotify:track:05AGJ", "name": "Level Select", "isrc": "QZ9",
+         "artists": [{"id": TRASH, "name": "Trashiii"}, {"id": PIZZA, "name": "Pizza Hotline"}]}]},
+        "broken": "x", "v2|isrc|X": {"date": "2026-12-10", "value": None}}
+    assert fb.backfill_track_details(None, searches) == 1
+    t = fb.data["playlists"][0]["tracks"]
+    assert t[0]["name"] == "Level Select" and t[0]["artist_ids"] == [TRASH, PIZZA] and t[0]["isrc"] == "QZ9"
+    assert "name" not in t[1]
+    assert fb.backfill_track_details(None, searches) == 0                 # nothing left to fill
+    from music_scout.feedback import valid_log
+    assert valid_log(fb.data)
+
+
+def test_backfill_track_details_from_real_reports_only(tmp_path):
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    (reports / "scout-2026-12-10.md").write_text(
+        "### [Trashiii](https://open.spotify.com/artist/trashiii-id)\n"
+        "- Tracks: [Level Select](https://open.spotify.com/track/05AGJ); [Odd \\[Name\\]](https://open.spotify.com/track/odd)\n",
+        encoding="utf-8")
+    (reports / "scout-2026-12-10-preview.md").write_text(
+        "- Tracks: [Preview Only](https://open.spotify.com/track/prev)\n", encoding="utf-8")
+    fb = FeedbackStore(tmp_path / "log.json")
+    fb.record_playlist("p1", "s", TODAY, [("trashiii", "Trashiii", 1,
+                                           ["spotify:track:05AGJ", "spotify:track:odd", "spotify:track:prev"], TRASH)])
+    assert fb.backfill_track_details(reports, None) == 2
+    t = fb.data["playlists"][0]["tracks"]
+    assert t[0]["name"] == "Level Select" and t[1]["name"] == "Odd [Name]" and "name" not in t[2]
+    assert fb.song_memory().has("spotify:track:3ophx", "Level Select", [PIZZA, TRASH])
+
+
+def test_make_playlist_records_track_titles(tmp_path):
+    res, fb = _picks(), FeedbackStore(tmp_path / "log.json")
+    scout_cli.make_playlist(PlaylistSpotify(), fb, res, TODAY, False)
+    tracks = fb.data["playlists"][0]["tracks"]
+    assert all(t.get("name") and t.get("artist_ids") for t in tracks)
+    assert set(tracks[0]) <= {"uri", "artist", "name", "artist_ids", "isrc"}     # no url/role clutter
+    fb.save()
+    assert not FeedbackStore(fb.path).recovered
+
+
+# ================================================================= unreadable answers (MusicBrainz, Deezer)
+from music_scout.musicbrainz import MusicBrainz
+
+
+class Answers:
+    """A fake web: answers per URL fragment, counting requests."""
+    def __init__(self, monkeypatch, routes):
+        self.routes, self.calls = routes, []
+        outer = self
+        class R:
+            status_code, headers = 200, {}
+            def __init__(self, d): self.d = d
+            def json(self): return self.d
+        def get(url, params=None, timeout=None):
+            outer.calls.append(url)
+            for frag, value in outer.routes.items():
+                if frag in url + ("?q" if params and (params.get("query") or params.get("q")) else ""):
+                    return R(value() if callable(value) else value)
+            raise AssertionError(url)
+        fake_session(monkeypatch, get)
+
+
+MB_GOOD = {"id": "m1", "name": "Act", "type": None, "country": None, "life-span": {"begin": None, "ended": False},
+           "relations": [{"type": "bandcamp", "target-type": "url", "direction": "forward",
+                          "url": {"id": "u", "resource": "https://act.bandcamp.com/"}},
+                         {"type": "free streaming", "target-type": "url",
+                          "url": {"id": "u2", "resource": "https://open.spotify.com/artist/sp1"}}],
+           "release-groups": [{"first-release-date": "2015-03-01"}, {"first-release-date": ""}]}
+MB_SEARCH = {"artists": [{"id": "m1", "name": "Act", "score": 100}, {"id": "m2", "name": "Act Two", "score": 60}]}
+
+
+def mb_client(tmp_path, monkeypatch, search=MB_SEARCH, lookup=MB_GOOD):
+    web = Answers(monkeypatch, {"artist/?q": search, "artist/m1": lookup})
+    return MusicBrainz(CachedClient(tmp_path)), web
+
+
+def test_normal_musicbrainz_answer_with_nulls_and_empties_is_read_fine_and_cached(tmp_path, monkeypatch):
+    mb_client_, web = mb_client(tmp_path, monkeypatch)
+    s = mb_client_.artist("Act")
+    assert s["unreadable"] == [] and s["spotify_ids"] == ["sp1"] and s["url_types"] == ["bandcamp", "free streaming"]
+    assert s["release_years"] == [2015] and s["begin"] is None
+    mb_client_.artist("Act")
+    assert len(web.calls) == 2                                    # second time from the cache
+
+
+def test_search_score_sent_as_text_is_accepted(tmp_path, monkeypatch):
+    # MusicBrainz's own documentation shows "score": "100"
+    m, _ = mb_client(tmp_path, monkeypatch, search={"artists": [{"id": "m1", "name": "Act", "score": "100"}]})
+    assert m.artist("Act")["id"] == "m1"
+
+
+def test_unreadable_parts_are_left_out_noted_and_not_cached(tmp_path, monkeypatch):
+    bad = {**MB_GOOD, "relations": "oops", "life-span": ["x"], "release-groups": [{"first-release-date": 2015}, "x"]}
+    m, web = mb_client(tmp_path, monkeypatch, lookup=bad)
+    s = m.artist("Act")
+    assert s["unreadable"] == ["links", "releases", "start date"]
+    assert s["spotify_ids"] == [] and s["release_years"] == [] and s["id"] == "m1"
+    m.artist("Act")
+    assert web.calls.count("https://musicbrainz.org/ws/2/artist/m1") == 2        # asked again, not cached
+
+
+def test_one_bad_link_spoils_only_that_link(tmp_path, monkeypatch):
+    bad = {**MB_GOOD, "relations": MB_GOOD["relations"] + ["x", {"target-type": "url", "url": {"resource": 5}}]}
+    m, _ = mb_client(tmp_path, monkeypatch, lookup=bad)
+    s = m.artist("Act")
+    assert s["unreadable"] == ["links"] and s["spotify_ids"] == ["sp1"]
+
+
+@pytest.mark.parametrize("whole", [["x"], "text", 5, {"name": "Act"}, {"id": "m1", "name": 7}])
+def test_wholly_unreadable_answer_counts_as_unavailable_and_is_not_cached(tmp_path, monkeypatch, whole):
+    m, web = mb_client(tmp_path, monkeypatch, lookup=whole)
+    with pytest.raises(ServiceUnavailable, match="sent an unreadable answer") as e:
+        m.artist("Act")
+    assert e.value.unreadable
+    assert not [f for f in tmp_path.glob("*.json") if "m1" in f.read_text() and "relations" not in f.read_text()
+                and "artists" not in f.read_text()]
+    with pytest.raises(ServiceUnavailable):
+        m.artist("Act")
+    assert web.calls.count("https://musicbrainz.org/ws/2/artist/m1") == 2
+
+
+@pytest.mark.parametrize("search", [["x"], "x", {"artists": "x"}])
+def test_unreadable_search_counts_as_unavailable(tmp_path, monkeypatch, search):
+    m, _ = mb_client(tmp_path, monkeypatch, search=search)
+    with pytest.raises(ServiceUnavailable):
+        m.artist("Act")
+
+
+def test_damaged_search_entry_only_matters_when_no_clean_match(tmp_path, monkeypatch):
+    # The match itself is fine; a damaged other entry doesn't block it (but the search isn't cached)
+    m, web = mb_client(tmp_path, monkeypatch, search={"artists": [{"id": "m1", "name": "Act", "score": 100}, "junk"]})
+    assert m.artist("Act")["id"] == "m1"
+    m.artist("Act")
+    assert web.calls.count("https://musicbrainz.org/ws/2/artist/") == 2
+    # The would-be match lost its score: don't conclude "not on MusicBrainz", say it couldn't be read
+    m2, _ = mb_client(tmp_path / "b", monkeypatch, search={"artists": [{"id": "m1", "name": "Act", "score": None}]})
+    with pytest.raises(ServiceUnavailable, match="unreadable answer to its search"):
+        m2.artist("Act")
+    # A clean "no such artist" is still a plain no
+    m3, _ = mb_client(tmp_path / "c", monkeypatch, search={"artists": [{"id": "m9", "name": "Other", "score": 100}]})
+    assert m3.artist("Act") is None
+
+
+def test_bad_answer_already_in_the_cache_is_fetched_again(tmp_path, monkeypatch):
+    import hashlib, json as _json
+    url, params = "https://musicbrainz.org/ws/2/artist/m1", {"inc": "url-rels+release-groups", "fmt": "json"}
+    key = hashlib.sha256((url + _json.dumps(params, sort_keys=True)).encode()).hexdigest()
+    (tmp_path / f"{key}.json").write_text(_json.dumps({**MB_GOOD, "relations": None, "release-groups": 3}))
+    m, web = mb_client(tmp_path, monkeypatch)
+    assert m.artist("Act", mbid="m1")["unreadable"] == []
+    assert web.calls == [url]                                       # refetched once, now cached
+    m.artist("Act", mbid="m1")
+    assert web.calls == [url]
+
+
+def test_summarize_never_crashes_on_wrong_types():
+    for a in ({}, {"relations": None}, {"relations": [None, 1, "x", {"url": "x", "target-type": "url"}]},
+              {"release-groups": {"a": 1}}, {"life-span": 5, "type": 3, "country": []}, {"id": 1, "name": []}):
+        s = summarize(a)
+        assert isinstance(s["unreadable"], list) and (s["id"] is None or isinstance(s["id"], str))
+
+
+# ---- Deezer
+def dz_client(tmp_path, monkeypatch, **over):
+    routes = {"search/artist": {"data": [{"id": 1, "name": "Act"}]},
+              "artist/1/top": {"data": [{"id": 9, "title": "Song", "rank": 500, "isrc": "QZ1",
+                                         "contributors": [{"id": 1, "role": "Main"}]}]},
+              "artist/1/albums": {"data": [{"release_date": "2015-02-01"}, {"release_date": "2019-02"}]},
+              "artist/1/related": {"data": [{"id": 2, "name": "Other"}]},
+              "artist/1": {"id": 1, "name": "Act", "nb_fan": 1200},
+              "track/9": {"id": 9, "isrc": "QZ1"}}
+    routes.update(over)
+    web = Answers(monkeypatch, dict(sorted(routes.items(), key=lambda kv: -len(kv[0]))))
+    return Deezer(CachedClient(tmp_path)), web
+
+
+def test_normal_deezer_answers_read_fine_and_cached(tmp_path, monkeypatch):
+    dz, web = dz_client(tmp_path, monkeypatch)
+    assert dz.artist_info("Act")["listeners"] == 1200
+    assert dz.top_tracks_detail("Act")[0]["title"] == "Song" and len(dz.release_dates("Act")) == 2
+    assert dz.unreadable_parts("Act") == []
+    n = len(web.calls)
+    dz2 = Deezer(CachedClient(tmp_path))
+    dz2.artist_info("Act"); dz2.top_tracks_detail("Act"); dz2.release_dates("Act")
+    assert len(web.calls) == n
+
+
+def test_deezer_unreadable_entries_are_skipped_flagged_and_not_cached(tmp_path, monkeypatch):
+    dz, web = dz_client(tmp_path, monkeypatch,
+                        **{"artist/1/top": {"data": [{"title": 5}, "x", {"title": "Good", "rank": 3}]},
+                           "artist/1/albums": {"data": [{"release_date": 2015}, {"release_date": "2016-01-01"}]},
+                           "artist/1": {"id": 1, "name": "Act", "nb_fan": "lots"}})
+    assert [t["title"] for t in dz.top_tracks_detail("Act")] == ["Good"]
+    assert [d.year for d in dz.release_dates("Act")] == [2016]
+    assert dz.artist_info("Act")["listeners"] is None
+    assert dz.unreadable_parts("Act") == ["top tracks", "release dates", "fan count"]
+    before = len(web.calls)
+    dz2 = Deezer(CachedClient(tmp_path))
+    dz2.top_tracks_detail("Act"); dz2.release_dates("Act"); dz2.artist_info("Act")
+    assert len(web.calls) - before == 3                          # all three asked again (search was cached)
+
+
+def test_deezer_list_that_isnt_a_list_and_wholly_wrong_answers(tmp_path, monkeypatch):
+    dz, _ = dz_client(tmp_path, monkeypatch, **{"artist/1/albums": {"data": "x"}})
+    assert dz.release_dates("Act") == [] and dz.unreadable_parts("Act") == ["release dates"]
+    dz, _ = dz_client(tmp_path / "b", monkeypatch, **{"artist/1/top": ["x"]})
+    with pytest.raises(ServiceUnavailable, match="sent an unreadable answer"):
+        dz.top_tracks_detail("Act")
+    dz, _ = dz_client(tmp_path / "c", monkeypatch, **{"search/artist": {"data": [{"id": 1, "name": 5}, 7, {"id": 1, "name": "Act"}]}})
+    assert dz.artist_info("Act")["listeners"] == 1200
+    dz, _ = dz_client(tmp_path / "d", monkeypatch, **{"track/9": {"isrc": 5}})
+    assert dz.track_isrc(9) is None
+
+
+def test_deezer_errors_are_still_plain_nothing(tmp_path, monkeypatch):
+    dz, _ = dz_client(tmp_path, monkeypatch, **{"artist/1/albums": {"error": {"code": 800, "message": "no data"}}})
+    assert dz.release_dates("Act") == [] and dz.unreadable_parts("Act") == []
+
+
+# ---- in a run
+class PartlyUnreadableMB(FakeMB):
+    def artist(self, name, mbid=None):
+        r = super().artist(name, mbid)
+        if r is not None and name == "Ambient AI Moods":
+            r = {**r, "unreadable": ["links"]}
+        if name == "Ambient AI Moods":
+            r = mb(begin=None, url_types=[], release_years=[]) | {"unreadable": ["links"]}
+        return r
+
+
+def test_partly_unreadable_answer_is_noted_and_rejection_not_remembered():
+    verdicts = {}
+    res = run(FakeSpotify(), FakeSource(), PartlyUnreadableMB(), Settings(n_artists=10), {}, TODAY,
+              verdicts=verdicts, **QUIET)
+    dropped = {c.name: v for c, v in res.dropped}
+    assert "(MusicBrainz: links unreadable)" in dropped["Ambient AI Moods"].reasons
+    assert "ambientaimoods" not in verdicts                           # checked again next run
+    assert not any("unexpected data" in why for _, why in res.skipped)
+
+
+class UnreadableMB(FakeMB):
+    def __init__(self, names): self.names = names
+    def artist(self, name, mbid=None):
+        if name in self.names or "*" in self.names:
+            raise ServiceUnavailable("https://musicbrainz.org/ws/2/artist/m", "unreadable answer")
+        return super().artist(name, mbid)
+
+
+def test_wholly_unreadable_answer_skips_like_an_outage_with_honest_wording():
+    res = run(FakeSpotify(), FakeSource(), UnreadableMB({"Whirr"}), Settings(n_artists=10), {}, TODAY, **QUIET)
+    assert dict(res.skipped)["Whirr"] == "couldn't be checked (musicbrainz.org sent an unreadable answer)"
+    assert res.picks and not res.stopped_early
+    many = FakeSource()
+    many.SIM = {"Slowdive": [(f"Band {i}", 1 - i / 100) for i in range(20)]}
+    res = run(FakeSpotify(), many, UnreadableMB({"*"}), Settings(n_artists=10), {}, TODAY, **QUIET)
+    assert "kept sending answers Scout couldn't read" in res.stopped_early and "report it" in res.stopped_early
+
+
+def test_deezer_unreadable_parts_reach_the_evidence_notes():
+    class Src(FakeSource):
+        def unreadable_parts(self, name):
+            return ["release dates"] if name == "Whirr" else []
+    res = run(FakeSpotify(), Src(), FakeMB(), Settings(n_artists=10), {}, TODAY, **QUIET)
+    whirr = next(p for p in res.picks if p.candidate.name == "Whirr")
+    assert "(Deezer: release dates unreadable)" in whirr.vetting.reasons

@@ -168,11 +168,32 @@ retry), keeps the artists found so far in the report, and makes no playlist that
 - **A Spotify search fails** (after Spotify's own 5 retries): that one artist is skipped and listed under
   "Skipped". Three failures in a row stop the run early; the artists found so far still become the
   playlist and report.
-- **Deezer, MusicBrainz or another source sends data Scout can't read** (a missing field, say): that
-  artist, or that seed, is skipped and noted. Five artists in a row stop the run early, keeping what
-  was found.
+- **MusicBrainz or Deezer sends an answer Scout can't fully read.** Missing or empty fields are normal
+  and just mean "no evidence". A field holding the wrong kind of value (text where a list should be,
+  say) is "unreadable":
+  - **Part of the answer is unreadable:** the rest is used, and the artist's line in the report says
+    so, e.g. "(MusicBrainz: links unreadable)". If the AI check rejects the artist, the rejection isn't
+    remembered, so they're checked again next run.
+  - **The whole answer is unreadable** (no artist ID or name, or not an answer at all): handled like
+    the source being down. The artist is listed as "couldn't be checked (musicbrainz.org sent an
+    unreadable answer)", and five in a row stop the run with a note that the source's format may have
+    changed.
+  - Either way the answer isn't cached, so the next run asks again instead of repeating the failure for
+    14 days. Unreadable answers saved by an older version are fetched again too.
+- **Anything else unexpected** from a source: that artist, or that seed, is skipped and noted. Five
+  artists in a row stop the run early, keeping what was found.
 - **Very large libraries:** Scout keeps the newest 20,000 liked songs and 20,000 saved albums. Above that,
-  each run reads only what's new; the monthly full re-read catches anything you removed.
+  each run reads only what's new; the monthly full re-read catches anything you removed (so un-liking a
+  Scout pick in a library that big can take up to 30 days to register). Playlists are read up to 20,000
+  tracks each.
+- **Full re-reads are paced:** two requests at a time with a short pause between pages, so Spotify sees
+  no bursts. A very large library takes about a minute longer to read in full (first run, monthly
+  re-read, `--refresh-library`); everyday runs only read what changed.
+- **Spotify refuses to create or fill the playlist:** the report is still written with every pick and a
+  note at the top saying what failed. Only artists whose tracks actually landed are recorded, so the rest
+  can come up again. The run ends with an error code, so a scheduled task shows it as failed.
+- **No artists at all:** Scout says why (Spotify blocked, a source kept failing, or everything was
+  filtered out) and still writes the report.
 
 ### When Spotify fails on part of your library
 
@@ -241,6 +262,16 @@ and Scout warns at start-up if git is tracking any of them (or your `data` and `
     - **App secret:** in the Spotify developer dashboard, open the app and reset the client secret,
       then put the new one in `.env`.
     - **Discogs:** in Discogs settings, under Developers, generate a new token and put it in `.env`.
+- On macOS and Linux, Scout makes `.env`, `.cache`, `data` and `reports` readable by your account only
+  (owner-only permissions), each time it runs. Windows user folders are private already.
+- Scout asks Spotify for permission to change public playlists only when you run with `--public`.
+  Sign-ins saved before this change still carry that permission; to drop it, delete
+  `.cache/spotify_token.json` and sign in again on the next run.
+- `requirements.txt` pins the exact library versions the tests pass with. After updating Scout, run
+  `pip install -r requirements.txt` once. To upgrade a library on purpose, change its number, reinstall,
+  and run `python -m pytest -q`.
+- Names from other sites are cleaned before they go into reports (one line, no links or HTML), so a
+  crafted artist name can't add fake headings or links.
 
 ## Make it run automatically
 
@@ -310,7 +341,8 @@ playlist yourself, and plays from anywhere else, count for every artist credited
 - **The mainstream cutoff tunes itself, slowly.** Once there are 10 or more hits you actually acted
   on (likes, saves, follows, playlist adds, `+`; plays don't count) from at least 2 different
   playlists, it moves toward 3× the fan count of your bigger hits, between 50,000 and 1,000,000.
-  It moves at most one step a week, never drops by more than half in a step, and previews
+  It moves at most one step a week, ignores moves smaller than 10% (week-to-week noise), never drops
+  by more than half in a step, and previews
   (`--dry-run`) never move it. Setting `--max-listeners` yourself turns this off. Every report
   explains the current cutoff in one line: whether it's the default, when and why it last changed
   (with the evidence it used), or what a real run would change it to. Each change is also recorded
@@ -349,6 +381,17 @@ artists it found in each.
 Spotify only shows a script the contents of playlists you created yourself, not ones you follow.
 For artists you know from anywhere else, add them to `data/known_artists.txt`, one per line.
 The file is created on the first run.
+
+### Names that look alike
+
+Scout compares names loosely, so "The Beatles", "beatles" and "Béatles" count as one artist. Letters
+such as Ø, Æ, Œ, Ł and ß are spelled out (o, ae, oe, l, ss) rather than dropped, so "MØ" and "M" stay
+two different artists, and "The The" stays "The The". Learning logs from older versions are updated
+once, automatically.
+
+The AI check's rejections are remembered for 14 days per artist page on Deezer, so a different act
+with the same name is checked on its own. (Rejections saved before this used the name only; they're
+honoured until they expire.)
 
 ### The same artist under another name
 
@@ -467,9 +510,22 @@ track score = popularity × role weight
 
 So an artist's own songs come first, but a feature that's far more popular than anything else they've
 done can still make it. **One version per song:** remasters, live takes, edits and sped-up versions
-count as the same song, and the original is chosen. **No repeats:** a track that was already in an
-earlier Scout playlist isn't picked again. **Remixes belong to the remixer:** a "Skrillex
+count as the same song, and the original is chosen. **Remixes belong to the remixer:** a "Skrillex
 Remix" of someone's song can be picked for Skrillex, never for the original artist.
+
+**No song twice.** A song already in an earlier Scout playlist, or earlier in the same playlist, isn't
+picked again, even when it's released twice under different Spotify tracks (a collaboration each
+artist put out, or a single that's also on the album). A song counts as the same when:
+
+- it has the same recording code (ISRC), or
+- it has the same title (tags like "Remastered" or "feat." ignored) and at least one artist in common.
+
+The artist's next-best song is taken instead. Two unrelated songs that happen to share a title, like two
+different artists' "Intro", are both allowed. If every song found for an artist was already used, the
+report says so. Scout saves each track's title and credited artists in `data/scout_log.json`. Tracks from
+before this change get their titles filled in once from your cached searches and reports, at no cost.
+Recording codes are only known for searches made since this change, so older tracks are matched by
+title and artist.
 
 **Finding the artist on Spotify** tries, in order: the Spotify link on MusicBrainz, the artist's name,
 the Spotify link on Wikidata, then exact recording codes (ISRC, a code every commercial recording

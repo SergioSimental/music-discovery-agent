@@ -16,34 +16,57 @@ import time
 from pathlib import Path
 
 REPLACE_TRIES = 5   # Windows: antivirus or a sync tool can hold a file for a moment
+POSIX = os.name != "nt"
 
 
-def write_text(path: Path, text: str, backup: bool = False) -> None:
-    """Write text to path safely. backup=True first keeps the current file as <name>.bak,
-    but only if it can still be read as JSON, so a broken file never replaces a good backup."""
+def make_private(path: Path) -> None:
+    """Owner-only access on macOS/Linux (600 for files, 700 for folders), so other accounts on the computer
+    can't read your Spotify sign-in, keys or listening history. Windows user folders are private already."""
+    if not POSIX:
+        return
+    try:
+        path = Path(path)
+        if path.is_dir():
+            os.chmod(path, 0o700)
+        elif path.exists():
+            os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def write_text(path: Path, text: str, backup: bool = False, backup_if=None) -> None:
+    """Write text to path safely. backup=True first keeps the current file as <name>.bak, but only if it can
+    still be read as JSON and, when backup_if is given, backup_if(its data) is true: a broken file never
+    replaces a good backup."""
     path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
+    if not path.parent.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        make_private(path.parent)
     tmp = path.with_name(f"{path.name}.{os.getpid()}-{threading.get_ident()}.tmp")
+    bak_tmp = path.with_name(path.name + ".bak.tmp")
     try:
         with open(tmp, "w", encoding="utf-8") as f:
             f.write(text)
             f.flush()
             os.fsync(f.fileno())
-        if backup and path.exists() and read_json(path) is not None:
-            bak_tmp = path.with_name(path.name + ".bak.tmp")
+        make_private(tmp)
+        current = read_json(path) if backup and path.exists() else None
+        if current is not None and (backup_if is None or backup_if(current)):
             shutil.copyfile(path, bak_tmp)
+            make_private(bak_tmp)
             _replace(bak_tmp, backup_path(path))
         _replace(tmp, path)
     finally:
-        if tmp.exists():   # only if something above failed: don't leave it lying around
+        for leftover in (tmp, bak_tmp):   # only if something above failed: don't leave them lying around
             try:
-                tmp.unlink()
+                if leftover.exists():
+                    leftover.unlink()
             except OSError:
                 pass
 
 
-def write_json(path: Path, data, backup: bool = False, **dump_args) -> None:
-    write_text(path, json.dumps(data, **dump_args), backup=backup)
+def write_json(path: Path, data, backup: bool = False, backup_if=None, **dump_args) -> None:
+    write_text(path, json.dumps(data, **dump_args), backup=backup, backup_if=backup_if)
 
 
 def read_json(path: Path, default=None):

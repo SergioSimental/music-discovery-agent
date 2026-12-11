@@ -24,12 +24,16 @@ import re
 from pathlib import Path
 
 from . import safeio
+from .tracks import SongMemory
 from .util import norm, spotify_artist_id
 
 # A real run's report ("scout-2026-12-07.md", "scout-2026-12-07-2.md"), not a preview,
 # and each pick's heading in it: "### [Ariel Pink](https://open.spotify.com/artist/5H0Y...)".
 REPORT_NAME = re.compile(r"^scout-(\d{4}-\d{2}-\d{2})(?:-\d+)?\.md$")
-REPORT_PICK = re.compile(r"^### \[(.+?)\]\((https://open\.spotify\.com/artist/[^)\s]+)\)", re.M)
+# The name may contain escaped characters (\\[ \\] \\\\, see report.md), never a bare ] that would end it early.
+REPORT_PICK = re.compile(r"^### \[((?:[^\]\\\n]|\\.)+)\]\((https://open\.spotify\.com/artist/[^)\s]+)\)", re.M)
+# A track link in a report: [Level Select](https://open.spotify.com/track/<id>). Names are escaped by report.md().
+REPORT_TRACK = re.compile(r"\[((?:[^\]\\\n]|\\.)+)\]\(https://open\.spotify\.com/track/([A-Za-z0-9]+)\)")
 
 POINTS = {
     "follow": 4, "album": 4, "manual_plus": 4,
@@ -39,6 +43,7 @@ POINTS = {
     "unliked": -1,
     "no_reaction": -0.5,
 }
+CUTOFF_DEAD_BAND = 0.10   # cutoff moves smaller than 10% are ignored
 ALIAS_DAYS = 90   # how long another name for a Spotify artist is remembered before being re-checked
 SCOUT_FIRST_PLAY, SCOUT_REPLAY, SCOUT_PLAY_CAP = 0.25, 0.5, 2.0
 HALF_LIFE_DAYS = 90
@@ -68,6 +73,88 @@ def _fade(since: str, today: dt.date) -> float:
     return 0.5 ** (max((today - _d(since)).days, 0) / HALF_LIFE_DAYS)
 
 
+def _is_date(v) -> bool:
+    if not isinstance(v, str):
+        return False
+    try:
+        dt.date.fromisoformat(v[:10])
+        return True
+    except ValueError:
+        return False
+
+
+def _is_int(v) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def _dates(v) -> bool:
+    return isinstance(v, list) and all(_is_date(d) for d in v)
+
+
+def _date_map(v) -> bool:
+    return isinstance(v, dict) and all(isinstance(k, str) and _is_date(d) for k, d in v.items())
+
+
+def _valid_artist(a) -> bool:
+    return (isinstance(a, dict)
+            and all(k in a for k in ("name", "recommended", "signals", "removed"))   # every entry ever written has these
+            and isinstance(a.get("name", ""), str)
+            and _dates(a.get("recommended", []))
+            and _date_map(a.get("signals", {}))
+            and _date_map(a.get("removed", {}))
+            and _dates(a.get("recent_days", []))
+            and isinstance(a.get("scout_plays", {}), dict)
+            and all(isinstance(k, str) and _dates(v) for k, v in a.get("scout_plays", {}).items())
+            and (a.get("audience") is None or _is_int(a.get("audience")))
+            and isinstance(a.get("ever_positive", False), bool)
+            and (a.get("spotify_id") is None or isinstance(a.get("spotify_id"), str)))
+
+
+def _valid_playlist(p) -> bool:
+    return (isinstance(p, dict) and isinstance(p.get("id"), str) and _is_date(p.get("created"))
+            and (p.get("snapshot") is None or isinstance(p.get("snapshot"), str))
+            and isinstance(p.get("gone", False), bool)
+            and isinstance(p.get("tracks", []), list)
+            and all(_valid_track(t) for t in p.get("tracks", [])))
+
+
+def _valid_track(t) -> bool:
+    return (isinstance(t, dict) and isinstance(t.get("uri"), str) and isinstance(t.get("artist"), str)
+            and isinstance(t.get("name", ""), str)
+            and isinstance(t.get("artist_ids", []), list) and all(isinstance(i, str) for i in t.get("artist_ids", []))
+            and (t.get("isrc") is None or isinstance(t.get("isrc"), str)))
+
+
+def _valid_alias(a) -> bool:
+    return (isinstance(a, dict) and isinstance(a.get("id"), str) and isinstance(a.get("name", ""), str)
+            and isinstance(a.get("as", ""), str) and (a.get("date") is None or _is_date(a.get("date"))))
+
+
+def valid_log(data) -> bool:
+    """The learning log has the shape Scout relies on, down to each field's type and date format. A half-written
+    save isn't JSON at all, but a hand edit can be valid JSON with the wrong shape (\"artists\": 5, a date
+    written as \"x\"): treat both as unreadable, so the backup is used instead of crashing mid-run."""
+    if not isinstance(data, dict) or not isinstance(data.get("artists"), dict):
+        return False
+    if not _is_int(data.get("version", 1)):
+        return False
+    if not all(isinstance(k, str) and _valid_artist(a) for k, a in data["artists"].items()):
+        return False
+    if not isinstance(data.get("playlists", []), list) or not all(_valid_playlist(p) for p in data.get("playlists", [])):
+        return False
+    aliases = data.get("aliases", {})
+    if not isinstance(aliases, dict) or not all(isinstance(k, str) and _valid_alias(a) for k, a in aliases.items()):
+        return False
+    if data.get("learned_max") is not None and not _is_int(data["learned_max"]):
+        return False
+    if data.get("learned_max_date") is not None and not _is_date(data["learned_max_date"]):
+        return False
+    history = data.get("learned_max_history", [])
+    return isinstance(history, list) and all(
+        isinstance(h, dict) and _is_date(h.get("date")) and _is_int(h.get("from")) and _is_int(h.get("to"))
+        for h in history)
+
+
 class LogUnreadable(RuntimeError):
     """The learning log and its backup both can't be read. Nothing is overwritten."""
 
@@ -78,10 +165,10 @@ class FeedbackStore:
         self.recovered = None   # a message if the log had to be restored from its backup
         if self.path.exists():
             self.data = safeio.read_json(self.path)
-            if not isinstance(self.data, dict) or "artists" not in self.data:
+            if not valid_log(self.data):
                 bak = safeio.backup_path(self.path)
                 self.data = safeio.read_json(bak)
-                if not isinstance(self.data, dict) or "artists" not in self.data:
+                if not valid_log(self.data):
                     # Never start fresh here: saving would write an empty log over both files.
                     raise LogUnreadable(
                         f"The learning log {self.path} can't be read (probably a save that was interrupted), "
@@ -113,6 +200,10 @@ class FeedbackStore:
             # (Goodie Mob on a Dungeon Family track) got plays meant for the artist the track was picked for.
             self.remove_wrong_play_credits()
             self.data["version"] = 3
+        if self.data["version"] < 4:
+            # Name keys changed for letters like Ø, Æ, Ł and for "The The" (they used to merge with other names).
+            self.rekey_names()
+            self.data["version"] = 4
 
     # ---- bookkeeping -------------------------------------------------------
     def artist(self, key: str, name: str | None = None) -> dict:
@@ -125,7 +216,7 @@ class FeedbackStore:
         return a
 
     def save(self) -> None:
-        safeio.write_json(self.path, self.data, backup=True, indent=1, sort_keys=True)
+        safeio.write_json(self.path, self.data, backup=True, backup_if=valid_log, indent=1, sort_keys=True)
 
     def last_recommended(self) -> dict[str, str]:
         return {k: max(a["recommended"]) for k, a in self.data["artists"].items() if a["recommended"]}
@@ -203,8 +294,59 @@ class FeedbackStore:
                     filled += 1
         return filled
 
+    def song_memory(self) -> SongMemory:
+        """Every song in past Scout playlists, for not picking the same song twice. Tracks recorded before titles
+        were saved count by their exact track only (unless filled in by backfill_track_details)."""
+        memory = SongMemory()
+        for p in self.data["playlists"]:
+            for t in p["tracks"]:
+                ids = t.get("artist_ids") or [i for i in [self.data["artists"].get(t["artist"], {}).get("spotify_id")] if i]
+                memory.add(t["uri"], t.get("name"), ids, t.get("isrc"))
+        return memory
+
+    def backfill_track_details(self, reports_dir: Path | None = None, searches: dict | None = None) -> int:
+        """Fill in the title and credited artists of past Scout tracks recorded before these were saved.
+        Costs no requests:
+        1. the Spotify search cache: each track's title, every artist credited on it, and its recording code.
+        2. your reports (real runs only): each track's title; the artist is the pick it was chosen for.
+        Returns how many tracks were filled in."""
+        tracks = [t for p in self.data["playlists"] for t in p["tracks"] if not t.get("name")]
+        if not tracks:
+            return 0
+        found: dict[str, dict] = {}
+        for entry in (searches or {}).values():
+            value = entry.get("value") if isinstance(entry, dict) else None
+            for t in value if isinstance(value, list) else [value] if isinstance(value, dict) else []:
+                if isinstance(t, dict) and isinstance(t.get("uri"), str) and isinstance(t.get("name"), str) and t["name"]:
+                    ids = [a.get("id") for a in t.get("artists") or [] if isinstance(a, dict) and isinstance(a.get("id"), str)]
+                    found[t["uri"]] = {"name": t["name"], "artist_ids": ids,
+                                       **({"isrc": t["isrc"]} if isinstance(t.get("isrc"), str) and t["isrc"] else {})}
+        if reports_dir is not None and Path(reports_dir).is_dir():
+            for path in sorted(Path(reports_dir).glob("scout-*.md")):
+                if not REPORT_NAME.match(path.name):
+                    continue   # previews and other files
+                try:
+                    text = path.read_text(encoding="utf-8")
+                except OSError:
+                    continue
+                for name, track_id in REPORT_TRACK.findall(text):
+                    found.setdefault(f"spotify:track:{track_id}", {"name": re.sub(r"\\(.)", r"\1", name)})
+        filled = 0
+        for t in tracks:
+            info = found.get(t["uri"])
+            if not info:
+                continue
+            t["name"] = info["name"]
+            if info.get("artist_ids"):
+                t["artist_ids"] = info["artist_ids"]
+            if info.get("isrc"):
+                t["isrc"] = info["isrc"]
+            filled += 1
+        return filled
+
     def record_playlist(self, playlist_id: str, snapshot: str | None, created: dt.date, picks) -> None:
-        """picks: [(artist key, artist name, audience, [track uris], Spotify artist id (optional))]"""
+        """picks: [(artist key, artist name, audience, tracks, Spotify artist id (optional))]
+        tracks: track uris, or track dicts {uri, name, artist_ids, isrc} so the song itself is remembered."""
         tracks = []
         for key, name, audience, uris, *rest in picks:
             a = self.artist(key, name)
@@ -213,7 +355,19 @@ class FeedbackStore:
                 a["audience"] = audience
             if rest and rest[0]:
                 a["spotify_id"] = rest[0]
-            tracks += [{"uri": u, "artist": key} for u in uris]
+            for u in uris:
+                if isinstance(u, dict):
+                    t = {"uri": u["uri"], "artist": key}
+                    if isinstance(u.get("name"), str) and u["name"]:
+                        t["name"] = u["name"]
+                    ids = [i for i in u.get("artist_ids") or [] if isinstance(i, str) and i]
+                    if ids:
+                        t["artist_ids"] = ids
+                    if isinstance(u.get("isrc"), str) and u["isrc"]:
+                        t["isrc"] = u["isrc"]
+                    tracks.append(t)
+                else:
+                    tracks.append({"uri": u, "artist": key})
         self.data["playlists"].append(
             {"id": playlist_id, "snapshot": snapshot, "created": created.isoformat(), "tracks": tracks}
         )
@@ -248,6 +402,26 @@ class FeedbackStore:
                     del sig[name]
                     if name == "like":
                         sig.setdefault("unliked", t)
+
+    def rekey_names(self) -> dict[str, str]:
+        """Move artists whose name now normalises to a different key (see util.norm). An artist is only moved
+        when its new key is free, so nothing is ever merged by accident. Returns {old key: new key}."""
+        artists, moved = self.data["artists"], {}
+        for key, a in list(artists.items()):
+            new = norm(a.get("name") or "")
+            if new and new != key and new not in artists and new not in moved.values():
+                moved[key] = new
+        for old, new in moved.items():
+            artists[new] = artists.pop(old)
+        for p in self.data["playlists"]:
+            for t in p["tracks"]:
+                t["artist"] = moved.get(t["artist"], t["artist"])
+        aliases = self.data.get("aliases", {})
+        for old_key in list(aliases):
+            new = norm(aliases[old_key].get("name") or "")
+            if new and new != old_key and new not in aliases:
+                aliases[new] = aliases.pop(old_key)
+        return moved
 
     def track_owners(self) -> dict[str, str]:
         """Scout track uri -> key of the artist it was picked for."""
@@ -423,6 +597,8 @@ class FeedbackStore:
         target = max(floor, min(default, p90 * 3))
         previous = stored or default
         learned = max(target, int(previous * CUTOFF_MAX_DROP))
+        if abs(learned - previous) < previous * CUTOFF_DEAD_BAND:
+            learned = previous   # a change this small is noise from one week to the next, not a real shift
         change = {"date": today.isoformat(), "from": previous, "to": learned, "hits": len(strong),
                   "playlists": len(spanned), "top_fans": p90}
         info.update(value=learned, change=change)
