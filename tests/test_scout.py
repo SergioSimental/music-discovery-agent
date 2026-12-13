@@ -868,14 +868,14 @@ def test_tracks_from_earlier_playlists_are_not_repeated():
     assert [t["name"] for t in r["tracks"]] == ["Floreando", "Inverno"]
 
 
-def test_previews_never_overwrite_reports(tmp_path, monkeypatch):
+def test_previews_never_overwrite_reports(tmp_path):
     import scout
-    monkeypatch.setattr(scout, "ROOT", tmp_path)
-    (tmp_path / "reports").mkdir()
-    real = scout.report_path(TODAY, dry_run=False)
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    real = scout.report_path(reports, TODAY, dry_run=False)
     real.write_text("real run")
-    assert scout.report_path(TODAY, dry_run=True).name == "scout-2026-12-09-preview.md"
-    assert scout.report_path(TODAY, dry_run=False).name == "scout-2026-12-09-2.md"
+    assert scout.report_path(reports, TODAY, dry_run=True).name == "scout-2026-12-09-preview.md"
+    assert scout.report_path(reports, TODAY, dry_run=False).name == "scout-2026-12-09-2.md"
 
 
 class WeakBandWorld:

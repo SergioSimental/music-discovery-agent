@@ -26,6 +26,8 @@ from music_scout.http import CachedClient
 from music_scout.lastfm import LastFM
 from music_scout.library import Library
 from music_scout.musicbrainz import MusicBrainz
+from music_scout.paths import MoveFailed, Paths, default_home, migrate_from_project
+from music_scout.settings import AppSettings, client_id_problem, redirect_problem
 from music_scout.sources import Discogs, Wikidata, Wikipedia
 from music_scout.pipeline import Settings, run
 from music_scout.report import write_report
@@ -47,8 +49,7 @@ class ExtraSources:
         self.notice = None if token else ("Discogs wasn't checked: it needs a free token "
                                           "(DISCOGS_TOKEN in .env, see README)")
 
-ROOT = Path(__file__).resolve().parent
-DATA = ROOT / "data"
+ROOT = Path(__file__).resolve().parent   # the project folder: .env and the git checks
 
 KNOWN_TEMPLATE = (
     "# Artists Music Scout should never recommend, one per line.\n"
@@ -107,14 +108,18 @@ def protect_private_files(root: Path = ROOT) -> None:
 
 def main() -> int:
     protect_private_files()
+    load_dotenv(ROOT / ".env")   # first: it may set MUSIC_SCOUT_HOME
+    paths = Paths(default_home())
     try:
-        return _main()
+        return _main(paths)
     finally:
-        protect_private_files()   # the Spotify sign-in file is created during the run
+        protect_private_files()   # .env, and any old folders left in the project
+        paths.protect()           # the Spotify sign-in file is created during the run
 
 
-def _main() -> int:
-    load_dotenv(ROOT / ".env")
+def _main(paths: Paths) -> int:
+    settings_file_existed = paths.settings.exists()
+    app = AppSettings.load(paths.settings).with_env(os.environ)
     git_warning = private_files_warning(tracked_private_files())
     if git_warning:
         print(git_warning, file=sys.stderr)
@@ -132,7 +137,7 @@ def _main() -> int:
     p.add_argument("--balance", type=int, default=60,
                    help="percent of the playlist reserved for artists found through your own top artists; "
                         "the rest is open to the best picks, usually learned from past hits (default 60)")
-    p.add_argument("--lastfm-user", default=os.getenv("LASTFM_USERNAME") or None,
+    p.add_argument("--lastfm-user", default=app.lastfm_username or None,
                    help="optional, Last.fm source only: also treat artists from your Last.fm history as already known")
     p.add_argument("--public", action="store_true", help="make the playlist public")
     p.add_argument("--dry-run", action="store_true", help="don't create a playlist, just write the report")
@@ -140,19 +145,40 @@ def _main() -> int:
                    help="re-read your whole Spotify library instead of only what changed (happens every 30 days anyway)")
     p.add_argument("--log-plays", action="store_true",
                    help="only note which past Scout artists you played recently (1 Spotify request), then exit")
+    p.add_argument("--where", action="store_true",
+                   help="show the folder where Music Scout keeps your data, reports and settings, then exit")
     args = p.parse_args()
 
-    missing = [k for k in ("SPOTIFY_CLIENT_ID", "SPOTIFY_CLIENT_SECRET") if not os.getenv(k)]
+    if args.where:
+        print(paths.home)
+        return 0
+    try:
+        migrate_from_project(ROOT, paths)
+    except MoveFailed as e:
+        print(f"Stopped: couldn't move your data to {paths.home} ({e}). Nothing was changed; your data is still "
+              f"in {ROOT}. Check there's free space and that the folder can be written, then run again.",
+              file=sys.stderr)
+        return 1
+    paths.ensure()
+
+    missing = [k for k, v in (("SPOTIFY_CLIENT_ID", app.spotify_client_id),
+                              ("SPOTIFY_CLIENT_SECRET", os.getenv("SPOTIFY_CLIENT_SECRET"))) if not v]
     if missing:
         print(f"Missing settings in .env: {', '.join(missing)}. See README.md.", file=sys.stderr)
         return 1
+    problems = [x for x in (client_id_problem(app.spotify_client_id), redirect_problem(app.redirect_uri)) if x]
+    for problem in problems:
+        print(f"Note: {problem}", file=sys.stderr)
+    if not settings_file_existed and not problems:
+        app.save(paths.settings)   # no secrets: the Client ID, redirect address and other plain settings
+    if app.user_agent:
+        os.environ.setdefault("MUSIC_SCOUT_USER_AGENT", app.user_agent)
 
-    cache = ROOT / ".cache"
-    cache.mkdir(parents=True, exist_ok=True)
+    DATA, cache = paths.data, paths.cache
     spotify = Spotify(
-        os.environ["SPOTIFY_CLIENT_ID"],
+        app.spotify_client_id,
         os.environ["SPOTIFY_CLIENT_SECRET"],
-        os.getenv("SPOTIFY_REDIRECT_URI", "http://127.0.0.1:8888/callback"),
+        app.redirect_uri,
         str(cache / "spotify_token.json"),
         search_cache=str(cache / "spotify_searches.json"),
         public=args.public,
@@ -168,11 +194,11 @@ def _main() -> int:
     if feedback.recovered:
         print(f"Note: {feedback.recovered}")
     # Past picks recorded before Spotify ids were saved: fill them in from reports and cached searches.
-    filled = feedback.backfill_spotify_ids(ROOT / "reports", spotify._searches)
+    filled = feedback.backfill_spotify_ids(paths.reports, spotify._searches)
     if filled:
         print(f"Filled in the Spotify id of {filled} past picks (from your reports and cached searches).")
     # Past Scout tracks recorded before titles were saved: fill them in, so the same song isn't picked twice.
-    titled = feedback.backfill_track_details(ROOT / "reports", spotify._searches)
+    titled = feedback.backfill_track_details(paths.reports, spotify._searches)
     if titled:
         print(f"Filled in the title of {titled} past Scout tracks (from your cached searches and reports).")
     if filled or titled:
@@ -261,7 +287,7 @@ def _main() -> int:
     elif not args.dry_run:
         playlist_url, exit_code = make_playlist(spotify, feedback, result, today, args.public)
 
-    report = write_report(result, report_path(today, args.dry_run), today, playlist_url, feedback)
+    report = write_report(result, report_path(paths.reports, today, args.dry_run), today, playlist_url, feedback)
     print(f"\n{len(result.picks)} artists, {sum(len(p.tracks) for p in result.picks)} tracks "
           f"({spotify.calls} Spotify requests).")
     print(f"Report: {report}")
@@ -331,13 +357,13 @@ def _spotify_failure(e: Exception) -> str:
     return str(e)[:120]
 
 
-def report_path(today: dt.date, dry_run: bool) -> Path:
+def report_path(reports: Path, today: dt.date, dry_run: bool) -> Path:
     """scout-2026-12-09.md for a real run, scout-2026-12-09-preview.md for a dry run.
     A second run on the same day gets -2, -3..., so no report is ever overwritten."""
     base = f"scout-{today}" + ("-preview" if dry_run else "")
-    path, n = ROOT / "reports" / f"{base}.md", 2
+    path, n = reports / f"{base}.md", 2
     while path.exists():
-        path, n = ROOT / "reports" / f"{base}-{n}.md", n + 1
+        path, n = reports / f"{base}-{n}.md", n + 1
     return path
 
 

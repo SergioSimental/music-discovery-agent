@@ -119,13 +119,13 @@ Open a terminal, go to the folder, and turn on the environment. Your prompt then
 
 Inside an activated environment, plain `python` also works on macOS and Linux.
 
-Reports go in the `reports` folder: `scout-DATE.md` for a real run, `scout-DATE-preview.md` for a dry
-run. A second run on the same day gets `-2`, `-3`..., so a report is never overwritten.
+Reports go in the `reports` folder inside your Music Scout folder (see "Where your data lives"):
+`scout-DATE.md` for a real run, `scout-DATE-preview.md` for a dry run. A second run on the same day gets `-2`, `-3`..., so a report is never overwritten.
 
 The first run opens a browser to log in to Spotify, once per computer. It's also slow (several
 minutes): it reads your whole Spotify library, MusicBrainz allows 1 request per second, and Discogs
 60 a minute. After that,
-the script remembers your library in `.cache/library.json` and only reads what changed: new liked songs
+the script remembers your library in `cache/library.json` and only reads what changed: new liked songs
 and saved albums, and playlists you edited. If you unliked something, that list is re-read in full, so
 the picture stays complete. Every 30 days, or with `--refresh-library`, it re-reads everything.
 
@@ -133,6 +133,7 @@ Useful options (add them to the run command):
 
 | Option | What it does |
 |---|---|
+| `--where` | Show the folder where your data, reports and settings are kept, then stop |
 | `--artists 30` | how many new artists (default 20) |
 | `--tracks-per-artist 1` | tracks per artist (default 2) |
 | `--max-listeners 100000` | lower = more underground. `0` = no limit (default 1,000,000 Deezer fans) |
@@ -214,17 +215,18 @@ stops as described above.
 |---|---|---|
 | Reinstall libraries (after `requirements.txt` changes) | `pip install -r requirements.txt` | `pip install -r requirements.txt` |
 | Run the tests (offline, no Spotify requests) | `pip install pytest` once, then `python -m pytest -q` | `pip install pytest` once, then `python3 -m pytest -q` |
-| Clear the cache (you'll log in again) | `Remove-Item -Recurse -Force .cache` | `rm -rf .cache` |
-| Log in to Spotify again / switch account | `del .cache\spotify_token.json` | `rm .cache/spotify_token.json` |
-| Open the reports folder | `explorer reports` | `open reports` (macOS), `xdg-open reports` (Linux) |
+| Show your Music Scout folder | `python scout.py --where` | `python3 scout.py --where` |
+| Clear the cache (you'll log in again) | `Remove-Item -Recurse -Force "$env:APPDATA\Music Scout\cache"` | macOS: `rm -rf ~/Library/Application\ Support/Music\ Scout/cache` |
+| Log in to Spotify again / switch account | `del "$env:APPDATA\Music Scout\cache\spotify_token.json"` | macOS: `rm ~/Library/Application\ Support/Music\ Scout/cache/spotify_token.json` |
+| Open the reports folder | `explorer "$env:APPDATA\Music Scout\reports"` | macOS: `open ~/Library/Application\ Support/Music\ Scout/reports` |
 
-Never delete the `data` folder: it holds the learning memory (see "What's saved where").
+On Linux the folder is `~/.local/share/music-scout`. Never delete the `data` folder: it holds the learning memory (see "What's saved where").
 
 ### After changing the code
 
 1. Run the tests. When you change a behaviour on purpose (a points value, say), update the test
    that checks the old value.
-2. Preview with a dry run and read the newest report in `reports`.
+2. Preview with a dry run and read the newest report in your `reports` folder.
 3. Then do a real run.
 
 Each dry run still makes some Spotify requests, so use the tests for quick checks rather than
@@ -232,29 +234,32 @@ running the script over and over.
 
 ### Using more than one computer
 
-Each computer has its own login, cache and learning memory. `.env`, `.cache` and `data` aren't in
-Git on purpose. On a new computer, create `.env` again. To carry over what it has learned, copy the
-`data` folder across by hand. The first run on a new computer re-reads your whole library, so don't
+Each computer has its own login, cache and learning memory, in its own Music Scout folder, and `.env`
+isn't in Git on purpose. On a new computer, create `.env` again. To carry over what it has learned, copy
+the `data` folder from one Music Scout folder to the other by hand (`python scout.py --where` shows
+where it is on each computer). The first run on a new computer re-reads your whole library, so don't
 run two computers back to back.
 
 ### Sharing it with someone else
 
-Give each person their own copy of the project folder, so their logins, likes, removals and learning
+Each person gets their own Music Scout folder on their own computer, so their logins, likes, removals and learning
 stay separate from yours. Best: they create their own Spotify developer app (since July 2026 each
 account can have up to 25), so they get their own request budget; the app owner needs Premium. Or they
 use yours: add their Spotify account under your app's **User Management** tab (up to 5 people besides
 you), and they log in as themselves on their first run. Their requests then count against your budget.
 
-Never hand over your own `.env`, `.cache` or `data` folders: see "Keeping your keys safe".
+Never hand over your own `.env` or anything from your Music Scout folder: see "Keeping your keys safe".
 
 ### Keeping your keys safe
 
-Three things would let someone use your accounts: `.cache/spotify_token.json` (your Spotify sign-in),
-and `SPOTIFY_CLIENT_SECRET` and `DISCOGS_TOKEN` in `.env`. They're excluded from git by `.gitignore`,
-and Scout warns at start-up if git is tracking any of them (or your `data` and `reports`).
+Three things would let someone use your accounts: `cache/spotify_token.json` in your Music Scout
+folder (your Spotify sign-in), and `SPOTIFY_CLIENT_SECRET` and `DISCOGS_TOKEN` in `.env`. Your Music
+Scout folder is outside the project, so git never sees it. `.env` (and the old `data`, `.cache` and
+`reports` folders, if they're still in the project) are excluded by `.gitignore`, and Scout warns at
+start-up if git is tracking any of them.
 
-- To share the project, send a fresh download from GitHub, or delete `.env`, `.cache` and `data` from
-  the copy first.
+- To share the project, send a fresh download from GitHub, or delete `.env` (and any old `data`,
+  `.cache` and `reports` folders) from the copy first.
 - To check they were never committed: `git log --all --oneline -- .env .cache data` should print nothing.
 - If one leaks:
     - **Spotify sign-in:** on your Spotify account page, open Manage apps and remove Music Scout's
@@ -262,11 +267,11 @@ and Scout warns at start-up if git is tracking any of them (or your `data` and `
     - **App secret:** in the Spotify developer dashboard, open the app and reset the client secret,
       then put the new one in `.env`.
     - **Discogs:** in Discogs settings, under Developers, generate a new token and put it in `.env`.
-- On macOS and Linux, Scout makes `.env`, `.cache`, `data` and `reports` readable by your account only
-  (owner-only permissions), each time it runs. Windows user folders are private already.
+- On macOS and Linux, Scout makes `.env` and everything in your Music Scout folder readable by your
+  account only (owner-only permissions), each time it runs. Windows user folders are private already.
 - Scout asks Spotify for permission to change public playlists only when you run with `--public`.
   Sign-ins saved before this change still carry that permission; to drop it, delete
-  `.cache/spotify_token.json` and sign in again on the next run.
+  `cache/spotify_token.json` in your Music Scout folder and sign in again on the next run.
 - `requirements.txt` pins the exact library versions the tests pass with. After updating Scout, run
   `pip install -r requirements.txt` once. To upgrade a library on purpose, change its number, reinstall,
   and run `python -m pytest -q`.
@@ -415,20 +420,47 @@ current ones under "Remembered as the same artist".
 Where the ids come from: every pick's id is saved in `data/scout_log.json`. Picks from before this
 was added get theirs filled in automatically from your reports (real runs only, not previews) and
 from the cached Spotify searches; any left over are still checked by name, as before. Your library's
-ids are kept in `.cache/library.json` as items are read: new and changed items straight away, the
+ids are kept in `cache/library.json` as items are read: new and changed items straight away, the
 rest at the next monthly full re-read. To fill them all in now, run once with `--refresh-library`
 (this re-reads your whole library, so it takes a few minutes and more Spotify requests).
 
+## Where your data lives
+
+Everything Scout keeps is in one Music Scout folder for your user account, outside the project:
+
+| | Folder |
+|---|---|
+| Windows | `%APPDATA%\Music Scout` (usually `C:\Users\you\AppData\Roaming\Music Scout`) |
+| macOS | `~/Library/Application Support/Music Scout` |
+| Linux | `~/.local/share/music-scout` |
+
+`python scout.py --where` prints it. To keep it somewhere else, set `MUSIC_SCOUT_HOME` to a folder
+path (in `.env` or your environment). The upcoming desktop app uses the same folder, so it picks up what
+Scout has already learned.
+
+Inside it: `data` (learning memory and your own lists), `reports`, `cache`, and `settings.json` (your
+Spotify Client ID and redirect address, plus your Last.fm username and user agent if set; never a secret).
+`settings.json` is filled in from `.env` on the first run. A value in `.env` always wins over it.
+
+**Moving from an older version.** Older versions kept `data`, `reports` and `.cache` in the project
+folder. The first run of this version copies them into your Music Scout folder, checks every file
+arrived whole, and puts a `MOVED.txt` note in each old folder. The old folders aren't changed or deleted:
+once you've checked a run works, you can delete them yourself. If the copy doesn't check out, nothing is
+changed and the run stops with a message. If your Music Scout folder already has a learning memory, it's
+never overwritten. Your Spotify sign-in moves too, so you don't need to log in again.
+
 ## What's saved where
+
+Paths are inside your Music Scout folder.
 
 | File | What it is | Safe to delete? |
 |---|---|---|
-| `.cache/spotify_token.json` | Your Spotify login | Yes: you'll log in again |
-| `.cache/library.json` | Your library, so only changes are read | Yes: the next run re-reads everything |
-| `.cache/spotify_searches.json` | Spotify track searches, kept 14 days | Yes |
-| `.cache/deezer/`, `.cache/musicbrainz/` | Deezer (3 days) and MusicBrainz (14 days) answers | Yes |
-| `.cache/wikidata/`, `.cache/wikipedia/`, `.cache/discogs/` | Answers from the extra sources, kept 14 days | Yes |
-| `.cache/verdicts.json` | Artists rejected by the AI check, remembered 14 days | Yes: they'll be checked again |
+| `cache/spotify_token.json` | Your Spotify login | Yes: you'll log in again |
+| `cache/library.json` | Your library, so only changes are read | Yes: the next run re-reads everything |
+| `cache/spotify_searches.json` | Spotify track searches, kept 14 days | Yes |
+| `cache/deezer/`, `cache/musicbrainz/` | Deezer (3 days) and MusicBrainz (14 days) answers | Yes |
+| `cache/wikidata/`, `cache/wikipedia/`, `cache/discogs/` | Answers from the extra sources, kept 14 days | Yes |
+| `cache/verdicts.json` | Artists rejected by the AI check, remembered 14 days | Yes: they'll be checked again |
 | `data/scout_log.json` | Every recommendation and your reactions: the learning memory | **No**: it forgets what it learned |
 | `data/scout_log.json.bak` | The previous version of the learning memory, used if the main file is damaged | Only together with `scout_log.json` |
 | `data/feedback.txt`, `data/known_artists.txt` | Your own lists | Only if you want to clear them |
