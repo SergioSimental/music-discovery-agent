@@ -8,22 +8,23 @@ used only where nothing else will do:
   - one search per recommended artist to find its tracks
   - creating the playlist
 Discovery, release history and fan counts come from Deezer and MusicBrainz instead.
-spotipy is used only for the OAuth login flow.
+spotipy is used only for the sign-in (PKCE, see auth.py).
 """
 from __future__ import annotations
 
 import datetime as dt
 import json
+import secrets
 import threading
 import time
 import warnings
 from pathlib import Path
 
 import requests
-from spotipy.cache_handler import CacheFileHandler
-from spotipy.oauth2 import SpotifyOAuth
+from spotipy.oauth2 import SpotifyOauthError
 
 from . import safeio
+from .auth import ScoutPKCE, SignInError, SignInNeeded, TokenStore
 from .util import norm
 
 API = "https://api.spotify.com/v1"
@@ -32,6 +33,10 @@ SCOPES = (
     "playlist-read-private playlist-read-collaborative playlist-modify-private"
 )
 PUBLIC_SCOPE = "playlist-modify-public"   # asked for only when you run with --public
+
+
+def scopes(public: bool = False) -> str:
+    return SCOPES + (" " + PUBLIC_SCOPE if public else "")
 
 
 class SpotifyError(RuntimeError):
@@ -69,16 +74,10 @@ def _quota_exceeded(r) -> bool:
 class Spotify:
     SEARCH_TTL_DAYS = 14
 
-    def __init__(self, client_id: str, client_secret: str, redirect_uri: str, token_cache: str,
-                 search_cache: str | None = None, public: bool = False):
-        self.auth = SpotifyOAuth(
-            client_id=client_id,
-            client_secret=client_secret,
-            redirect_uri=redirect_uri,
-            scope=SCOPES + (" " + PUBLIC_SCOPE if public else ""),
-            cache_handler=CacheFileHandler(cache_path=token_cache),
-            open_browser=True,
-        )
+    def __init__(self, client_id: str, redirect_uri: str, token_store: TokenStore,
+                 search_cache: str | None = None, public: bool = False, opener=None, log=print):
+        self.auth = ScoutPKCE(client_id, redirect_uri, scopes(public), token_store, opener=opener, log=log)
+        self.log = log
         self.session = requests.Session()
         self._token_lock = threading.Lock()   # several threads may ask for a token at once
         self.calls = 0
@@ -98,13 +97,56 @@ class Spotify:
         if self._search_path:
             safeio.write_json(self._search_path, self._searches)
 
-    def _token(self) -> str:
+    def _valid_token(self) -> dict | None:
+        """The current sign-in, refreshed if needed; None if there's none usable (never signed in, signed in
+        with fewer permissions, or Spotify no longer accepts it)."""
+        store = self.auth.cache_handler
+        try:
+            return self.auth.validate_token(store.get_cached_token())
+        except SpotifyOauthError as e:
+            if e.error in ("invalid_grant", "invalid_client", "invalid_request"):
+                store.clear()   # revoked, expired or for another app: a new sign-in is needed
+                return None
+            raise SpotifyError(f"Spotify sign-in refresh failed ({e.error})") from None
+        except requests.RequestException as e:
+            raise SpotifyError(f"couldn't reach Spotify to refresh the sign-in ({type(e).__name__})") from None
+
+    def signed_in(self) -> bool:
         with self._token_lock:
-            info = self.auth.validate_token(self.auth.cache_handler.get_cached_token())
-            if not info:
+            return self._valid_token() is not None
+
+    def sign_in(self, force: bool = False) -> None:
+        """Make sure there's a usable sign-in, opening the browser if there isn't. force: always sign in anew."""
+        with self._token_lock:
+            if not force and self._valid_token() is not None:
+                return
+            # Each sign-in gets its own state value and PKCE pair.
+            self.auth.state = secrets.token_urlsafe(24)
+            self.auth.code_verifier = self.auth.code_challenge = None
+            try:
                 with warnings.catch_warnings():
                     warnings.simplefilter("ignore", DeprecationWarning)
-                    info = self.auth.get_access_token(as_dict=True)
+                    self.auth.get_access_token(check_cache=False)
+            except SpotifyOauthError as e:
+                hint = ("check the Client ID in your settings matches your app on developer.spotify.com"
+                        if e.error == "invalid_client" else
+                        f"check the redirect address in your Spotify app is exactly {self.auth.redirect_uri}"
+                        if e.error == "invalid_grant" else "try again")
+                raise SignInError(f"Spotify didn't accept the sign-in ({e.error}): {hint}.") from None
+            except requests.RequestException as e:
+                raise SignInError(f"Couldn't reach Spotify to finish signing in ({type(e).__name__}). Check your "
+                                  "internet connection and try again.") from None
+
+    def sign_out(self) -> None:
+        with self._token_lock:
+            self.auth.cache_handler.clear()
+
+    def _token(self) -> str:
+        with self._token_lock:
+            info = self._valid_token()
+            if not info or not info.get("access_token"):
+                raise SignInNeeded("Your Spotify sign-in is no longer valid (it may have been removed in your Spotify "
+                                   "account settings). Run Music Scout again to sign in.")
             return info["access_token"]
 
     def _req(self, method: str, path: str, **kw):

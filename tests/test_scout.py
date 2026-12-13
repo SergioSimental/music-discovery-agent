@@ -2454,19 +2454,23 @@ def test_full_reread_says_why(tmp_path):
 
 
 def test_public_permission_only_requested_with_public():
+    from music_scout.auth import TokenStore
     from music_scout.spotify import SCOPES, PUBLIC_SCOPE
+    from music_scout.vault import MemoryVault
     assert PUBLIC_SCOPE not in SCOPES
-    sp = Spotify("id", "secret", "http://127.0.0.1:8888/callback", "/tmp/nonexistent-token.json")
+    sp = Spotify("id", "http://127.0.0.1:8888/callback", TokenStore(MemoryVault(), "id"))
     assert PUBLIC_SCOPE not in sp.auth.scope
-    sp = Spotify("id", "secret", "http://127.0.0.1:8888/callback", "/tmp/nonexistent-token.json", public=True)
+    sp = Spotify("id", "http://127.0.0.1:8888/callback", TokenStore(MemoryVault(), "id"), public=True)
     assert PUBLIC_SCOPE in sp.auth.scope
 
 
 def test_existing_sign_in_still_works_without_public():
-    """Tokens saved before this change include the public permission. Asking for less is a subset,
+    """A sign-in made with --public includes the public permission. Asking for less is a subset,
     so spotipy keeps using the saved sign-in: no extra login."""
+    from music_scout.auth import TokenStore
     from music_scout.spotify import SCOPES, PUBLIC_SCOPE
-    sp = Spotify("id", "secret", "http://127.0.0.1:8888/callback", "/tmp/nonexistent-token.json")
+    from music_scout.vault import MemoryVault
+    sp = Spotify("id", "http://127.0.0.1:8888/callback", TokenStore(MemoryVault(), "id"))
     assert sp.auth._is_scope_subset(sp.auth.scope, SCOPES + " " + PUBLIC_SCOPE)
 
 

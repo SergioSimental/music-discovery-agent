@@ -15,6 +15,7 @@ import time
 from collections import defaultdict
 from dataclasses import dataclass, field
 
+from .auth import SignInError
 from .http import ServiceUnavailable
 from .spotify import SpotifyError, SpotifyQuotaExceeded, SpotifyRateLimited
 from .tracks import SongMemory, choose_tracks
@@ -133,7 +134,7 @@ def _read_with_retry(read, label: str, log, wait: float):
     for attempt in (1, 2):
         try:
             return read(), None
-        except SpotifyRateLimited:
+        except (SpotifyRateLimited, SignInError):
             raise   # no point continuing: every further request would fail too
         except Exception as e:  # noqa: BLE001
             if attempt == 2:
@@ -651,7 +652,7 @@ def run(spotify, source, mb, settings: Settings, history: dict[str, str], today:
         artist instead of crashing the run. Several in a row stop the run early, keeping what was found."""
         try:
             outcome = try_pick(c)
-        except (SpotifyRateLimited, KeyboardInterrupt):
+        except (SpotifyRateLimited, SignInError, KeyboardInterrupt):
             raise
         except Exception as e:  # noqa: BLE001
             state["unexpected"] = state.get("unexpected", 0) + 1

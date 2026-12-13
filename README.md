@@ -41,7 +41,7 @@ Last.fm is an optional upgrade (see "Using Last.fm instead" below).
 2. Fill in any name and description. For **Redirect URI**, type exactly `http://127.0.0.1:8888/callback`
    and click **Add**. Spotify requires `127.0.0.1`, not `localhost`, and `http`, not `https`.
 3. Tick **Web API**, accept the terms, and save.
-4. Open the app's **Settings** and copy the **Client ID**, then click **View client secret** and copy it.
+4. Open the app's **Settings** and copy the **Client ID**. Music Scout doesn't need the client secret.
 5. If you later get 403 errors, add your Spotify account under the app's **User Management** tab.
 
 ### 2. Install
@@ -89,14 +89,13 @@ In nano, save with Ctrl+O, Enter, and exit with Ctrl+X.
 
 ### 3. Fill in `.env`
 
-Paste your Spotify Client ID and Client Secret, with no quotes or spaces:
+Paste your Spotify Client ID, with no quotes or spaces:
 ```
 SPOTIFY_CLIENT_ID=your client id
-SPOTIFY_CLIENT_SECRET=your client secret
 SPOTIFY_REDIRECT_URI=http://127.0.0.1:8888/callback
 ```
-Leave the Last.fm lines blank to use Deezer. Adding a free Discogs token as `DISCOGS_TOKEN=` is
-recommended (see "How the AI filter works"). Never share or commit `.env`: it holds your secret.
+Leave the Last.fm lines blank to use Deezer. A free Discogs token is recommended: save it with
+`python scout.py --set-discogs-token` (see "How the AI filter works"). Don't share or commit `.env`.
 
 ## Every session
 
@@ -122,7 +121,9 @@ Inside an activated environment, plain `python` also works on macOS and Linux.
 Reports go in the `reports` folder inside your Music Scout folder (see "Where your data lives"):
 `scout-DATE.md` for a real run, `scout-DATE-preview.md` for a dry run. A second run on the same day gets `-2`, `-3`..., so a report is never overwritten.
 
-The first run opens a browser to log in to Spotify, once per computer. It's also slow (several
+The first run opens a browser to sign in to Spotify, once per computer. The sign-in uses only your
+Client ID (PKCE, no client secret) and is kept in your system's password store: Windows Credential
+Manager or the macOS Keychain. Runs after that refresh it without the browser. It's also slow (several
 minutes): it reads your whole Spotify library, MusicBrainz allows 1 request per second, and Discogs
 60 a minute. After that,
 the script remembers your library in `cache/library.json` and only reads what changed: new liked songs
@@ -134,6 +135,8 @@ Useful options (add them to the run command):
 | Option | What it does |
 |---|---|
 | `--where` | Show the folder where your data, reports and settings are kept, then stop |
+| `--sign-out` | Forget your Spotify sign-in on this computer, then stop (the next run signs in again) |
+| `--set-discogs-token` | Save your Discogs token in the password store (it asks; nothing typed shows), then stop |
 | `--artists 30` | how many new artists (default 20) |
 | `--tracks-per-artist 1` | tracks per artist (default 2) |
 | `--max-listeners 100000` | lower = more underground. `0` = no limit (default 1,000,000 Deezer fans) |
@@ -216,8 +219,8 @@ stops as described above.
 | Reinstall libraries (after `requirements.txt` changes) | `pip install -r requirements.txt` | `pip install -r requirements.txt` |
 | Run the tests (offline, no Spotify requests) | `pip install pytest` once, then `python -m pytest -q` | `pip install pytest` once, then `python3 -m pytest -q` |
 | Show your Music Scout folder | `python scout.py --where` | `python3 scout.py --where` |
-| Clear the cache (you'll log in again) | `Remove-Item -Recurse -Force "$env:APPDATA\Music Scout\cache"` | macOS: `rm -rf ~/Library/Application\ Support/Music\ Scout/cache` |
-| Log in to Spotify again / switch account | `del "$env:APPDATA\Music Scout\cache\spotify_token.json"` | macOS: `rm ~/Library/Application\ Support/Music\ Scout/cache/spotify_token.json` |
+| Clear the cache | `Remove-Item -Recurse -Force "$env:APPDATA\Music Scout\cache"` | macOS: `rm -rf ~/Library/Application\ Support/Music\ Scout/cache` |
+| Sign in to Spotify again / switch account | `python scout.py --sign-out` | `python3 scout.py --sign-out` |
 | Open the reports folder | `explorer "$env:APPDATA\Music Scout\reports"` | macOS: `open ~/Library/Application\ Support/Music\ Scout/reports` |
 
 On Linux the folder is `~/.local/share/music-scout`. Never delete the `data` folder: it holds the learning memory (see "What's saved where").
@@ -252,9 +255,11 @@ Never hand over your own `.env` or anything from your Music Scout folder: see "K
 
 ### Keeping your keys safe
 
-Three things would let someone use your accounts: `cache/spotify_token.json` in your Music Scout
-folder (your Spotify sign-in), and `SPOTIFY_CLIENT_SECRET` and `DISCOGS_TOKEN` in `.env`. Your Music
-Scout folder is outside the project, so git never sees it. `.env` (and the old `data`, `.cache` and
+Two things would let someone use your accounts: your Spotify sign-in and your Discogs token. Both are
+kept in your system's password store (Windows Credential Manager, macOS Keychain), under "Music Scout",
+not in any file. On a Linux system without a password store they go to `secrets.json` in your Music
+Scout folder, readable by your account only, and Scout says so when it runs. Your Music Scout folder is
+outside the project, so git never sees it. `.env` (and the old `data`, `.cache` and
 `reports` folders, if they're still in the project) are excluded by `.gitignore`, and Scout warns at
 start-up if git is tracking any of them.
 
@@ -264,14 +269,17 @@ start-up if git is tracking any of them.
 - If one leaks:
     - **Spotify sign-in:** on your Spotify account page, open Manage apps and remove Music Scout's
       access. The next run asks you to sign in again.
-    - **App secret:** in the Spotify developer dashboard, open the app and reset the client secret,
-      then put the new one in `.env`.
-    - **Discogs:** in Discogs settings, under Developers, generate a new token and put it in `.env`.
+    - **Discogs:** in Discogs settings, under Developers, generate a new token and save it with
+      `--set-discogs-token`.
+- **Upgrading from a version that used the client secret:** the first run signs you in once more and
+  deletes the old `cache/spotify_token.json`. Then delete the `SPOTIFY_CLIENT_SECRET` line from `.env`
+  (Scout reminds you while it's there). If that secret was ever shared, reset it in the Spotify developer
+  dashboard; nothing in Scout needs it. The old `.cache` folder left in the project by the move still
+  holds the old sign-in file: delete that folder once a run works.
 - On macOS and Linux, Scout makes `.env` and everything in your Music Scout folder readable by your
   account only (owner-only permissions), each time it runs. Windows user folders are private already.
 - Scout asks Spotify for permission to change public playlists only when you run with `--public`.
-  Sign-ins saved before this change still carry that permission; to drop it, delete
-  `cache/spotify_token.json` in your Music Scout folder and sign in again on the next run.
+  A sign-in made with `--public` keeps that permission; to drop it, run `--sign-out` and sign in again.
 - `requirements.txt` pins the exact library versions the tests pass with. After updating Scout, run
   `pip install -r requirements.txt` once. To upgrade a library on purpose, change its number, reinstall,
   and run `python -m pytest -q`.
@@ -447,7 +455,7 @@ folder. The first run of this version copies them into your Music Scout folder, 
 arrived whole, and puts a `MOVED.txt` note in each old folder. The old folders aren't changed or deleted:
 once you've checked a run works, you can delete them yourself. If the copy doesn't check out, nothing is
 changed and the run stops with a message. If your Music Scout folder already has a learning memory, it's
-never overwritten. Your Spotify sign-in moves too, so you don't need to log in again.
+never overwritten.
 
 ## What's saved where
 
@@ -455,7 +463,6 @@ Paths are inside your Music Scout folder.
 
 | File | What it is | Safe to delete? |
 |---|---|---|
-| `cache/spotify_token.json` | Your Spotify login | Yes: you'll log in again |
 | `cache/library.json` | Your library, so only changes are read | Yes: the next run re-reads everything |
 | `cache/spotify_searches.json` | Spotify track searches, kept 14 days | Yes |
 | `cache/deezer/`, `cache/musicbrainz/` | Deezer (3 days) and MusicBrainz (14 days) answers | Yes |
@@ -513,8 +520,9 @@ A new artist can pass without an early career: for example MusicBrainz + Discogs
 social links + a small audience = 5.
 
 **Wikidata and Wikipedia** are free and need no account. **Discogs** needs a free personal token:
-sign in at discogs.com, go to Settings → Developers, click "Generate new token", and put it in `.env`
-as `DISCOGS_TOKEN=`. Without a token, Discogs is skipped (the report says so) and artists simply
+sign in at discogs.com, go to Settings → Developers, click "Generate new token", and save it with
+`python scout.py --set-discogs-token` (it goes to your password store). `DISCOGS_TOKEN=` in `.env` still
+works and wins if both are set. Without a token, Discogs is skipped (the report says so) and artists simply
 can't earn the two Discogs points. If any of these three can't be reached, the artist
 is still checked with the rest, and the report notes what was missing and why. After 3 failures in a
 row, that source is skipped for the rest of the run, so one unavailable service doesn't slow everything

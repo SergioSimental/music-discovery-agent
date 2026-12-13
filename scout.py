@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import getpass
 import json
 import os
 import subprocess
@@ -19,6 +20,7 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
+from music_scout.auth import SignInError, TokenStore
 from music_scout.deezer import Deezer
 from music_scout import safeio
 from music_scout.feedback import FeedbackStore, LogUnreadable, parse_feedback_file
@@ -33,21 +35,23 @@ from music_scout.pipeline import Settings, run
 from music_scout.report import write_report
 from music_scout.spotify import Spotify, SpotifyError, SpotifyQuotaExceeded, SpotifyRateLimited
 from music_scout.util import norm
+from music_scout.vault import Vault
+
+DISCOGS_KEY = "discogs-token"
 
 
 class ExtraSources:
     """Wikidata, Wikipedia and Discogs: extra evidence for the AI check."""
-    def __init__(self, cache: Path):
+    def __init__(self, cache: Path, token: str | None = None):
         week2 = 24 * 14
         self.wikidata = Wikidata(CachedClient(cache / "wikidata", min_interval=0.2, ttl_hours=week2))
         self.wikipedia = Wikipedia(CachedClient(cache / "wikipedia", min_interval=0.2, ttl_hours=week2))
-        token = os.getenv("DISCOGS_TOKEN")
         # Discogs only shares release lists with a (free) account token; without one it refuses every
         # request, so it isn't asked at all. With a token it allows 60 requests a minute.
         self.discogs = Discogs(CachedClient(cache / "discogs", min_interval=1.1, ttl_hours=week2,
                                             headers={"Authorization": f"Discogs token={token}"})) if token else None
         self.notice = None if token else ("Discogs wasn't checked: it needs a free token "
-                                          "(DISCOGS_TOKEN in .env, see README)")
+                                          "(add it with --set-discogs-token, see README)")
 
 ROOT = Path(__file__).resolve().parent   # the project folder: .env and the git checks
 
@@ -112,6 +116,9 @@ def main() -> int:
     paths = Paths(default_home())
     try:
         return _main(paths)
+    except SignInError as e:
+        print(f"\nStopped: {e}", file=sys.stderr)
+        return 1
     finally:
         protect_private_files()   # .env, and any old folders left in the project
         paths.protect()           # the Spotify sign-in file is created during the run
@@ -145,6 +152,11 @@ def _main(paths: Paths) -> int:
                    help="re-read your whole Spotify library instead of only what changed (happens every 30 days anyway)")
     p.add_argument("--log-plays", action="store_true",
                    help="only note which past Scout artists you played recently (1 Spotify request), then exit")
+    p.add_argument("--sign-out", action="store_true",
+                   help="forget your Spotify sign-in on this computer, then exit (the next run signs in again)")
+    p.add_argument("--set-discogs-token", action="store_true",
+                   help="save your Discogs token in the system's password store (asks for it), then exit; "
+                        "enter nothing to remove it")
     p.add_argument("--where", action="store_true",
                    help="show the folder where Music Scout keeps your data, reports and settings, then exit")
     args = p.parse_args()
@@ -161,28 +173,57 @@ def _main(paths: Paths) -> int:
         return 1
     paths.ensure()
 
-    missing = [k for k, v in (("SPOTIFY_CLIENT_ID", app.spotify_client_id),
-                              ("SPOTIFY_CLIENT_SECRET", os.getenv("SPOTIFY_CLIENT_SECRET"))) if not v]
-    if missing:
-        print(f"Missing settings in .env: {', '.join(missing)}. See README.md.", file=sys.stderr)
+    vault = Vault(paths.vault_fallback)
+    if vault.fallback:
+        print(f"Note: no system password store was found, so your sign-in is kept in {paths.vault_fallback} "
+              "(readable by your account only).", file=sys.stderr)
+    if args.set_discogs_token:
+        return set_discogs_token(vault)
+
+    if not app.spotify_client_id:
+        print("Missing setting: SPOTIFY_CLIENT_ID (in .env, or settings.json in your Music Scout folder). "
+              "See README.md.", file=sys.stderr)
         return 1
-    problems = [x for x in (client_id_problem(app.spotify_client_id), redirect_problem(app.redirect_uri)) if x]
-    for problem in problems:
-        print(f"Note: {problem}", file=sys.stderr)
-    if not settings_file_existed and not problems:
+    if redirect_problem(app.redirect_uri):
+        print(f"Stopped: {redirect_problem(app.redirect_uri)}", file=sys.stderr)
+        return 1
+    if client_id_problem(app.spotify_client_id):
+        print(f"Note: {client_id_problem(app.spotify_client_id)}", file=sys.stderr)
+    elif not settings_file_existed:
         app.save(paths.settings)   # no secrets: the Client ID, redirect address and other plain settings
+    if os.getenv("SPOTIFY_CLIENT_SECRET"):
+        print("Note: SPOTIFY_CLIENT_SECRET in .env is no longer used (sign-in now needs only the Client ID). "
+              "You can delete that line.", file=sys.stderr)
     if app.user_agent:
         os.environ.setdefault("MUSIC_SCOUT_USER_AGENT", app.user_agent)
 
     DATA, cache = paths.data, paths.cache
+    old_sign_in = cache / "spotify_token.json"   # made by older versions; can't be used without the secret
+    tokens = TokenStore(vault, app.spotify_client_id)
+    if args.sign_out:
+        tokens.clear()
+        old_sign_in.unlink(missing_ok=True)
+        print("Signed out of Spotify on this computer. The next run opens your browser to sign in again.")
+        return 0
     spotify = Spotify(
         app.spotify_client_id,
-        os.environ["SPOTIFY_CLIENT_SECRET"],
         app.redirect_uri,
-        str(cache / "spotify_token.json"),
+        tokens,
         search_cache=str(cache / "spotify_searches.json"),
         public=args.public,
     )
+    try:
+        if not spotify.signed_in():
+            if old_sign_in.exists():
+                print("Music Scout now signs in without the client secret, so you need to sign in to Spotify once "
+                      "more.")
+            spotify.sign_in()
+            print("Signed in to Spotify.")
+    except SpotifyError as e:
+        print(f"Stopped: couldn't check your Spotify sign-in ({e}). Check your internet connection and try again.",
+              file=sys.stderr)
+        return 2
+    old_sign_in.unlink(missing_ok=True)
     today = dt.date.today()
 
     legacy = DATA / "history.json"   # older versions kept only this; carried over once
@@ -252,7 +293,7 @@ def _main(paths: Paths) -> int:
     if not isinstance(verdicts, dict):
         verdicts = {}
     library = Library(spotify, cache / "library.json", today, refresh=args.refresh_library)
-    extra = ExtraSources(cache)
+    extra = ExtraSources(cache, os.getenv("DISCOGS_TOKEN") or vault.get(DISCOGS_KEY))
     if extra.notice:
         print(f"Note: {extra.notice}.")
     try:
@@ -294,6 +335,29 @@ def _main(paths: Paths) -> int:
     if playlist_url:
         print(f"Playlist: {playlist_url}")
     return exit_code
+
+
+def set_discogs_token(vault, ask=getpass.getpass) -> int:
+    """Ask for the Discogs token without showing it, and keep it in the password store."""
+    try:
+        token = ask("Discogs token (from discogs.com > Settings > Developers; nothing to remove it): ").strip()
+    except (EOFError, KeyboardInterrupt):
+        print("\nNothing changed.")
+        return 1
+    if not token:
+        vault.delete(DISCOGS_KEY)
+        print("Discogs token removed.")
+    elif not token.isascii() or not token.isprintable() or " " in token or len(token) > 200:
+        print("That doesn't look like a Discogs token (it's one word of letters and numbers). Nothing changed.",
+              file=sys.stderr)
+        return 1
+    else:
+        vault.set(DISCOGS_KEY, token)
+        print("Discogs token saved in the system's password store." if not vault.fallback
+              else "Discogs token saved (readable by your account only).")
+    if os.getenv("DISCOGS_TOKEN"):
+        print("Note: DISCOGS_TOKEN in .env still wins over the saved token. Delete that line to use the saved one.")
+    return 0
 
 
 def explain_no_picks(result) -> tuple[str, int]:

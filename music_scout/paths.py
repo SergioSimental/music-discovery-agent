@@ -10,7 +10,9 @@ Inside it:
     cache/           Spotify sign-in, library copy, cached searches and lookups, AI-check verdicts
     settings.json    Spotify Client ID, redirect address and other settings (no secrets)
 
-The Spotify client secret and the Discogs token still come from .env in the project folder.
+Secrets (the Spotify sign-in and the Discogs token) are not kept here: they go to the system's password
+store (see vault.py). Older versions kept the Spotify sign-in in cache/spotify_token.json; it's removed once
+you've signed in with this version.
 
 MUSIC_SCOUT_HOME overrides the folder, for tests or to keep everything somewhere else.
 
@@ -65,6 +67,11 @@ class Paths:
     @property
     def settings(self) -> Path:
         return self.home / "settings.json"
+
+    @property
+    def vault_fallback(self) -> Path:
+        """Only used when the system has no password store (some Linux setups): owner-only file."""
+        return self.home / "secrets.json"
 
     def ensure(self) -> "Paths":
         for d in (self.home, self.data, self.reports, self.cache):
