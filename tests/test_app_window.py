@@ -546,3 +546,106 @@ def test_the_preview_grows_with_the_text_size(window, qapp):
     window.preview_appearance(replace(window.appearance, size=150), now=True)
     _pump(qapp, 0.05)
     assert tab.preview.sizeHint().height() > small
+
+
+# ---- A5, A6, C2, R2-A1, R2-U1 ---------------------------------------------------------------------------
+
+def _all_palettes():
+    from music_scout.app.theme import PRESETS, Appearance, palette
+    out = []
+    for c in PRESETS.values():
+        for cb in ("off", "red-green", "blue-yellow", "greyscale"):
+            out.append(palette(Appearance(colours=c, colour_blind=cb)))
+    out.append(palette(Appearance(high_contrast=True)))
+    out.append(palette(Appearance(overrides={"border": "#36383C"})))     # a user's own faint border
+    return out
+
+
+def test_fields_and_buttons_have_outlines_you_can_see(window, qapp):    # A5
+    from music_scout.app.theme import contrast
+    for p in _all_palettes():
+        edge = "#FFFFFF" if p.hc else p.edge
+        assert min(contrast(edge, x) for x in (p.surface, p.bg, p.panel2)) >= 3, (p.surface, edge)
+    css = qapp.styleSheet()
+    p = window.palette
+    field_rule = css[css.index("QLineEdit, QSpinBox, QComboBox"):]
+    assert f"border: 1px solid {p.edge}" in field_rule[:field_rule.index("}")]
+    button_rule = css[css.index("QPushButton {"):]
+    assert f"border: 1px solid {p.edge}" in button_rule[:button_rule.index("}")]
+
+
+def test_keyboard_shortcuts(window, qapp, monkeypatch):                  # A6
+    from PySide6.QtGui import QKeySequence
+    sc = window.shortcuts
+    assert sc["run"].key() == QKeySequence("Ctrl+R") and sc["preview"].key() == QKeySequence("Ctrl+P")
+    assert sc["stop"].key() == QKeySequence("Esc")
+    calls = []
+    monkeypatch.setattr(window, "start_run", lambda dry_run: calls.append(dry_run))
+    monkeypatch.setattr(window, "stop_run", lambda: calls.append("stop"))
+    sc["run"].activated.emit()
+    sc["preview"].activated.emit()
+    sc["stop"].activated.emit()                     # nothing running: Esc does nothing
+    assert calls == [False, True]
+    window.worker = object()                        # a run is going: Esc stops it
+    sc["stop"].activated.emit()
+    window.worker = None
+    assert calls[-1] == "stop"
+    for i, key in enumerate(["today", "playlists", "reports", "likes", "appearance", "settings"], 1):
+        assert sc[key].key() == QKeySequence(f"Ctrl+{i}")
+        sc[key].activated.emit()
+        assert window.stack.currentWidget() is window.pages[key]
+        assert f"{i}" in window.nav[key].toolTip()
+    assert "R" in window.pages["today"].run_btn.toolTip() and "Esc" in window.pages["running"].stop_btn.toolTip()
+
+
+def test_windows_title_bar_follows_the_theme(window, qapp, monkeypatch):    # C2
+    from music_scout.app import titlebar
+    seen = []
+    ok = titlebar.apply(42, True, "#2B2D31", "#ECECEC", set_attr=lambda h, a, v: seen.append((h, a, v)) or 0)
+    assert ok and seen == [(42, 20, 1), (42, 35, 0x312D2B), (42, 36, 0xECECEC)]
+    seen.clear()                                    # an older Windows 10: falls back to attribute 19
+    ok = titlebar.apply(7, False, set_attr=lambda h, a, v: seen.append((a, v)) or (0 if a == 19 else 1))
+    assert ok and seen == [(20, 0), (19, 0)]
+    assert titlebar.colorref("#112233") == 0x332211
+    if __import__("sys").platform != "win32":
+        assert titlebar.apply(1, True) is False     # not Windows: nothing happens
+    # the window asks for it whenever the theme changes
+    import music_scout.app.window as W
+    asked = []
+    monkeypatch.setattr(W.sys, "platform", "win32")
+    monkeypatch.setattr(W.titlebar, "apply", lambda hwnd, dark, caption=None, text=None: asked.append((dark, caption)))
+    from music_scout.app.theme import PRESETS, Appearance
+    window.preview_appearance(Appearance(colours=PRESETS["Light"]), now=True)
+    window.preview_appearance(Appearance(), now=True)
+    light, dark = (W.palette(Appearance(colours=PRESETS["Light"])), W.palette(Appearance()))
+    assert asked[-2:] == [(False, light.sidebar), (True, dark.sidebar)]     # the side menu's color
+
+
+def test_preview_outline_shows_on_every_theme():                         # R2-A1
+    from music_scout.app.colours_tab import MARK, MARK_EDGE
+    from music_scout.app.theme import contrast
+    for p in _all_palettes():
+        for under in (p.bg, p.surface, p.highlight, p.panel2, p.sidebar, p.accent):
+            assert max(contrast(MARK, under), contrast(MARK_EDGE, under)) >= 3, under
+
+
+def test_side_menu_labels_fit_or_say_they_are_shortened(window, qapp):   # R2-U1
+    from dataclasses import replace
+    from music_scout.app.window import NAV
+    window.preview_appearance(replace(window.appearance, size=150), now=True)
+    widths = {}
+    for size in (900, 1500):
+        window.resize(size, 760)
+        _pump(qapp, 0.05)
+        widths[size] = window.sidebar.width()
+        for key, full in NAV:
+            b = window.nav[key]
+            assert b.text() == full or (b.text().endswith("…") and full.startswith(b.text()[:-1])), b.text()
+            assert full in b.toolTip() and b.accessibleName() == full
+    assert widths[900] == window.MENU_WIDTH                     # a small window keeps its room for the page
+    assert window.MENU_WIDTH <= widths[1500] <= window.MENU_MAX # a wide one grows to fit, up to a limit
+    fits = all(window.nav[k].text() == t for k, t in NAV)
+    assert fits or widths[1500] == window.MENU_MAX              # shortened only when even the limit is too narrow
+    window.preview_appearance(replace(window.appearance, side="icons"), now=True)
+    _pump(qapp, 0.05)
+    assert window.sidebar.width() == 64

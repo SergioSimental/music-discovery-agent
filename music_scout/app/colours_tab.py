@@ -43,7 +43,8 @@ LOCKED_TIP = {
     "System accent · change in Readability": "Your system accent color is used. Turn it off in Readability to "
                                               "choose your own.",
 }
-MARK = "#FFD24A"   # the outline and number badges in the preview: a yellow that shows on every preset
+MARK = "#FFD24A"        # the outline and number badges in the preview
+MARK_EDGE = "#1A1A1A"   # drawn under the yellow, so the outline shows on light themes too
 
 
 class Swatch(QPushButton):
@@ -358,10 +359,13 @@ class ColourPreview(QWidget):
         self._areas = areas
 
         if self.selected and areas.get(self.selected):
-            g.setPen(QPen(QColor(MARK), 2, Qt.PenStyle.DashLine))
+            # Yellow dashes over a solid dark line: the yellow shows on dark colors, the dark line on light
+            # ones, so the outline is clear whatever the theme (R2-A1).
             g.setBrush(Qt.BrushStyle.NoBrush)
-            for r in areas[self.selected]:
-                g.drawRoundedRect(r.adjusted(-3, -3, 3, 3), 5, 5)
+            for pen in (QPen(QColor(MARK_EDGE), 4), QPen(QColor(MARK), 2, Qt.PenStyle.DashLine)):
+                g.setPen(pen)
+                for r in areas[self.selected]:
+                    g.drawRoundedRect(r.adjusted(-3, -3, 3, 3), 5, 5)
             if not self.numbers:   # with numbers on, the outline is enough: a name tag would cover one
                 self._tag(g, areas[self.selected][0], NAMES[self.selected], bold)
         if self.numbers:

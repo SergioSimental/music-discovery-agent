@@ -173,6 +173,7 @@ class Palette:
     disliked: str
     danger: str
     hc: bool
+    edge: str = ""   # outline of fields and buttons: 3:1 or more against what's around them (A5)
 
 
 def palette(a: Appearance, system_dark: bool | None = None, system_accent: str | None = None) -> Palette:
@@ -205,9 +206,24 @@ def palette(a: Appearance, system_dark: bool | None = None, system_accent: str |
     }
     o = {} if a.high_contrast else a.overrides
     v = {k: o.get(k, auto[k]) for k in ADVANCED}
-    return Palette(bg=c.bg, surface=c.surface, text=c.text, accent=c.accent, button_text=c.button_text,
+    edge = control_edge(c.surface, c.bg, v["panel2"], c.text, v["border"])
+    return Palette(edge=edge, bg=c.bg, surface=c.surface, text=c.text, accent=c.accent, button_text=c.button_text,
                    text2=mix(c.text, c.surface, 0.12), danger="#FF9A9A" if dark else "#A4262C", hc=a.high_contrast,
                    **v)
+
+
+def control_edge(surface: str, bg: str, panel2: str, text: str, border: str) -> str:
+    """The outline of a control (text box, number box, dropdown, button): at least 3:1 against every color it
+    can sit on or hold, so you can see where to click or type. The usual border if it already is; otherwise
+    the panel color moved toward the text color just far enough."""
+    around = (surface, bg, panel2)
+    if min(contrast(border, x) for x in around) >= 3:
+        return border
+    for step in range(18, 101, 2):
+        e = mix(surface, text, step / 100)
+        if min(contrast(e, x) for x in around) >= 3:
+            return e
+    return text
 
 
 def contrast_checks(p: Palette) -> list[tuple[str, float]]:
@@ -278,6 +294,7 @@ def stylesheet(a: Appearance, p: Palette, arrows: dict[str, str] | None = None) 
     r = a.radius
     pt = round(10 * a.size / 100, 1)        # Qt point sizes; 10pt is the normal body text
     hc_border = "2px solid #FFFFFF" if p.hc else f"1px solid {p.border}"
+    control = "2px solid #FFFFFF" if p.hc else f"1px solid {p.edge or p.border}"   # fields and buttons (A5)
     body = _font(a.font, "Segoe UI")
     head = _font(a.heading_font, "Segoe UI")
     mono = _font(a.mono_font, "Consolas")
@@ -318,7 +335,7 @@ QLabel#ok {{ color: {p.liked}; font-weight: 600; }}
 QLabel#bad {{ color: {p.danger}; font-weight: 600; }}
 QLabel#mono, QPlainTextEdit#log {{ font-family: {mono}; font-size: {pt * 0.9:.1f}pt; }}
 QLabel a, QTextBrowser a {{ color: {p.link}; }}
-QPushButton {{ background: {p.surface}; color: {p.text}; border: {hc_border}; border-radius: {r}px; padding: 7px 14px;
+QPushButton {{ background: {p.surface}; color: {p.text}; border: {control}; border-radius: {r}px; padding: 7px 14px;
   min-height: 22px; }}
 QPushButton:hover {{ background: {p.panel2}; }}
 QPushButton:disabled {{ color: {p.muted}; border-color: {p.panel2}; }}
@@ -337,7 +354,7 @@ QPushButton#segment:checked {{ background: {p.highlight}; border: 1px solid {p.a
 QPushButton#chipLiked {{ color: {p.liked}; font-weight: 600; }}
 QPushButton#chipNot {{ color: {p.disliked}; font-weight: 600; }}
 QLineEdit, QSpinBox, QComboBox, QFontComboBox, QPlainTextEdit, QTextBrowser {{ background: {p.bg}; color: {p.text};
-  border: {hc_border}; border-radius: {max(r - 2, 0)}px; padding: 5px 8px; selection-background-color: {p.accent};
+  border: {control}; border-radius: {max(r - 2, 0)}px; padding: 5px 8px; selection-background-color: {p.accent};
   selection-color: {p.button_text}; }}
 QComboBox QAbstractItemView {{ background: {p.surface}; color: {p.text}; selection-background-color: {p.highlight}; }}
 QPlainTextEdit#log {{ background: {mix(p.bg, "#000000", 0.3)}; }}

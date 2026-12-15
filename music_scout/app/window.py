@@ -1,12 +1,13 @@
 """The main window: the side menu, the pages, and starting or stopping a run on a background thread."""
 from __future__ import annotations
 
+import sys
 import tempfile
 from dataclasses import replace
 from pathlib import Path
 
 from PySide6.QtCore import QEvent, QObject, QTimer, Qt
-from PySide6.QtGui import QColor, QGuiApplication, QPalette
+from PySide6.QtGui import QColor, QGuiApplication, QKeySequence, QPalette, QShortcut
 from PySide6.QtWidgets import (QApplication, QFrame, QHBoxLayout, QLabel, QMainWindow, QMessageBox, QPushButton,
                                QStackedWidget, QVBoxLayout, QWidget)
 
@@ -15,7 +16,8 @@ from .appearance_page import AppearancePage
 from .job import AppContext, run_job, setup_problem, sign_in_job
 from .pages import LikesPage, PlaylistsPage, ReportsPage, RunPage, SettingsPage, TodayPage
 from .qtbits import ICON_SIZE, Worker, font_installed, font_ok, icon, label
-from .theme import Appearance, arrow_svg, palette, stylesheet
+from . import titlebar
+from .theme import Appearance, arrow_svg, is_dark, palette, stylesheet
 
 _ARROW_DIR: Path | None = None
 
@@ -61,6 +63,11 @@ def qt_palette(p, base: QPalette) -> QPalette:
     pal.setColor(QPalette.ColorGroup.Disabled, R.ButtonText, QColor(p.muted))
     pal.setColor(QPalette.ColorGroup.Disabled, R.WindowText, QColor(p.muted))
     return pal
+
+
+def keys(seq: str) -> str:
+    """A shortcut as this system writes it ("Ctrl+R" on Windows, "⌘R" on a Mac)."""
+    return QKeySequence(seq).toString(QKeySequence.SequenceFormat.NativeText)
 
 
 NAV = [("today", "Today"), ("playlists", "Past playlists"), ("reports", "Reports"), ("likes", "Likes and dislikes"),
@@ -163,6 +170,8 @@ class MainWindow(QMainWindow):
         for p in self.pages.values():
             self.stack.addWidget(p)
 
+        self._add_shortcuts()
+
         self._restyle_timer = QTimer(self)
         self._restyle_timer.setSingleShot(True)
         self._restyle_timer.setInterval(120)
@@ -220,15 +229,87 @@ class MainWindow(QMainWindow):
         else:
             self.root.addWidget(self.sidebar)
             self.root.addWidget(self.stack, 1)
+        self._theme_title_bar()
         icons_only = a.side == "icons"
-        self.sidebar.setFixedWidth(64 if icons_only else 220)
         self.app_name.setVisible(not icons_only)
         self.signed_box.setVisible(not icons_only)
         for key, text in NAV:
             b = self.nav[key]
             b.setText("" if icons_only else text)
-            b.setToolTip(text if icons_only else "")
+            b.setToolTip(f"{text} ({keys(f'Ctrl+{NAV.index((key, text)) + 1}')})")
             b.setIcon(icon(key, self.palette.accent if b.isChecked() else self.palette.muted))
+        self._fit_menu()
+        QTimer.singleShot(0, self._fit_menu)   # again once the new text size has reached the buttons
+
+    MENU_WIDTH, MENU_MAX, WIDE_WINDOW = 220, 300, 1100
+
+    def _fit_menu(self) -> None:
+        """The side menu fits its longest label (R2-U1). In a wide window it grows up to MENU_MAX; in a smaller
+        one it stays at MENU_WIDTH so the page keeps its room, and a label that doesn't fit ends in "…"
+        (the full name is in its tooltip and is what a screen reader says)."""
+        if self.appearance.side == "icons":
+            self.sidebar.setFixedWidth(64)
+            return
+        margins = self.sidebar.layout().contentsMargins()
+        side_pad = margins.left() + margins.right()
+        need, chrome = 0, {}
+        for key, text in NAV:
+            b = self.nav[key]
+            b.ensurePolished()
+            fm = b.fontMetrics()
+            chrome[key] = b.sizeHint().width() - fm.horizontalAdvance(b.text())   # icon, padding, border
+            need = max(need, chrome[key] + fm.horizontalAdvance(text) + side_pad + 4)   # + rounding slack
+        width = min(max(need, self.MENU_WIDTH), self.MENU_MAX) if self.width() >= self.WIDE_WINDOW else self.MENU_WIDTH
+        self.sidebar.setFixedWidth(width)
+        for key, text in NAV:
+            b = self.nav[key]
+            room = width - side_pad - chrome[key] - 2
+            b.setText(b.fontMetrics().elidedText(text, Qt.TextElideMode.ElideRight, max(room, 10)))
+
+    def resizeEvent(self, e) -> None:
+        super().resizeEvent(e)
+        self._fit_menu()
+
+    # ---- the Windows title bar (C2) -----------------------------------------------------------------------
+    def _theme_title_bar(self) -> None:
+        if sys.platform == "win32" and self.isVisible():
+            p = self.palette
+            # the side menu's color, so the bar and the menu read as one strip down the window's edge
+            titlebar.apply(int(self.winId()), is_dark(p.sidebar), caption=p.sidebar, text=p.text)
+
+    def showEvent(self, e) -> None:
+        super().showEvent(e)
+        self._theme_title_bar()   # the window's native handle exists from here on
+
+    # ---- keyboard shortcuts (A6) ---------------------------------------------------------------------------
+    SHORTCUTS = {"run": "Ctrl+R", "preview": "Ctrl+P", "stop": "Esc"}
+
+    def _add_shortcuts(self) -> None:
+        """Ctrl+R Run now, Ctrl+P Preview, Esc stops a run, Ctrl+1 to Ctrl+6 open the pages in menu order.
+        On a Mac, Qt turns Ctrl into Cmd. Each shows in its button's tooltip."""
+        self.shortcuts: dict[str, QShortcut] = {}
+
+        def add(name: str, seq: str, slot) -> None:
+            sc = QShortcut(QKeySequence(seq), self)
+            sc.setContext(Qt.ShortcutContext.WindowShortcut)
+            sc.activated.connect(slot)
+            self.shortcuts[name] = sc
+
+        add("run", self.SHORTCUTS["run"], lambda: self.start_run(dry_run=False))
+        add("preview", self.SHORTCUTS["preview"], lambda: self.start_run(dry_run=True))
+        add("stop", self.SHORTCUTS["stop"], self._esc)
+        for i, (key, _) in enumerate(NAV, 1):
+            add(key, f"Ctrl+{i}", lambda k=key: self.go(k))
+        today, running = self.pages["today"], self.pages["running"]
+        today.run_btn.setToolTip(f"Make today's playlist ({keys('Ctrl+R')})")
+        today.preview_btn.setToolTip("Find and check artists and write a report, without making a playlist "
+                                     f"({keys('Ctrl+P')})")
+        running.stop_btn.setToolTip(f"Stop after the current artist ({keys('Esc')})")
+
+    def _esc(self) -> None:
+        """Esc stops a run; at any other time it does nothing (so it never closes or clears anything)."""
+        if self.running:
+            self.stop_run()
 
     # ---- navigation ------------------------------------------------------------------------------------
     def _nav_clicked(self, key: str) -> None:
