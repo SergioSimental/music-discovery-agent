@@ -110,6 +110,13 @@ class TodayPage(Page):
         self.run_btn = button("Run now", "primary", slot=lambda: win.start_run(dry_run=False))
         for b in (self.open_playlist, self.preview_btn, self.run_btn):
             self.add_action(b)
+        self.test_playlist = None   # Test mode: asked on every run, unticked again after each one
+        if win.ctx.test:
+            box, self.test_playlist = check_with_note(
+                "Make a real Spotify playlist when I press Run now",
+                "Test mode: the playlist will be private and named \u201c[TEST] Scout: \u2026\u201d. When this is "
+                "unticked, Run now writes only the report. The box clears after every run.")
+            self.body.addWidget(box)
 
         c1, self.c1v, self.c1s = card("Last playlist", "–")
         c2, self.c2v, self.c2s = card("Where today's picks came from", "–")
@@ -845,9 +852,12 @@ class SettingsPage(Page):
         sl.addWidget(self.problem)
         self.env_note = label("", "small")
         sl.addWidget(self.env_note)
+        self.setup_btn = button("Run setup again", slot=win.open_setup,
+                                tip="The step-by-step setup: Spotify app, Client ID, sign-in, Discogs and schedule")
         self.sign_in_btn = button("Sign in again", slot=win.sign_in_again)
         self.sign_out_btn = button("Sign out", "danger", self._sign_out)
         sl.addWidget(button_row(self.sign_in_btn, self.sign_out_btn))
+        sl.addWidget(self.setup_btn, 0, Qt.AlignmentFlag.AlignLeft)
         left.addWidget(sp)
 
         dc, dl = frame("panel", spacing=8)
@@ -931,6 +941,18 @@ class SettingsPage(Page):
         b.addStretch(1)
         dtl.addLayout(b)
         right.addWidget(dt_)
+        self.test_reset_btn = self.test_copy_btn = None
+        if win.ctx.test:
+            tm, tml = frame("panel", spacing=8)
+            tml.addWidget(label("Test mode", "h2"))
+            tml.addWidget(label("Test mode has its own data and Spotify sign-in. Nothing here changes your real "
+                                "(Live) Music Scout. Both buttons restart Music Scout (Test).", "small"))
+            self.test_copy_btn = button("Copy my Live data into Test\u2026", slot=win.copy_live_into_test,
+                                        tip="Test with your real history: Live is only read, never changed")
+            self.test_reset_btn = button("Reset test\u2026", "danger", win.reset_test,
+                                         tip="Delete Test mode's data and sign-in and start again from setup")
+            tml.addWidget(button_row(self.test_copy_btn, self.test_reset_btn))
+            right.addWidget(tm)
         right.addStretch(1)
 
         cols.addLayout(left, 1)
@@ -963,6 +985,9 @@ class SettingsPage(Page):
         self.sp_state.style().polish(self.sp_state)
         self.sign_out_btn.setEnabled(signed and not self.win.running)
         self.sign_in_btn.setEnabled(not self.win.running)
+        for b in (self.test_copy_btn, self.test_reset_btn):
+            if b is not None:
+                b.setEnabled(not self.win.running)
         dc = ctx.discogs_connected()
         self.dc_state.setText("Connected" if dc else "Not connected")
         self.dc_state.setObjectName("ok" if dc else "muted")
@@ -989,8 +1014,9 @@ class SettingsPage(Page):
 
     def _check(self) -> None:
         cid = self.client_id.text().strip()
-        p = (client_id_problem(cid) if cid else "No Spotify Client ID yet: runs can't start without one.") \
-            or redirect_problem(self.redirect.text().strip())
+        from_env = "spotify_client_id" in self.ctx.env_overrides   # runs use .env's Client ID (R2-F1)
+        missing = None if from_env else "No Spotify Client ID yet: runs can't start without one."
+        p = (client_id_problem(cid) if cid else missing) or redirect_problem(self.redirect.text().strip())
         self.problem.setText(p or "")
         self.problem.setVisible(bool(p))
 

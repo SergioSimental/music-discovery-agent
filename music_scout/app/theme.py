@@ -319,6 +319,19 @@ QLabel#h2 {{ font-family: {head}; font-size: {pt * 1.2:.1f}pt; font-weight: 600;
 QLabel#muted, QLabel#small {{ color: {p.muted}; }}
 QLabel#small {{ font-size: {pt * 0.9:.1f}pt; }}
 QLabel#big {{ font-size: {pt * 1.35:.1f}pt; font-weight: 600; }}
+QFrame#okBox {{ background: {p.highlight}; border: none; border-radius: {r + 2}px; }}
+QFrame#errorBox {{ background: {p.surface}; border: 2px solid {p.disliked}; border-radius: {r + 2}px; }}
+QFrame#wizFoot {{ background: {p.bg}; border-top: 1px solid {p.border}; }}
+QFrame#wizStep {{ background: transparent; border: 2px solid transparent; border-radius: {r}px; }}
+QFrame#wizStep[state="current"] {{ background: {p.highlight}; }}
+QFrame#wizStep[kbfocus="true"] {{ border: 2px solid {focus}; }}
+QFrame#wizStep[state="locked"] QLabel#wizStepTitle {{ color: {p.muted}; }}
+QLabel#wizStepTitle {{ font-weight: 600; }}
+QLabel#wizDot {{ border: 2px solid {p.edge or p.border}; border-radius: 13px; color: {p.text}; font-weight: 600; }}
+QLabel#wizDot[state="done"] {{ background: {p.liked}; border-color: {p.liked}; color: {p.bg}; }}
+QLabel#wizDot[state="current"] {{ border-color: {p.text}; }}
+QLabel#warnMark {{ color: {p.danger}; font-weight: 700; font-size: {pt * 1.2:.1f}pt; }}
+QLabel#testStrip {{ background: #FFD24A; color: #1A1A1A; font-weight: 700; padding: 5px 12px; }}
 QFrame#colourRow {{ background: transparent; border: 2px solid transparent; border-radius: {r}px; }}
 QFrame#colourRow:hover {{ background: {p.panel2}; }}
 QFrame#colourRow[selected="true"] {{ background: {p.highlight}; }}
@@ -342,7 +355,7 @@ QPushButton:disabled {{ color: {p.muted}; border-color: {p.panel2}; }}
 QPushButton#primary {{ background: {p.accent}; color: {p.button_text}; border: {"2px solid #FFFFFF" if p.hc else "none"};
   font-weight: 600; }}
 QPushButton#primary:hover {{ background: {mix(p.accent, p.text, 0.12)}; }}
-QPushButton#primary:disabled {{ background: {p.panel2}; color: {p.muted}; }}
+QPushButton#primary:disabled {{ background: {p.panel2}; color: {p.muted}; border: 1px solid {p.border}; }}
 QPushButton#danger {{ color: {p.danger}; }}
 QPushButton#danger:disabled {{ color: {p.muted}; }}
 QPushButton#mini, QPushButton#chipLiked, QPushButton#chipNot {{ padding: 2px 9px; min-height: 0; min-width: 0; }}

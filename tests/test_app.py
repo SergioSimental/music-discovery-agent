@@ -134,7 +134,7 @@ def _cli_run(monkeypatch, paths, *argv):
     api = ApiSpotify()
     monkeypatch.setattr(scout, "Spotify", lambda *a, **k: api)
     monkeypatch.setattr(scout, "build_services", services)
-    monkeypatch.setattr(scout, "Vault", lambda *_: MemoryVault())
+    monkeypatch.setattr(scout, "Vault", lambda *a, **k: MemoryVault())
     monkeypatch.setattr(scout, "tracked_private_files", lambda *a, **k: [])
     monkeypatch.setattr(scout, "migrate_from_project", lambda *a, **k: "nothing")
     return scout._main(paths), api

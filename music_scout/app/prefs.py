@@ -11,6 +11,7 @@ from ..runner import RunOptions
 from .theme import Appearance
 
 MAX_THEMES = 50
+SCHEDULE_DAYS = (0, 1, 3, 7)   # the choices the setup wizard and Settings offer
 
 # Run options the app lets you change, with their allowed range.
 RUN_LIMITS = {"artists": (5, 50), "tracks_per_artist": (1, 5), "seeds": (5, 50), "repeat_after_days": (30, 720),
@@ -23,6 +24,9 @@ class AppPrefs:
     appearance: Appearance = field(default_factory=Appearance)
     themes: list[tuple[str, Appearance]] = field(default_factory=list)
     window: tuple[int, int] = (1280, 820)
+    schedule_days: int = 0          # 0: only when you press Run; else a new playlist every N days (phase 4 runs it)
+    start_at_login: bool = False
+    setup_done: bool = False        # the setup wizard was finished (or the app was set up before it existed)
 
     @classmethod
     def load(cls, path: Path) -> "AppPrefs":
@@ -50,6 +54,12 @@ class AppPrefs:
             for t in themes[:MAX_THEMES]:
                 if isinstance(t, dict) and isinstance(t.get("name"), str) and t["name"].strip():
                     p.themes.append((t["name"].strip()[:60], Appearance.from_dict(t.get("appearance"))))
+        d = raw.get("schedule_days")
+        if isinstance(d, int) and not isinstance(d, bool) and d in SCHEDULE_DAYS:
+            p.schedule_days = d
+        for k in ("start_at_login", "setup_done"):
+            if isinstance(raw.get(k), bool):
+                setattr(p, k, raw[k])
         w = raw.get("window")
         if (isinstance(w, list) and len(w) == 2 and all(isinstance(x, int) and not isinstance(x, bool) for x in w)):
             p.window = (min(5000, max(800, w[0])), min(4000, max(560, w[1])))
@@ -64,5 +74,8 @@ class AppPrefs:
             "appearance": self.appearance.to_dict(),
             "themes": [{"name": n, "appearance": a.to_dict()} for n, a in self.themes[:MAX_THEMES]],
             "window": list(self.window),
+            "schedule_days": self.schedule_days,
+            "start_at_login": self.start_at_login,
+            "setup_done": self.setup_done,
         }
         safeio.write_json(Path(path), data, indent=1, sort_keys=True)

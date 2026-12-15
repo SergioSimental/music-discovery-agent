@@ -32,8 +32,9 @@ def _keyring():
 
 
 class Vault:
-    def __init__(self, fallback_file: Path, backend="auto"):
+    def __init__(self, fallback_file: Path, backend="auto", service: str = SERVICE):
         self.fallback_file = Path(fallback_file)
+        self.service = service
         self._kr = _keyring() if backend == "auto" else backend
         self.fallback = self._kr is None
 
@@ -48,7 +49,7 @@ class Vault:
     def get(self, name: str) -> str | None:
         if self._kr is not None:
             try:
-                return self._kr.get_password(SERVICE, name)
+                return self._kr.get_password(self.service, name)
             except Exception:  # noqa: BLE001
                 self._use_file()
         value = self._file().get(name)
@@ -57,7 +58,7 @@ class Vault:
     def set(self, name: str, value: str) -> None:
         if self._kr is not None:
             try:
-                self._kr.set_password(SERVICE, name, value)
+                self._kr.set_password(self.service, name, value)
                 return
             except Exception:  # noqa: BLE001
                 self._use_file()
@@ -69,7 +70,7 @@ class Vault:
     def delete(self, name: str) -> None:
         if self._kr is not None:
             try:
-                self._kr.delete_password(SERVICE, name)
+                self._kr.delete_password(self.service, name)
             except Exception:  # noqa: BLE001 - not there is fine
                 pass
         data = self._file()
@@ -83,6 +84,7 @@ class MemoryVault(Vault):
 
     def __init__(self):
         self.fallback_file, self._kr, self.fallback, self._data = Path("."), None, False, {}
+        self.service = SERVICE
 
     def get(self, name):
         return self._data.get(name)

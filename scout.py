@@ -6,6 +6,7 @@ plus a report explaining each pick.
     python scout.py --dry-run         # see what it would pick, no playlist created
     python scout.py                   # create the playlist
     python scout.py --log-plays       # 1 Spotify request: note which Scout artists you played (run daily)
+    python scout.py --test            # Test mode: separate data and sign-in; asks before making a playlist
 """
 from __future__ import annotations
 
@@ -20,7 +21,7 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 from music_scout.auth import SignInError, TokenStore
-from music_scout import safeio
+from music_scout import safeio, testmode
 from music_scout.feedback import LogUnreadable
 from music_scout.paths import MoveFailed, Paths, default_home, migrate_from_project
 from music_scout.runner import (DISCOGS_KEY, FEEDBACK_TEMPLATE, KNOWN_TEMPLATE, ExtraSources, RunBusy,  # noqa: F401
@@ -70,12 +71,17 @@ def protect_private_files(root: Path = ROOT) -> None:
                 safeio.make_private(f)
 
 
-def main() -> int:
+def main(argv=None) -> int:
+    argv = sys.argv[1:] if argv is None else list(argv)
     protect_private_files()
-    load_dotenv(ROOT / ".env")   # first: it may set MUSIC_SCOUT_HOME
-    paths = Paths(default_home())
+    if testmode.wants_test(argv):
+        paths, _live = testmode.start(ROOT)   # .env isn't loaded: Test mode starts from nothing
+        print(f"TEST MODE: using {paths.home}. Your real (Live) data and sign-in aren't touched.", file=sys.stderr)
+    else:
+        load_dotenv(ROOT / ".env")   # first: it may set MUSIC_SCOUT_HOME
+        paths = Paths(default_home())
     try:
-        return _main(paths)
+        return _main(paths, argv)
     except SignInError as e:
         print(f"\nStopped: {e}", file=sys.stderr)
         return 1
@@ -84,7 +90,7 @@ def main() -> int:
         paths.protect()           # the Spotify sign-in file is created during the run
 
 
-def _main(paths: Paths) -> int:
+def _main(paths: Paths, argv=None) -> int:
     settings_file_existed = paths.settings.exists()
     app = AppSettings.load(paths.settings).with_env(os.environ)
     git_warning = private_files_warning(tracked_private_files())
@@ -119,13 +125,21 @@ def _main(paths: Paths) -> int:
                         "enter nothing to remove it")
     p.add_argument("--where", action="store_true",
                    help="show the folder where Music Scout keeps your data, reports and settings, then exit")
-    args = p.parse_args()
+    p.add_argument("--test", action="store_true",
+                   help="Test mode: a separate folder and Spotify sign-in, .env ignored, nothing shared with your "
+                        "real setup. Asks before making a playlist, which is private and named [TEST]")
+    p.add_argument("--playlist", action="store_true",
+                   help="with --test: make the [TEST] playlist without asking")
+    args = p.parse_args(argv)
 
     if args.where:
         print(paths.home)
         return 0
+    if args.playlist and not paths.test:
+        print("Note: --playlist only matters with --test; a normal run always makes the playlist.", file=sys.stderr)
     try:
-        migrate_from_project(ROOT, paths)
+        if not paths.test:   # Test mode never takes over the project folder's old data
+            migrate_from_project(ROOT, paths)
     except MoveFailed as e:
         print(f"Stopped: couldn't move your data to {paths.home} ({e}). Nothing was changed; your data is still "
               f"in {ROOT}. Check there's free space and that the folder can be written, then run again.",
@@ -133,13 +147,17 @@ def _main(paths: Paths) -> int:
         return 1
     paths.ensure()
 
-    vault = Vault(paths.vault_fallback)
+    vault = Vault(paths.vault_fallback, service=paths.vault_service)
     if vault.fallback:
         print(f"Note: no system password store was found, so your sign-in is kept in {paths.vault_fallback} "
               "(readable by your account only).", file=sys.stderr)
     if args.set_discogs_token:
         return set_discogs_token(vault)
 
+    if not app.spotify_client_id and paths.test:
+        print("Test mode has no Spotify Client ID yet. Set it up in the app with  python -m music_scout.app --test\n"
+              "(the setup wizard opens), or use Settings > Copy my Live data into Test there.", file=sys.stderr)
+        return 1
     if not app.spotify_client_id:
         print("Missing setting: SPOTIFY_CLIENT_ID (in .env, or settings.json in your Music Scout folder). "
               "See README.md.", file=sys.stderr)
@@ -177,6 +195,9 @@ def _main(paths: Paths) -> int:
         print(f"Stopped: couldn't check your Spotify sign-in ({e}). Check your internet connection and try again.",
               file=sys.stderr)
         return 2
+    dry_run = args.dry_run
+    if paths.test and not dry_run and not args.log_plays:
+        dry_run = not want_test_playlist(args.playlist)
     today = dt.date.today()
     try:
         with run_lock(paths):
@@ -187,7 +208,7 @@ def _main(paths: Paths) -> int:
                 artists=args.artists, tracks_per_artist=args.tracks_per_artist, seeds=args.seeds,
                 max_listeners=args.max_listeners, include_unverified=args.include_unverified,
                 repeat_after_days=args.repeat_after_days, balance=args.balance, lastfm_user=args.lastfm_user,
-                public=args.public, dry_run=args.dry_run, refresh_library=args.refresh_library,
+                public=args.public, dry_run=dry_run, refresh_library=args.refresh_library, test=paths.test,
             )
             outcome = execute(paths, opts, spotify, services, today=today,
                               notices=(git_warning,) if git_warning else ())
@@ -195,6 +216,27 @@ def _main(paths: Paths) -> int:
         print(f"Stopped: {e}.", file=sys.stderr)
         return 1
     return outcome.code
+
+
+def want_test_playlist(given: bool, ask=input, interactive=None) -> bool:
+    """Test mode asks every time before making a real playlist on your account. Without a terminal to ask
+    in (a scheduled run, say), it doesn't make one unless --playlist says so."""
+    if given:
+        return True
+    if interactive is None:
+        interactive = sys.stdin is not None and sys.stdin.isatty()
+    if not interactive:
+        print("Test mode: no playlist this time, just the report (add --playlist to make one).", file=sys.stderr)
+        return False
+    try:
+        answer = ask("Test mode: make a real playlist on your Spotify account? It'll be private and named "
+                     "\"[TEST] Scout: ...\". [y/N] ")
+    except (EOFError, KeyboardInterrupt):
+        answer = ""
+    yes = answer.strip().lower() in ("y", "yes")
+    if not yes:
+        print("No playlist this time, just the report.", file=sys.stderr)
+    return yes
 
 
 def log_plays(paths: Paths, spotify, today: dt.date) -> int:

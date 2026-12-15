@@ -11,11 +11,12 @@ from PySide6.QtGui import QColor, QGuiApplication, QKeySequence, QPalette, QShor
 from PySide6.QtWidgets import (QApplication, QFrame, QHBoxLayout, QLabel, QMainWindow, QMessageBox, QPushButton,
                                QStackedWidget, QVBoxLayout, QWidget)
 
+from .. import testmode
 from ..runner import RunOutcome
 from .appearance_page import AppearancePage
 from .job import AppContext, run_job, setup_problem, sign_in_job
 from .pages import LikesPage, PlaylistsPage, ReportsPage, RunPage, SettingsPage, TodayPage
-from .qtbits import ICON_SIZE, Worker, font_installed, font_ok, icon, label
+from .qtbits import ICON_SIZE, Worker, body_for_mode, font_installed, font_ok, icon, label
 from . import titlebar
 from .theme import Appearance, arrow_svg, is_dark, palette, stylesheet
 
@@ -37,6 +38,43 @@ def arrow_files(on: str, off: str, tick: str | None = None, tick_off: str | None
             f.write_text(arrow_svg(direction, colour), encoding="utf-8")
         out[key] = str(f)
     return out
+
+def system_dark() -> bool | None:
+    """Whether the system is set to dark (None if it doesn't say)."""
+    app = QGuiApplication.instance()
+    scheme = app.styleHints().colorScheme() if app else Qt.ColorScheme.Unknown
+    return {Qt.ColorScheme.Dark: True, Qt.ColorScheme.Light: False}.get(scheme)
+
+
+def system_accent() -> str | None:
+    """The system's accent color, read once before our own palette replaces it."""
+    app = QGuiApplication.instance()
+    if app is None:
+        return None
+    if app.property("ms_system_accent") is None:
+        app.setProperty("ms_system_accent", app.palette().color(QPalette.ColorRole.Accent).name())
+    return app.property("ms_system_accent")
+
+
+def look_for(a: Appearance):
+    """The palette for this appearance on this system: fonts that can't scale swapped out, system dark mode and
+    accent applied. Used by the main window and the setup wizard alike."""
+    return palette(safe_fonts(a), system_dark(), system_accent())
+
+
+def style_app(a: Appearance, p) -> None:
+    """Apply a look to every window of the app: the Fusion style, the stylesheet and Qt's own palette."""
+    use_fusion_style()
+    app = QApplication.instance()
+    if app is None:
+        return
+    try:
+        arrows = arrow_files(p.text2, p.muted, p.button_text, p.muted)
+    except OSError:
+        arrows = None   # no temp folder: Qt's own arrows are used instead
+    app.setStyleSheet(stylesheet(safe_fonts(a), p, arrows))
+    app.setPalette(qt_palette(p, app.palette()))
+
 
 def safe_fonts(a: Appearance) -> Appearance:
     """A font that's installed but can't be sized properly (Roman, a bitmap font...) is swapped for the
@@ -107,13 +145,10 @@ class MainWindow(QMainWindow):
     def __init__(self, ctx: AppContext, startup_notes: list[str] | None = None):
         super().__init__()
         app = QGuiApplication.instance()
-        if app is not None and app.property("ms_system_accent") is None:
-            # read once, before the style or our own palette replace it
-            app.setProperty("ms_system_accent", app.palette().color(QPalette.ColorRole.Accent).name())
-        self._system_accent = app.property("ms_system_accent") if app is not None else None
+        self._system_accent = system_accent()   # read once, before the style or our own palette replace it
         use_fusion_style()
         self.ctx = ctx
-        self.setWindowTitle("Music Scout")
+        self.setWindowTitle("Music Scout (Test)" if ctx.test else "Music Scout")
         self.resize(*ctx.prefs.window)
         self.setMinimumSize(900, 600)
         self.worker: Worker | None = None
@@ -125,7 +160,7 @@ class MainWindow(QMainWindow):
 
         central = QWidget()
         self.setCentralWidget(central)
-        self.root = QHBoxLayout(central)
+        self.root = QHBoxLayout(body_for_mode(central, ctx.test))
         self.root.setContentsMargins(0, 0, 0, 0)
         self.root.setSpacing(0)
 
@@ -187,9 +222,7 @@ class MainWindow(QMainWindow):
 
     # ---- look --------------------------------------------------------------------------------------------
     def _system_dark(self) -> bool | None:
-        app = QGuiApplication.instance()
-        scheme = app.styleHints().colorScheme() if app else Qt.ColorScheme.Unknown
-        return {Qt.ColorScheme.Dark: True, Qt.ColorScheme.Light: False}.get(scheme)
+        return system_dark()
 
     def preview_appearance(self, a: Appearance, now: bool = False) -> None:
         """Apply a look to the whole window (Appearance's Save keeps it). Restyling every widget takes a moment,
@@ -205,15 +238,7 @@ class MainWindow(QMainWindow):
 
     def _restyle(self) -> None:
         a = self.appearance
-        app = QGuiApplication.instance()
-        if app is not None:
-            try:
-                arrows = arrow_files(self.palette.text2, self.palette.muted, self.palette.button_text,
-                                     self.palette.muted)
-            except OSError:
-                arrows = None   # no temp folder: Qt's own arrows are used instead
-            app.setStyleSheet(stylesheet(a, self.palette, arrows))
-            app.setPalette(qt_palette(self.palette, app.palette()))
+        style_app(a, self.palette)
         current = self.stack.currentWidget()
         if hasattr(current, "apply_reflow"):
             QTimer.singleShot(0, current.apply_reflow)   # a new text size can change what fits
@@ -359,7 +384,7 @@ class MainWindow(QMainWindow):
     def change_failed(self, what: str) -> None:
         QMessageBox.warning(self, "Not changed",
                             f"Couldn't change {what}. Another program may have it open for a moment, such as "
-                            f"antivirus or a sync tool like OneDrive. Nothing else was changed: try again in a "
+                            f"antivirus or a sync tool like OneDrive. Nothing else was changed. Try again in a "
                             f"moment.")
 
     def refresh_status(self) -> None:
@@ -395,6 +420,10 @@ class MainWindow(QMainWindow):
                 self.go("settings")
             return
         from dataclasses import replace
+        ask = self.pages["today"].test_playlist
+        if ask is not None and not dry_run:   # Test mode: a real playlist only when ticked, and only this once
+            dry_run = not ask.isChecked()
+            ask.setChecked(False)
         opts = replace(self.ctx.prefs.run, dry_run=dry_run)
         self._run_dry = dry_run
         w = Worker(lambda **kw: run_job(self.ctx, opts, **kw))
@@ -431,6 +460,25 @@ class MainWindow(QMainWindow):
             box.exec()
         if getattr(self, "_quit_after_run", False):
             self.close()
+
+    def open_setup(self) -> None:
+        """Settings › Run setup again: the setup wizard over this window; when it closes, everything refreshes."""
+        if self.running:
+            QMessageBox.information(self, "Music Scout", "Wait for the run to finish, then run setup again.")
+            return
+        if getattr(self, "_wizard", None) is not None:
+            self._wizard.raise_()
+            self._wizard.activateWindow()
+            return
+        from .wizard import SetupWizard
+        self._wizard = SetupWizard(self.ctx, on_close=self._setup_closed)
+        self._wizard.show()
+
+    def _setup_closed(self, _finished: bool) -> None:
+        self._wizard = None
+        self.preview_appearance(self.appearance, now=True)   # the wizard styled the app with the saved look
+        self.refresh_status()
+        self.refresh_all()
 
     def sign_in_again(self) -> None:
         if self.running:
@@ -492,12 +540,76 @@ class MainWindow(QMainWindow):
             self.hide()
             event.ignore()
             return
-        self.ctx.prefs.window = (self.width(), self.height())
-        try:
-            self.ctx.prefs.save(self.ctx.paths.app_prefs)
-        except OSError:
-            pass
+        if not getattr(self, "_restarting", False):   # after Reset test there's no folder to save into
+            self.ctx.prefs.window = (self.width(), self.height())
+            try:
+                self.ctx.prefs.save(self.ctx.paths.app_prefs)
+            except OSError:
+                pass
         event.accept()
+
+    # ---- Test mode -----------------------------------------------------------------------------------------
+    def _test_busy(self) -> bool:
+        if self.running or self._sign_worker is not None:
+            QMessageBox.information(self, "Music Scout", "Wait for the run or sign-in to finish first.")
+            return True
+        if getattr(self, "_wizard", None) is not None:
+            QMessageBox.information(self, "Music Scout", "Close the setup wizard first.")
+            return True
+        return False
+
+    def reset_test(self) -> None:
+        """Settings › Reset test: forget everything Test mode saved, then start Test mode again from setup."""
+        if not self.ctx.test or self._test_busy():
+            return
+        if QMessageBox.question(
+                self, "Reset test",
+                "Delete everything Test mode has saved (its settings, history, learning log, reports, Spotify sign-in "
+                "and Discogs token) and start Test mode again from the setup wizard?\n\n"
+                "Your real (Live) Music Scout isn't touched. [TEST] playlists already in Spotify stay there; you can "
+                "delete them in Spotify.") != QMessageBox.StandardButton.Yes:
+            return
+        ids = {self.ctx.saved_settings.spotify_client_id, self.ctx.settings.spotify_client_id}
+        try:
+            left = testmode.reset(self.ctx.paths, self.ctx.vault, ids)
+        except (testmode.TestModeError, OSError) as e:
+            QMessageBox.warning(self, "Reset test", str(e))
+            return
+        if left:
+            QMessageBox.warning(self, "Reset test", "Some files couldn't be deleted, probably because another program "
+                                f"has them open:\n{chr(10).join(left[:5])}\n\nTest mode will start again anyway.")
+        self.restart_test()
+
+    def copy_live_into_test(self) -> None:
+        """Settings › Copy my Live data into Test: Test gets a copy of Live's history, reports and settings."""
+        if not self.ctx.test or self._test_busy():
+            return
+        if self.ctx.live_home is None:
+            QMessageBox.warning(self, "Copy Live data", "Couldn't tell where your Live data is.")
+            return
+        if QMessageBox.question(
+                self, "Copy Live data",
+                f"Replace Test mode's history, learning log, reports and settings with a copy of your Live ones "
+                f"(from {self.ctx.live_home})?\n\nLive is only read, never changed. Your Spotify sign-in isn't "
+                "copied, so you'll sign in once in Test mode. Music Scout (Test) restarts afterwards.") \
+                != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            testmode.copy_live(self.ctx.live_home, self.ctx.paths)
+        except (testmode.TestModeError, OSError) as e:
+            QMessageBox.warning(self, "Copy Live data", f"Couldn't finish copying: {e}")
+            return
+        self.restart_test()
+
+    def restart_test(self, launch=None) -> None:
+        """Start a new Music Scout (Test) and close this one, without saving anything on the way out."""
+        from PySide6.QtCore import QProcess
+        from .job import project_root
+        cmd = testmode.relaunch_command()
+        (launch or QProcess.startDetached)(cmd[0], cmd[1:], str(project_root()))
+        self._restarting = True
+        self.close()
+        QApplication.quit()
 
 
 __all__ = ["MainWindow"]

@@ -30,6 +30,7 @@ from .pipeline import Settings, run
 from .report import write_report
 from .sources import Discogs, Wikidata, Wikipedia
 from .spotify import SpotifyError, SpotifyQuotaExceeded, SpotifyRateLimited
+from .testmode import playlist_name
 
 DISCOGS_KEY = "discogs-token"
 LOCK_NAME = "run.lock"
@@ -67,6 +68,7 @@ class RunOptions:
     public: bool = False
     dry_run: bool = False
     refresh_library: bool = False
+    test: bool = False                 # Test mode: the playlist is private and named "[TEST] Scout: ..."
 
 
 @dataclass
@@ -277,7 +279,7 @@ def execute(paths: Paths, opts: RunOptions, spotify, services: Services, *, toda
         log(rate_limit_message(None, quota))
         message, code = "Spotify blocked further requests, so no playlist was created this time.", 2
     elif not opts.dry_run:
-        playlist_url, code = make_playlist(spotify, feedback, result, today, opts.public, err=err)
+        playlist_url, code = make_playlist(spotify, feedback, result, today, opts.public, err=err, test=opts.test)
 
     report = write_report(result, report_path(paths.reports, today, opts.dry_run), today, playlist_url, feedback)
     n_tracks = sum(len(p.tracks) for p in result.picks)
@@ -293,6 +295,39 @@ def execute(paths: Paths, opts: RunOptions, spotify, services: Services, *, toda
                       spotify_calls=spotify.calls, message=message.strip(), result=result)
 
 
+def publish_preview(paths: Paths, opts: RunOptions, spotify, result, *, today: dt.date, log=print,
+                    err=_stderr) -> RunOutcome:
+    """Turn a preview's picks into the real thing: the playlist, a run report and the learning log, as if the run
+    hadn't been a preview. Nothing is picked again, so you get exactly what the preview showed.
+
+    Refused when the preview found nothing, or when a playlist made today already has any of these artists (so
+    nobody is recorded twice). A preview doesn't save a new mainstream cutoff; the next run saves it as usual."""
+    if result is None or not getattr(result, "picks", None):
+        return RunOutcome(code=1, message="There's no preview with artists to turn into a playlist.")
+    try:
+        feedback = load_feedback(paths, spotify, log)
+    except LogUnreadable as e:
+        err(f"Stopped: {e}")
+        return RunOutcome(code=1, message=f"Stopped: {e}")
+    day = today.isoformat()
+    again = [pk.candidate.name for pk in result.picks
+             if day in (feedback.data["artists"].get(pk.candidate.key) or {}).get("recommended", [])]
+    if again:
+        return RunOutcome(code=1, message=f"A playlist made today already has {', '.join(again[:3])}"
+                                          f"{' and others' if len(again) > 3 else ''}, so this preview wasn't "
+                                          "made into a playlist. Run a new preview to get fresh artists.")
+    playlist_url, code = make_playlist(spotify, feedback, result, today, opts.public, err=err, test=opts.test)
+    report = write_report(result, report_path(paths.reports, today, False), today, playlist_url, feedback)
+    n_tracks = sum(len(pk.tracks) for pk in result.picks)
+    log(f"Report: {report}")
+    if playlist_url:
+        log(f"Playlist: {playlist_url}")
+    message = (f"Made your playlist: {len(result.picks)} new artists, {n_tracks} tracks." if playlist_url and not code
+               else "The playlist couldn't be made in full. The report says what happened.")
+    return RunOutcome(code=code, report=report, playlist_url=playlist_url, picks=len(result.picks), tracks=n_tracks,
+                      spotify_calls=spotify.calls, message=message, result=result)
+
+
 # ---- helpers kept from scout.py (the command line imports them from here) --------------------------------
 
 def explain_no_picks(result) -> tuple[str, int]:
@@ -305,17 +340,18 @@ def explain_no_picks(result) -> tuple[str, int]:
     return ("\nNo artists made it through the filters. Try --include-unverified or a higher --max-listeners.", 0)
 
 
-def make_playlist(spotify, feedback, result, today: dt.date, public: bool, err=_stderr) -> tuple[str | None, int]:
+def make_playlist(spotify, feedback, result, today: dt.date, public: bool, err=_stderr,
+                  test: bool = False) -> tuple[str | None, int]:
     """Create the playlist and add the tracks. Every Spotify failure is caught: the report is always
     written, with a note saying what went wrong, and only picks whose tracks really landed are recorded.
-    Returns (playlist link or None, exit code)."""
+    In Test mode it's always private and named "[TEST] Scout: ...". Returns (playlist link or None, exit code)."""
     uris = [t["uri"] for pick in result.picks for t in pick.tracks]
     names = ", ".join(pk.candidate.name for pk in result.picks[:4])
     try:
         playlist = spotify.create_playlist(
-            f"Scout: {today:%b %d, %Y}",
+            playlist_name(f"Scout: {today:%b %d, %Y}", test),
             f"{len(result.picks)} new-to-you artists, vetted for AI-generated music. Featuring {names} and more.",
-            public=public,
+            public=public and not test,
         )
     except SpotifyError as e:
         why = _spotify_failure(e)

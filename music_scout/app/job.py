@@ -16,7 +16,7 @@ from pathlib import Path
 from ..auth import SignInError, TokenStore
 from ..paths import Paths
 from ..runner import (DISCOGS_KEY, RunBusy, RunOptions, RunOutcome, build_services, ensure_signed_in, execute,
-                      run_lock)
+                      publish_preview, run_lock)
 from ..settings import AppSettings, ENV_KEYS, client_id_problem, redirect_problem
 from ..spotify import Spotify, SpotifyError
 from ..vault import Vault
@@ -51,13 +51,18 @@ class AppContext:
     vault: Vault
     prefs: AppPrefs
     env_overrides: tuple[str, ...] = ()   # settings fields that .env / the environment set
+    live_home: Path | None = None         # Test mode only: Live's folder, for "Copy my Live data into Test"
 
     @classmethod
-    def load(cls, paths: Paths, environ=os.environ) -> "AppContext":
+    def load(cls, paths: Paths, environ=os.environ, live_home: Path | None = None) -> "AppContext":
         saved = AppSettings.load(paths.settings)
         overrides = tuple(k for k, v in ENV_KEYS.items() if environ.get(v, "").strip())
-        return cls(paths, saved.with_env(environ), saved, Vault(paths.vault_fallback),
-                   AppPrefs.load(paths.app_prefs), overrides)
+        return cls(paths, saved.with_env(environ), saved, Vault(paths.vault_fallback, service=paths.vault_service),
+                   AppPrefs.load(paths.app_prefs), overrides, live_home)
+
+    @property
+    def test(self) -> bool:
+        return self.paths.test
 
     def reload_settings(self, environ=os.environ) -> None:
         self.saved_settings = AppSettings.load(self.paths.settings)
@@ -105,6 +110,7 @@ def run_job(ctx: AppContext, opts: RunOptions, *, log, progress=None, should_sto
     Everything it says (log lines and the message) passes through redact()."""
     shown_log = log
     log = lambda line: shown_log(redact(line))   # noqa: E731
+    opts = replace(opts, test=ctx.test)   # Test mode's playlists are always private and named [TEST]
     outcome = _run_job(ctx, opts, log=log, progress=progress, should_stop=should_stop, today=today,
                        make_spotify=make_spotify, make_services=make_services)
     outcome.message = redact(outcome.message)
@@ -163,6 +169,87 @@ def sign_in_job(ctx: AppContext, *, log, should_stop=None, force: bool = True, m
         return redact(str(e))
     except Exception as e:  # noqa: BLE001
         return redact(f"Couldn't sign in ({type(e).__name__}: {str(e)[:120]}).")
+
+
+def publish_job(ctx: AppContext, opts: RunOptions, result, *, log, today: dt.date | None = None,
+                make_spotify=None) -> RunOutcome:
+    """Make a preview's picks into the playlist ("Make it a playlist"). Never raises; everything it says passes
+    through redact(). Same sign-in check and run lock as a run."""
+    shown_log = log
+    log = lambda line: shown_log(redact(line))   # noqa: E731
+    problem = setup_problem(ctx.settings)
+    if problem:
+        return RunOutcome(code=1, message=problem)
+    try:
+        spotify = (make_spotify or ctx.make_spotify)(opts.public, log)
+        try:
+            ensure_signed_in(spotify, ctx.paths.cache, log)
+        except SpotifyError as e:
+            return RunOutcome(code=2, message=redact(f"Couldn't check your Spotify sign-in ({e}). Check your "
+                                                     "internet connection and try again."))
+        with run_lock(ctx.paths):
+            outcome = publish_preview(ctx.paths, replace(opts, dry_run=False, test=ctx.test), spotify, result,
+                                      today=today or dt.date.today(), log=log, err=log)
+    except SignInError as e:
+        return RunOutcome(code=1, message=redact(f"Stopped: {e}"))
+    except RunBusy as e:
+        return RunOutcome(code=1, message=f"Stopped: {e}.")
+    except Exception as e:  # noqa: BLE001 - the window must always get an answer
+        log("".join(traceback.format_exception_only(type(e), e)).strip())
+        return RunOutcome(code=2, message=f"Something went wrong ({type(e).__name__}). Your learning log and "
+                                          "reports are unchanged.")
+    outcome.message = redact(outcome.message)
+    return outcome
+
+
+@dataclass
+class SignInResult:
+    """What the setup wizard's sign-in step shows. kind: ok, not_allowed, declined, no_reply, error."""
+    kind: str
+    detail: str = ""        # ok: the account's name; otherwise the message
+    name: str = ""
+
+
+def wizard_sign_in(ctx: AppContext, *, log, should_stop=None, make_spotify=None) -> SignInResult:
+    """Sign in, then ask Spotify who's signed in. That second step is where an account that isn't allowed to use
+    this developer app shows up (Spotify answers 403), so the wizard can say how to fix it right away."""
+    shown_log = log
+    log = lambda line: shown_log(redact(line))   # noqa: E731
+    problem = setup_problem(ctx.settings)
+    if problem:
+        return SignInResult("error", problem)
+    try:
+        spotify = (make_spotify or ctx.make_spotify)(False, log)
+        spotify.sign_in(force=True, should_stop=should_stop)
+        (ctx.paths.cache / "spotify_token.json").unlink(missing_ok=True)
+    except SignInError as e:
+        msg = redact(str(e))
+        kind = ("declined" if "declined" in msg or "stopped before it finished" in msg
+                else "no_reply" if msg.startswith("No reply from Spotify") else "error")
+        return SignInResult(kind, msg)
+    except Exception as e:  # noqa: BLE001
+        return SignInResult("error", redact(f"Couldn't sign in ({type(e).__name__}: {str(e)[:120]})."))
+    try:
+        me = spotify.me()
+    except SpotifyError as e:
+        if "-> 403" in str(e):
+            return SignInResult("not_allowed", "Spotify says this account can't use your app yet.")
+        return SignInResult("ok", "")   # signed in; who it is can wait
+    name = (me.get("display_name") or me.get("id") or "") if isinstance(me, dict) else ""
+    return SignInResult("ok", name, name)
+
+
+def save_discogs_token(ctx: AppContext, token: str) -> str | None:
+    """Keep a Discogs personal token in the password store. Returns a problem, or None."""
+    token = token.strip()
+    if not token or not token.isascii() or not token.isprintable() or " " in token or len(token) > 200:
+        return "That doesn't look like a Discogs token (it's one word of letters and numbers, from discogs.com › " \
+               "Settings › Developers)."
+    try:
+        ctx.vault.set(DISCOGS_KEY, token)
+    except Exception as e:  # noqa: BLE001
+        return f"Couldn't save the token in the password store ({type(e).__name__})."
+    return None
 
 
 def save_settings(ctx: AppContext, client_id: str, redirect_uri: str, lastfm_username: str) -> str | None:

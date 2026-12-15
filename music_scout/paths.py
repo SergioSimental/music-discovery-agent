@@ -33,6 +33,8 @@ from . import safeio
 
 APP_NAME = "Music Scout"
 MOVED_NOTE = "MOVED.txt"
+TEST_SUFFIX = " (Test)"          # Test mode's folder sits next to the Live one: "Music Scout (Test)"
+TEST_MARKER = "TEST-MODE.txt"    # written into the Test folder; Reset test only ever deletes a folder that has it
 
 
 def default_home(environ=os.environ, platform: str = sys.platform, home: Path | None = None) -> Path:
@@ -49,9 +51,20 @@ def default_home(environ=os.environ, platform: str = sys.platform, home: Path | 
     return base / "music-scout"
 
 
+def test_home(live: Path) -> Path:
+    """Test mode's folder, next to the Live one."""
+    return live.with_name(live.name + TEST_SUFFIX)
+
+
 @dataclass(frozen=True)
 class Paths:
     home: Path
+    test: bool = False   # Test mode: its own folder and its own sign-in, never Live's
+
+    @property
+    def vault_service(self) -> str:
+        """The password-store name secrets are kept under, so Test's sign-in never touches Live's."""
+        return APP_NAME + TEST_SUFFIX if self.test else APP_NAME
 
     @property
     def data(self) -> Path:
@@ -82,6 +95,9 @@ class Paths:
     def ensure(self) -> "Paths":
         for d in (self.home, self.data, self.reports, self.cache):
             d.mkdir(parents=True, exist_ok=True)
+        if self.test and not (self.home / TEST_MARKER).exists():
+            safeio.write_text(self.home / TEST_MARKER, "Music Scout's Test mode keeps its data here, apart from your "
+                                                       "real (Live) data. Settings > Reset test deletes this folder.\n")
         self.protect()
         return self
 

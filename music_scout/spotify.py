@@ -28,6 +28,7 @@ from .auth import ScoutPKCE, SignInError, SignInNeeded, TokenStore
 from .util import norm
 
 API = "https://api.spotify.com/v1"
+SCOUT_PREFIXES = ("Scout: ", "[TEST] Scout: ")   # names of playlists Music Scout made (Live, Test)
 SCOPES = (
     "user-top-read user-library-read user-follow-read user-read-recently-played "
     "playlist-read-private playlist-read-collaborative playlist-modify-private"
@@ -218,15 +219,21 @@ class Spotify:
             rows.append((item_id, self._artist_names(obj), self._credits(obj)))
         return page.get("total", 0), rows
 
+    def me(self) -> dict:
+        """The signed-in account: id and display name. Spotify answers 403 when the account isn't allowed to use
+        this developer app (not added under User Management)."""
+        return self._req("GET", "/me")
+
     def my_playlists(self) -> list[dict]:
-        """Playlists you own, with their snapshot ids. 'scout' marks the ones this tool made."""
+        """Playlists you own, with their snapshot ids. 'scout' marks the ones this tool made, Test mode's
+        "[TEST] Scout: ..." ones too, so neither mode counts a Scout playlist's artists as your own library."""
         me = self._req("GET", "/me").get("id")
         out = []
         for pl in self._pages(f"{API}/me/playlists?limit=50", 1_000):
             if (pl.get("owner") or {}).get("id") != me:
                 continue
             out.append({"id": pl["id"], "name": pl.get("name", ""), "snapshot": pl.get("snapshot_id"),
-                        "scout": (pl.get("name") or "").startswith("Scout: ")})
+                        "scout": (pl.get("name") or "").startswith(SCOUT_PREFIXES)})
         return out
 
     def playlist_uris(self, playlist_id: str) -> list[str]:

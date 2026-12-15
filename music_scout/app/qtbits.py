@@ -381,3 +381,30 @@ def font_installed(family: str) -> bool:
         from PySide6.QtGui import QFontDatabase
         _installed = set(QFontDatabase.families())
     return family in _installed
+
+
+# ---- Test mode ------------------------------------------------------------------------------------------
+TEST_STRIP_TEXT = "TEST MODE  ·  separate data and sign-in  ·  your real Music Scout isn't touched"
+
+
+def test_strip() -> QLabel:
+    """The yellow strip across the top of every Test-mode window (the same colors in every theme)."""
+    lab = QLabel(TEST_STRIP_TEXT)
+    lab.setObjectName("testStrip")
+    lab.setWordWrap(True)
+    lab.setAlignment(Qt.AlignmentFlag.AlignCenter)
+    lab.setAccessibleName("Test mode")
+    return lab
+
+
+def body_for_mode(central: QWidget, test: bool) -> QWidget:
+    """Where a window's main row goes: the central widget itself, or below the TEST strip in Test mode."""
+    if not test:
+        return central
+    outer = QVBoxLayout(central)
+    outer.setContentsMargins(0, 0, 0, 0)
+    outer.setSpacing(0)
+    outer.addWidget(test_strip())
+    body = QWidget()
+    outer.addWidget(body, 1)
+    return body
