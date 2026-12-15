@@ -33,6 +33,7 @@ REPORT_NAME = re.compile(r"^scout-(\d{4}-\d{2}-\d{2})(?:-\d+)?\.md$")
 # The name may contain escaped characters (\\[ \\] \\\\, see report.md), never a bare ] that would end it early.
 REPORT_PICK = re.compile(r"^### \[((?:[^\]\\\n]|\\.)+)\]\((https://open\.spotify\.com/artist/[^)\s]+)\)", re.M)
 # A track link in a report: [Level Select](https://open.spotify.com/track/<id>). Names are escaped by report.md().
+REPORT_PLAYLIST = re.compile(r"^Playlist: https://open\.spotify\.com/playlist/([A-Za-z0-9]+)", re.M)
 REPORT_TRACK = re.compile(r"\[((?:[^\]\\\n]|\\.)+)\]\(https://open\.spotify\.com/track/([A-Za-z0-9]+)\)")
 
 POINTS = {
@@ -303,6 +304,50 @@ class FeedbackStore:
                 ids = t.get("artist_ids") or [i for i in [self.data["artists"].get(t["artist"], {}).get("spotify_id")] if i]
                 memory.add(t["uri"], t.get("name"), ids, t.get("isrc"))
         return memory
+
+    def adopt_missing_playlists(self, reports_dir: Path | None) -> list[dt.date]:
+        """Put back Scout playlists whose artists are in the log but whose playlist isn't (an early run that
+        recorded its picks but not its playlist). Each is rebuilt from that run's report: its link, its date,
+        and the tracks listed under each pick. A report only counts if its picks really were recommended on
+        that date, so nothing unrelated is ever added. Costs no requests; the next run then checks the playlist
+        like any other (removed tracks, or the whole playlist deleted). Returns the dates added."""
+        if reports_dir is None or not Path(reports_dir).is_dir():
+            return []
+        known = {p["id"] for p in self.data["playlists"]}
+        artists, added = self.data["artists"], []
+        for path in sorted(Path(reports_dir).glob("scout-*.md")):
+            m = REPORT_NAME.match(path.name)
+            if not m:
+                continue   # previews make no playlist
+            try:
+                text = path.read_text(encoding="utf-8")
+            except OSError:
+                continue
+            pm = REPORT_PLAYLIST.search(text)
+            if not pm or pm.group(1) in known:
+                continue
+            day = m.group(1)
+            tracks = []
+            heads = list(REPORT_PICK.finditer(text))
+            for i, h in enumerate(heads):
+                key = norm(re.sub(r"\\(.)", r"\1", h.group(1)))
+                a = artists.get(key)
+                if a is None or day not in a["recommended"]:
+                    continue
+                section = text[h.end(): heads[i + 1].start() if i + 1 < len(heads) else len(text)]
+                line = next((ln for ln in section.splitlines() if ln.startswith("- Tracks:")), "")
+                for name, track_id in REPORT_TRACK.findall(line):
+                    tracks.append({"uri": f"spotify:track:{track_id}", "artist": key,
+                                   "name": re.sub(r"\\(.)", r"\1", name)})
+            if not tracks:
+                continue
+            entry = {"id": pm.group(1), "snapshot": None, "created": day, "tracks": tracks, "from_report": True}
+            at = next((i for i, p in enumerate(self.data["playlists"]) if p["created"] > day),
+                      len(self.data["playlists"]))
+            self.data["playlists"].insert(at, entry)   # kept in date order, as runs add them
+            known.add(entry["id"])
+            added.append(dt.date.fromisoformat(day))
+        return added
 
     def backfill_track_details(self, reports_dir: Path | None = None, searches: dict | None = None) -> int:
         """Fill in the title and credited artists of past Scout tracks recorded before these were saved.

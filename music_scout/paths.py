@@ -9,6 +9,7 @@ Inside it:
     reports/         one markdown report per run
     cache/           Spotify sign-in, library copy, cached searches and lookups, AI-check verdicts
     settings.json    Spotify Client ID, redirect address and other settings (no secrets)
+    app.json         the app window's options, appearance and saved themes (no secrets)
 
 Secrets (the Spotify sign-in and the Discogs token) are not kept here: they go to the system's password
 store (see vault.py). Older versions kept the Spotify sign-in in cache/spotify_token.json; it's removed once
@@ -67,6 +68,11 @@ class Paths:
     @property
     def settings(self) -> Path:
         return self.home / "settings.json"
+
+    @property
+    def app_prefs(self) -> Path:
+        """The app window's own preferences: run options, appearance, saved themes (no secrets)."""
+        return self.home / "app.json"
 
     @property
     def vault_fallback(self) -> Path:

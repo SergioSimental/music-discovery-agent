@@ -116,6 +116,7 @@ class Result:
     notices: list[str] = field(default_factory=list)   # run-level messages, e.g. a source that was skipped
     aliases: list[tuple[str, str, str]] = field(default_factory=list)   # (other name, Spotify artist name, since)
     spotify_blocked: bool = False
+    cancelled: bool = False             # you pressed Stop: nothing is created or written for this run
     new_removals: int = 0
     max_listeners: int | None = None
     max_listeners_learned: bool = False
@@ -474,11 +475,17 @@ def spotify_id_exclusions(feedback, view: dict, recent: set[str], blocked: set[s
 
 def run(spotify, source, mb, settings: Settings, history: dict[str, str], today: dt.date,
         log=print, library=None, dates=None, feedback=None, extra=None, verdicts: dict | None = None,
-        retry_wait: float | None = None) -> Result:
+        retry_wait: float | None = None, progress=None, should_stop=None) -> Result:
+    """progress(stage, done, total): optional, for the app's progress bar. Stages: "library", "learning",
+    "candidates", "checking". should_stop(): optional; once it returns True the run ends at the next artist,
+    with result.cancelled set, and nothing is saved for it beyond what's already safe to keep."""
+    progress = progress or (lambda *_: None)
+    stop = should_stop or (lambda: False)
     library = library or spotify
     dates = dates or source
     verdicts = {} if verdicts is None else verdicts
     used_tracks = feedback.song_memory() if feedback is not None else SongMemory()
+    progress("library", 0, 0)
     log("Reading your Spotify library...")
     known, seeds, view = build_taste(library, source, settings.lastfm_user, settings.extra_known, log,
                                      **({"retry_wait": retry_wait} if retry_wait is not None else {}))
@@ -487,6 +494,17 @@ def run(spotify, source, mb, settings: Settings, history: dict[str, str], today:
     seeds = seeds[: settings.n_seeds]
     own_seeds = {s for s, _ in seeds}
     result = Result(seeds=[s for s, _ in seeds], balance=settings.balance)
+
+    def stopped() -> bool:
+        if stop():
+            result.cancelled = True
+            result.stopped_early = "you stopped the run"
+            log("  ! Stopped: you pressed Stop")
+            return True
+        return False
+
+    if stopped():
+        return result
     result.notices.extend(view.get("_notices", []))
     guard = ExtraSourceGuard(log, result.notices)
     # Which extra sources this run can use. A remembered rejection only counts if it was made with the
@@ -496,6 +514,7 @@ def run(spotify, source, mb, settings: Settings, history: dict[str, str], today:
     # ---- learn from earlier Scout playlists ----------------------------------
     hits, misses, blocked = {}, {}, set()
     result.max_listeners = settings.max_listeners
+    progress("learning", 0, 0)
     if feedback is not None:
         result.new_removals = learn_from_feedback(feedback, spotify, library, view, settings, today, log)
         all_hits = feedback.hits(today)
@@ -535,6 +554,9 @@ def run(spotify, source, mb, settings: Settings, history: dict[str, str], today:
     same_as = {k for k, a in aliases.items() if a.get("id") in id_reasons}
     result.aliases = sorted((aliases[k]["name"], aliases[k].get("as", ""), aliases[k]["date"]) for k in same_as)
 
+    if stopped():
+        return result
+    progress("candidates", 0, 0)
     log(f"Looking for nearby artists on {source.name}...")
     cands = gather_candidates(source, seeds, known | recent | blocked | set(hits) | same_as, log, own_seeds)
     if hits or misses:
@@ -549,9 +571,14 @@ def run(spotify, source, mb, settings: Settings, history: dict[str, str], today:
     state = {"checks": 0, "outage_streak": 0, "learned": 0, "spotify_errors": 0}
     picked_ids: dict[str, str] = {}   # Spotify id -> name, picks in this run
     max_checks = total * 10
+    if stopped():
+        return result
+    progress("checking", 0, total)
 
     def try_pick(c: Candidate) -> bool | None:
         """Vet and link one candidate. True = picked, False = not, None = stop the run."""
+        if stopped():
+            return None
         # Rejections are remembered per artist page (name + Deezer id), so another act with the same name
         # is checked on its own. Entries saved by name only (before this) are used until they expire.
         vkey = f"{c.key}#{c.source_id}" if c.source_id is not None else c.key
@@ -645,6 +672,7 @@ def run(spotify, source, mb, settings: Settings, history: dict[str, str], today:
         if not c.own_taste:
             state["learned"] += 1
         log(f"  + {c.name} ({v.verdict}, score {v.score}{', learned' if not c.own_taste else ''})")
+        progress("checking", len(result.picks), total)
         return True
 
     def guarded_pick(c: Candidate) -> bool | None:

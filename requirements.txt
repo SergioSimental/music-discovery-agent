@@ -4,3 +4,4 @@ requests==2.34.2
 spotipy==2.26.0
 python-dotenv==1.2.3
 keyring==25.7.0
+PySide6-Essentials==6.12.1   # the app window (scout_app.py); scout.py doesn't need it

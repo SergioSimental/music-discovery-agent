@@ -1,0 +1,422 @@
+"""The main window: the side menu, the pages, and starting or stopping a run on a background thread."""
+from __future__ import annotations
+
+import tempfile
+from dataclasses import replace
+from pathlib import Path
+
+from PySide6.QtCore import QEvent, QObject, QTimer, Qt
+from PySide6.QtGui import QColor, QGuiApplication, QPalette
+from PySide6.QtWidgets import (QApplication, QFrame, QHBoxLayout, QLabel, QMainWindow, QMessageBox, QPushButton,
+                               QStackedWidget, QVBoxLayout, QWidget)
+
+from ..runner import RunOutcome
+from .appearance_page import AppearancePage
+from .job import AppContext, run_job, setup_problem, sign_in_job
+from .pages import LikesPage, PlaylistsPage, ReportsPage, RunPage, SettingsPage, TodayPage
+from .qtbits import ICON_SIZE, Worker, font_installed, font_ok, icon, label
+from .theme import Appearance, arrow_svg, palette, stylesheet
+
+_ARROW_DIR: Path | None = None
+
+
+def arrow_files(on: str, off: str, tick: str | None = None, tick_off: str | None = None) -> dict[str, str]:
+    """Spin-box arrow images in the theme's colours, in a private folder made once per run (only this
+    account can read or write it). Each colour is written once."""
+    global _ARROW_DIR
+    if _ARROW_DIR is None or not _ARROW_DIR.is_dir():
+        _ARROW_DIR = Path(tempfile.mkdtemp(prefix="music-scout-ui-"))
+    out = {}
+    for key, direction, colour in (("up", "up", on), ("down", "down", on), ("up_off", "up", off),
+                                   ("down_off", "down", off), ("tick", "tick", tick or on),
+                                   ("tick_off", "tick", tick_off or off)):
+        f = _ARROW_DIR / f"{direction}-{colour.lstrip('#').upper()}.svg"
+        if not f.exists():
+            f.write_text(arrow_svg(direction, colour), encoding="utf-8")
+        out[key] = str(f)
+    return out
+
+def safe_fonts(a: Appearance) -> Appearance:
+    """A font that's installed but can't be sized properly (Roman, a bitmap font...) is swapped for the
+    default, whether it came from an older setting or an imported theme. A font that isn't installed here is
+    kept: the system draws a similar one, and it comes back if the font is installed later."""
+    d = Appearance()
+    changes = {k: getattr(d, k) for k, mono in (("font", False), ("heading_font", False), ("mono_font", True))
+               if font_installed(getattr(a, k)) and not font_ok(getattr(a, k), mono)}
+    return replace(a, **changes) if changes else a
+
+
+def qt_palette(p, base: QPalette) -> QPalette:
+    """The theme's colours as a Qt palette, for what Fusion draws itself (arrows, popups, dialogs)."""
+    pal = QPalette(base)
+    R = QPalette.ColorRole
+    for role, colour in ((R.Window, p.bg), (R.WindowText, p.text), (R.Base, p.bg), (R.AlternateBase, p.panel2),
+                         (R.Text, p.text), (R.Button, p.surface), (R.ButtonText, p.text), (R.BrightText, p.text),
+                         (R.Highlight, p.highlight), (R.HighlightedText, p.text), (R.ToolTipBase, p.surface),
+                         (R.ToolTipText, p.text), (R.PlaceholderText, p.muted), (R.Link, p.link),
+                         (R.LinkVisited, p.link), (R.Accent, p.accent), (R.Light, p.border), (R.Midlight, p.border),
+                         (R.Mid, p.border), (R.Dark, p.sidebar), (R.Shadow, p.sidebar)):
+        pal.setColor(role, QColor(colour))
+    pal.setColor(QPalette.ColorGroup.Disabled, R.Text, QColor(p.muted))
+    pal.setColor(QPalette.ColorGroup.Disabled, R.ButtonText, QColor(p.muted))
+    pal.setColor(QPalette.ColorGroup.Disabled, R.WindowText, QColor(p.muted))
+    return pal
+
+
+NAV = [("today", "Today"), ("playlists", "Past playlists"), ("reports", "Reports"), ("likes", "Likes and dislikes"),
+       ("appearance", "Appearance"), ("settings", "Settings")]
+
+
+KEYBOARD_REASONS = (Qt.FocusReason.TabFocusReason, Qt.FocusReason.BacktabFocusReason,
+                    Qt.FocusReason.ShortcutFocusReason)
+
+
+def use_fusion_style() -> None:
+    """The same drawing style on Windows, Mac and Linux. Windows 11's own style paints accent bars on table
+    cells, its own spin-box arrows and a dark strip behind tab bars underneath our stylesheet; Fusion follows
+    the stylesheet and the palette, so the app looks the way it was designed and tested everywhere."""
+    app = QApplication.instance()
+    if app is not None and not app.property("ms_fusion"):
+        QApplication.setStyle("Fusion")
+        app.setProperty("ms_fusion", True)
+
+
+class KeyboardFocusRing(QObject):
+    """Marks a side-menu button with kbfocus=true only while it has focus from the keyboard (Tab), so the
+    focus ring never makes a second page look selected after you click around with the mouse."""
+
+    def eventFilter(self, obj, ev) -> bool:
+        t = ev.type()
+        if t in (QEvent.Type.FocusIn, QEvent.Type.FocusOut):
+            on = t == QEvent.Type.FocusIn and ev.reason() in KEYBOARD_REASONS
+            if bool(obj.property("kbfocus")) != on:
+                obj.setProperty("kbfocus", on)
+                obj.style().unpolish(obj)
+                obj.style().polish(obj)
+        return False
+
+
+class MainWindow(QMainWindow):
+    def __init__(self, ctx: AppContext, startup_notes: list[str] | None = None):
+        super().__init__()
+        app = QGuiApplication.instance()
+        if app is not None and app.property("ms_system_accent") is None:
+            # read once, before the style or our own palette replace it
+            app.setProperty("ms_system_accent", app.palette().color(QPalette.ColorRole.Accent).name())
+        self._system_accent = app.property("ms_system_accent") if app is not None else None
+        use_fusion_style()
+        self.ctx = ctx
+        self.setWindowTitle("Music Scout")
+        self.resize(*ctx.prefs.window)
+        self.setMinimumSize(900, 600)
+        self.worker: Worker | None = None
+        self._sign_worker: Worker | None = None
+        self._sign_box: QMessageBox | None = None
+        self._run_dry = False
+        self.appearance = ctx.prefs.appearance
+        self.palette = palette(self.appearance)
+
+        central = QWidget()
+        self.setCentralWidget(central)
+        self.root = QHBoxLayout(central)
+        self.root.setContentsMargins(0, 0, 0, 0)
+        self.root.setSpacing(0)
+
+        self.sidebar = QWidget()
+        self.sidebar.setObjectName("sidebar")
+        side = QVBoxLayout(self.sidebar)
+        side.setContentsMargins(12, 18, 12, 14)
+        side.setSpacing(4)
+        self.app_name = QLabel("Music Scout")
+        self.app_name.setObjectName("appName")
+        self.app_name.setContentsMargins(10, 0, 0, 14)
+        side.addWidget(self.app_name)
+        self.nav: dict[str, QPushButton] = {}
+        self._kb_ring = KeyboardFocusRing(self)
+        for key, text in NAV:
+            b = QPushButton(text)
+            b.setObjectName("nav")
+            b.setCheckable(True)
+            b.setAutoExclusive(True)
+            b.setIconSize(ICON_SIZE)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.setAccessibleName(text)
+            b.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+            b.setProperty("kbfocus", False)
+            b.installEventFilter(self._kb_ring)
+            b.clicked.connect(lambda _=False, k=key: self._nav_clicked(k))
+            self.nav[key] = b
+            side.addWidget(b)
+        side.addStretch(1)
+        self.signed_box = QFrame()
+        self.signed_box.setObjectName("signedIn")
+        sb = QVBoxLayout(self.signed_box)
+        sb.setContentsMargins(10, 8, 10, 8)
+        self.signed_label = label("", "small")
+        sb.addWidget(self.signed_label)
+        side.addWidget(self.signed_box)
+
+        self.stack = QStackedWidget()
+        self.pages = {"today": TodayPage(self), "running": RunPage(self), "playlists": PlaylistsPage(self),
+                      "reports": ReportsPage(self), "likes": LikesPage(self), "appearance": AppearancePage(self),
+                      "settings": SettingsPage(self)}
+        for p in self.pages.values():
+            self.stack.addWidget(p)
+
+        self._restyle_timer = QTimer(self)
+        self._restyle_timer.setSingleShot(True)
+        self._restyle_timer.setInterval(120)
+        self._restyle_timer.timeout.connect(self._restyle)
+        hints = app.styleHints() if app else None
+        if hints is not None and hasattr(hints, "colorSchemeChanged"):
+            hints.colorSchemeChanged.connect(lambda *_: self.preview_appearance(self.appearance))
+        self.preview_appearance(self.appearance, now=True)
+        self.go("today")
+        self.refresh_status()
+        if startup_notes:
+            QTimer.singleShot(0, lambda: QMessageBox.information(self, "Music Scout", "\n\n".join(startup_notes)))
+
+    # ---- look --------------------------------------------------------------------------------------------
+    def _system_dark(self) -> bool | None:
+        app = QGuiApplication.instance()
+        scheme = app.styleHints().colorScheme() if app else Qt.ColorScheme.Unknown
+        return {Qt.ColorScheme.Dark: True, Qt.ColorScheme.Light: False}.get(scheme)
+
+    def preview_appearance(self, a: Appearance, now: bool = False) -> None:
+        """Apply a look to the whole window (Appearance's Save keeps it). Restyling every widget takes a moment,
+        so quick changes in a row (dragging a slider) are applied once, a moment after the last one."""
+        a = safe_fonts(a)
+        self.appearance = a
+        self.palette = palette(a, self._system_dark(), self._system_accent)
+        if now:
+            self._restyle_timer.stop()
+            self._restyle()
+        else:
+            self._restyle_timer.start()
+
+    def _restyle(self) -> None:
+        a = self.appearance
+        app = QGuiApplication.instance()
+        if app is not None:
+            try:
+                arrows = arrow_files(self.palette.text2, self.palette.muted, self.palette.button_text,
+                                     self.palette.muted)
+            except OSError:
+                arrows = None   # no temp folder: Qt's own arrows are used instead
+            app.setStyleSheet(stylesheet(a, self.palette, arrows))
+            app.setPalette(qt_palette(self.palette, app.palette()))
+        current = self.stack.currentWidget()
+        if hasattr(current, "apply_reflow"):
+            QTimer.singleShot(0, current.apply_reflow)   # a new text size can change what fits
+        self.pages["reports"].view.document().setDefaultStyleSheet(
+            f"a {{ color: {self.palette.link}; }} table {{ border-color: {self.palette.border}; }}")
+        # Other pages pick up column and card choices when you next open them (go() refreshes each page).
+        # side menu: left, right or icons only
+        self.root.removeWidget(self.sidebar)
+        self.root.removeWidget(self.stack)
+        if a.side == "right":
+            self.root.addWidget(self.stack, 1)
+            self.root.addWidget(self.sidebar)
+        else:
+            self.root.addWidget(self.sidebar)
+            self.root.addWidget(self.stack, 1)
+        icons_only = a.side == "icons"
+        self.sidebar.setFixedWidth(64 if icons_only else 220)
+        self.app_name.setVisible(not icons_only)
+        self.signed_box.setVisible(not icons_only)
+        for key, text in NAV:
+            b = self.nav[key]
+            b.setText("" if icons_only else text)
+            b.setToolTip(text if icons_only else "")
+            b.setIcon(icon(key, self.palette.accent if b.isChecked() else self.palette.muted))
+
+    # ---- navigation ------------------------------------------------------------------------------------
+    def _nav_clicked(self, key: str) -> None:
+        if not self.nav[key].hasFocus():   # a mouse click (the keyboard activates the focused button)
+            for b in self.nav.values():
+                if b.property("kbfocus"):
+                    b.setProperty("kbfocus", False)
+                    b.style().unpolish(b)
+                    b.style().polish(b)
+        self.go(key)
+
+    def go(self, key: str) -> None:
+        page = self.pages[key]
+        self.stack.setCurrentWidget(page)
+        nav_key = "today" if key == "running" else key
+        for k, b in self.nav.items():
+            b.setChecked(k == nav_key)
+            b.setIcon(icon(k, self.palette.accent if k == nav_key else self.palette.muted))
+        if key == "today" and self.running:
+            self.stack.setCurrentWidget(self.pages["running"])
+        elif key != "running":
+            page.refresh()
+        self.stack.currentWidget().apply_reflow()
+
+    def show_report(self, path) -> None:
+        self.go("reports")
+        self.pages["reports"].select(path)
+
+    def refresh_all(self) -> None:
+        """After a change: refresh the page you're on. Other pages refresh when you open them."""
+        current = self.stack.currentWidget()
+        if current is not self.pages["running"]:
+            current.refresh()
+
+    def change_files(self, what: str, fn) -> bool:
+        """Run a change to one of your files, then refresh. If the file can't be written (on Windows,
+        antivirus or a sync tool may hold it for a moment), say so instead of failing silently."""
+        try:
+            fn()
+        except OSError:
+            self.change_failed(what)
+            self.refresh_all()
+            return False
+        self.refresh_all()
+        return True
+
+    def change_failed(self, what: str) -> None:
+        QMessageBox.warning(self, "Not changed",
+                            f"Couldn't change {what}. Another program may have it open for a moment, such as "
+                            f"antivirus or a sync tool like OneDrive. Nothing else was changed: try again in a "
+                            f"moment.")
+
+    def refresh_status(self) -> None:
+        if self.ctx.signed_in():
+            self.signed_label.setText("✓ Signed in to Spotify")
+            self.signed_label.setObjectName("ok")
+        else:
+            self.signed_label.setText("Not signed in to Spotify")
+            self.signed_label.setObjectName("muted")
+        self.signed_label.style().unpolish(self.signed_label)
+        self.signed_label.style().polish(self.signed_label)
+
+    def save_prefs(self) -> None:
+        self.ctx.prefs.window = (self.width(), self.height())
+        try:
+            self.ctx.paths.home.mkdir(parents=True, exist_ok=True)
+            self.ctx.prefs.save(self.ctx.paths.app_prefs)
+        except OSError as e:
+            QMessageBox.warning(self, "Not saved", f"Couldn't save your preferences ({e.strerror or e}).")
+
+    # ---- runs ----------------------------------------------------------------------------------------------
+    @property
+    def running(self) -> bool:
+        return self.worker is not None
+
+    def start_run(self, dry_run: bool) -> None:
+        if self.running:
+            self.go("running")
+            return
+        problem = setup_problem(self.ctx.settings)
+        if problem:
+            if QMessageBox.question(self, "Music Scout", f"{problem}\n\nOpen Settings now?") == QMessageBox.StandardButton.Yes:
+                self.go("settings")
+            return
+        from dataclasses import replace
+        opts = replace(self.ctx.prefs.run, dry_run=dry_run)
+        self._run_dry = dry_run
+        w = Worker(lambda **kw: run_job(self.ctx, opts, **kw))
+        page: RunPage = self.pages["running"]
+        page.start(dry_run)
+        w.log.connect(page.on_log)
+        w.progress.connect(page.on_progress)
+        w.done.connect(self._run_done)
+        self.worker = w
+        self.go("running")
+        self.refresh_all()
+        w.start()
+
+    def stop_run(self) -> None:
+        if self.worker:
+            self.worker.stop()
+            self.pages["running"].stopping()
+
+    def _run_done(self, outcome) -> None:
+        w, self.worker = self.worker, None
+        if w is not None:
+            w.thread.wait(5000)
+        if not isinstance(outcome, RunOutcome):
+            outcome = RunOutcome(code=2, message=f"Something went wrong ({type(outcome).__name__}).")
+        self.refresh_status()
+        self.pages["reports"].refresh()
+        self.go("today")
+        self.statusBar().showMessage(outcome.message, 15000)
+        if outcome.code and not outcome.cancelled:
+            box = QMessageBox(self)
+            box.setWindowTitle("Music Scout")
+            box.setText(outcome.message)
+            box.setDetailedText(self.pages["running"].log.toPlainText()[-6000:])
+            box.exec()
+        if getattr(self, "_quit_after_run", False):
+            self.close()
+
+    def sign_in_again(self) -> None:
+        if self.running:
+            return
+        problem = setup_problem(self.ctx.settings)
+        if problem:
+            QMessageBox.warning(self, "Music Scout", problem)
+            return
+        box = QMessageBox(self)
+        box.setWindowTitle("Signing in")
+        box.setText("Your browser is opening to sign in to Spotify. Come back here when you've agreed.")
+        box.setStandardButtons(QMessageBox.StandardButton.Cancel)
+        w = Worker(lambda log, progress, should_stop: sign_in_job(self.ctx, log=log, should_stop=should_stop))
+        self._sign_worker, self._sign_box = w, box
+        # Bound methods of this window, so they run on the window's thread (a plain function connected to a
+        # worker's signal would run on the worker's thread).
+        w.done.connect(self._sign_in_done)
+        box.rejected.connect(self._cancel_sign_in)
+        w.start()
+        box.open()
+
+    def _cancel_sign_in(self) -> None:
+        if self._sign_worker is not None:
+            self._sign_worker.stop()
+
+    def _sign_in_done(self, err) -> None:
+        w, box = self._sign_worker, self._sign_box
+        self._sign_worker = self._sign_box = None
+        if box is not None:
+            box.rejected.disconnect(self._cancel_sign_in)
+            box.done(0)
+        if w is not None:
+            w.thread.wait(3000)
+        self.refresh_status()
+        self.pages["settings"].refresh()
+        if isinstance(err, Exception):
+            err = str(err)
+        if err and w is not None and w.stopping:
+            self.statusBar().showMessage("Sign-in cancelled.", 8000)   # you pressed Cancel: no warning needed
+        elif err:
+            QMessageBox.warning(self, "Not signed in", err)
+        else:
+            self.statusBar().showMessage("Signed in to Spotify.", 8000)
+
+    # ---- closing ----------------------------------------------------------------------------------------------
+    def closeEvent(self, event) -> None:
+        sw = getattr(self, "_sign_worker", None)
+        if sw is not None:              # a sign-in waiting for the browser: end it before the window goes
+            sw.stop()
+            sw.thread.wait(3000)
+        if self.running:
+            if QMessageBox.question(self, "Music Scout", "A run is still going. Stop it and close Music Scout?\n\n"
+                                    "It stops after the current artist; nothing half-written is left behind.") \
+                    != QMessageBox.StandardButton.Yes:
+                event.ignore()
+                return
+            self._quit_after_run = True
+            self.stop_run()
+            self.hide()
+            event.ignore()
+            return
+        self.ctx.prefs.window = (self.width(), self.height())
+        try:
+            self.ctx.prefs.save(self.ctx.paths.app_prefs)
+        except OSError:
+            pass
+        event.accept()
+
+
+__all__ = ["MainWindow"]

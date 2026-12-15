@@ -115,8 +115,10 @@ class Spotify:
         with self._token_lock:
             return self._valid_token() is not None
 
-    def sign_in(self, force: bool = False) -> None:
-        """Make sure there's a usable sign-in, opening the browser if there isn't. force: always sign in anew."""
+    def sign_in(self, force: bool = False, should_stop=None) -> None:
+        """Make sure there's a usable sign-in, opening the browser if there isn't. force: always sign in anew.
+        should_stop(): optional, ends the wait for the browser (the app's Stop button)."""
+        self.auth.should_stop = should_stop
         with self._token_lock:
             if not force and self._valid_token() is not None:
                 return

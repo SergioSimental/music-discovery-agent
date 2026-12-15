@@ -49,11 +49,12 @@ class _Server(HTTPServer):
 
 
 def receive_code(redirect_uri: str, state: str, open_url, timeout: float = SIGN_IN_TIMEOUT,
-                 clock=time.monotonic) -> str:
+                 clock=time.monotonic, should_stop=None) -> str:
     """Listen on 127.0.0.1:<port> for Spotify's reply to one sign-in and return the authorization code.
 
     Requests to any other path (a browser asking for /favicon.ico, say) get a 404 and don't count. The first
-    request to the redirect path ends the wait either way; its `state` must match."""
+    request to the redirect path ends the wait either way; its `state` must match. should_stop(): optional;
+    checked twice a second, it ends the wait (the app's Stop button)."""
     u = urlparse(redirect_uri)
     port, path = u.port, u.path or "/"
     result: dict[str, str] = {}
@@ -98,6 +99,9 @@ def receive_code(redirect_uri: str, state: str, open_url, timeout: float = SIGN_
         open_url()
         deadline = clock() + timeout
         while not result and clock() < deadline:
+            if should_stop is not None and should_stop():
+                result["error"] = "stopped"
+                break
             server.handle_request()
     finally:
         server.server_close()
@@ -111,6 +115,8 @@ def receive_code(redirect_uri: str, state: str, open_url, timeout: float = SIGN_
     if err == "access_denied":
         raise SignInError("The Spotify sign-in was declined, so Music Scout can't read your library. Run it "
                           "again and choose Agree to continue.")
+    if err == "stopped":
+        raise SignInError("The Spotify sign-in was stopped before it finished. Sign in again when you're ready.")
     if err == "state":
         raise SignInError("The sign-in reply didn't match this sign-in, so it was ignored for safety. Try again.")
     raise SignInError(f"Spotify didn't complete the sign-in ({err}). {_redirect_hint(redirect_uri)}.")
@@ -163,6 +169,7 @@ class ScoutPKCE(SpotifyPKCE):
         self._opener = opener or webbrowser.open
         self._timeout = timeout
         self._log = log
+        self.should_stop = None   # set by Spotify.sign_in: the app's Stop button
 
     def _open(self) -> None:
         url = self.get_authorize_url(self.state)
@@ -175,4 +182,4 @@ class ScoutPKCE(SpotifyPKCE):
             self._log(f"Couldn't open a browser. Open this address to sign in:\n  {url}")
 
     def _get_auth_response(self, open_browser=None):
-        return receive_code(self.redirect_uri, self.state, self._open, self._timeout)
+        return receive_code(self.redirect_uri, self.state, self._open, self._timeout, should_stop=self.should_stop)

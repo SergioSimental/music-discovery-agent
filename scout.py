@@ -12,7 +12,6 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import getpass
-import json
 import os
 import subprocess
 import sys
@@ -21,58 +20,19 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 from music_scout.auth import SignInError, TokenStore
-from music_scout.deezer import Deezer
 from music_scout import safeio
-from music_scout.feedback import FeedbackStore, LogUnreadable, parse_feedback_file
-from music_scout.http import CachedClient
-from music_scout.lastfm import LastFM
-from music_scout.library import Library
-from music_scout.musicbrainz import MusicBrainz
+from music_scout.feedback import LogUnreadable
 from music_scout.paths import MoveFailed, Paths, default_home, migrate_from_project
+from music_scout.runner import (DISCOGS_KEY, FEEDBACK_TEMPLATE, KNOWN_TEMPLATE, ExtraSources, RunBusy,  # noqa: F401
+                                RunOptions, build_services, ensure_signed_in, execute, explain_no_picks,
+                                load_feedback, make_playlist, rate_limit_message, read_text_file, report_path,
+                                run_lock)
 from music_scout.settings import AppSettings, client_id_problem, redirect_problem
-from music_scout.sources import Discogs, Wikidata, Wikipedia
-from music_scout.pipeline import Settings, run
-from music_scout.report import write_report
 from music_scout.spotify import Spotify, SpotifyError, SpotifyQuotaExceeded, SpotifyRateLimited
 from music_scout.util import norm
 from music_scout.vault import Vault
 
-DISCOGS_KEY = "discogs-token"
-
-
-class ExtraSources:
-    """Wikidata, Wikipedia and Discogs: extra evidence for the AI check."""
-    def __init__(self, cache: Path, token: str | None = None):
-        week2 = 24 * 14
-        self.wikidata = Wikidata(CachedClient(cache / "wikidata", min_interval=0.2, ttl_hours=week2))
-        self.wikipedia = Wikipedia(CachedClient(cache / "wikipedia", min_interval=0.2, ttl_hours=week2))
-        # Discogs only shares release lists with a (free) account token; without one it refuses every
-        # request, so it isn't asked at all. With a token it allows 60 requests a minute.
-        self.discogs = Discogs(CachedClient(cache / "discogs", min_interval=1.1, ttl_hours=week2,
-                                            headers={"Authorization": f"Discogs token={token}"})) if token else None
-        self.notice = None if token else ("Discogs wasn't checked: it needs a free token "
-                                          "(add it with --set-discogs-token, see README)")
-
 ROOT = Path(__file__).resolve().parent   # the project folder: .env and the git checks
-
-KNOWN_TEMPLATE = (
-    "# Artists Music Scout should never recommend, one per line.\n"
-    "# Use it for artists you already know but haven't saved on Spotify.\n"
-)
-FEEDBACK_TEMPLATE = (
-    "# Tell Music Scout what you think of artists, one per line:\n"
-    "#   + Artist Name    you like them: they become a starting point for finding more\n"
-    "#   - Artist Name    you don't: never recommended again, similar artists ranked a bit lower\n"
-    "# Delete a line to take it back.\n"
-)
-
-
-def read_text_file(path: Path, template: str) -> str:
-    if not path.exists():
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(template, encoding="utf-8")
-    return path.read_text(encoding="utf-8")
-
 
 # Files that hold secrets (your Spotify sign-in, app secret, Discogs token) or your listening history.
 PRIVATE_PATHS = (".env", ".cache", "data", "reports")
@@ -197,12 +157,11 @@ def _main(paths: Paths) -> int:
     if app.user_agent:
         os.environ.setdefault("MUSIC_SCOUT_USER_AGENT", app.user_agent)
 
-    DATA, cache = paths.data, paths.cache
-    old_sign_in = cache / "spotify_token.json"   # made by older versions; can't be used without the secret
+    cache = paths.cache
     tokens = TokenStore(vault, app.spotify_client_id)
     if args.sign_out:
         tokens.clear()
-        old_sign_in.unlink(missing_ok=True)
+        (cache / "spotify_token.json").unlink(missing_ok=True)
         print("Signed out of Spotify on this computer. The next run opens your browser to sign in again.")
         return 0
     spotify = Spotify(
@@ -213,128 +172,49 @@ def _main(paths: Paths) -> int:
         public=args.public,
     )
     try:
-        if not spotify.signed_in():
-            if old_sign_in.exists():
-                print("Music Scout now signs in without the client secret, so you need to sign in to Spotify once "
-                      "more.")
-            spotify.sign_in()
-            print("Signed in to Spotify.")
+        ensure_signed_in(spotify, cache)
     except SpotifyError as e:
         print(f"Stopped: couldn't check your Spotify sign-in ({e}). Check your internet connection and try again.",
               file=sys.stderr)
         return 2
-    old_sign_in.unlink(missing_ok=True)
     today = dt.date.today()
-
-    legacy = DATA / "history.json"   # older versions kept only this; carried over once
     try:
-        feedback = FeedbackStore(DATA / "scout_log.json", safeio.read_json(legacy) if legacy.exists() else None)
+        with run_lock(paths):
+            if args.log_plays:
+                return log_plays(paths, spotify, today)
+            services = build_services(paths, vault)
+            opts = RunOptions(
+                artists=args.artists, tracks_per_artist=args.tracks_per_artist, seeds=args.seeds,
+                max_listeners=args.max_listeners, include_unverified=args.include_unverified,
+                repeat_after_days=args.repeat_after_days, balance=args.balance, lastfm_user=args.lastfm_user,
+                public=args.public, dry_run=args.dry_run, refresh_library=args.refresh_library,
+            )
+            outcome = execute(paths, opts, spotify, services, today=today,
+                              notices=(git_warning,) if git_warning else ())
+    except RunBusy as e:
+        print(f"Stopped: {e}.", file=sys.stderr)
+        return 1
+    return outcome.code
+
+
+def log_plays(paths: Paths, spotify, today: dt.date) -> int:
+    """--log-plays: 1 Spotify request, notes which past Scout artists you played recently."""
+    try:
+        feedback = load_feedback(paths, spotify)
     except LogUnreadable as e:
         print(f"Stopped: {e}", file=sys.stderr)
         return 1
-    if feedback.recovered:
-        print(f"Note: {feedback.recovered}")
-    # Past picks recorded before Spotify ids were saved: fill them in from reports and cached searches.
-    filled = feedback.backfill_spotify_ids(paths.reports, spotify._searches)
-    if filled:
-        print(f"Filled in the Spotify id of {filled} past picks (from your reports and cached searches).")
-    # Past Scout tracks recorded before titles were saved: fill them in, so the same song isn't picked twice.
-    titled = feedback.backfill_track_details(paths.reports, spotify._searches)
-    if titled:
-        print(f"Filled in the title of {titled} past Scout tracks (from your cached searches and reports).")
-    if filled or titled:
-        feedback.save()
-
-    if args.log_plays:
-        try:
-            plays = spotify.recent_plays()
-        except SpotifyRateLimited as e:
-            print(rate_limit_message(e.retry_after, isinstance(e, SpotifyQuotaExceeded)), file=sys.stderr)
-            return 2
-        feedback.observe_plays(plays, feedback.scout_playlist_ids(), today)
-        feedback.save()
-        played = {norm(a) for p in plays for a in p["artists"]}
-        scouted = [a["name"] for k, a in feedback.data["artists"].items() if k in played and a["recommended"]]
-        print(f"Logged recent plays. Scout artists you played: {', '.join(scouted) or 'none'}.")
-        return 0
-
-    if os.getenv("LASTFM_API_KEY"):
-        source = LastFM(os.environ["LASTFM_API_KEY"], CachedClient(cache / "lastfm", min_interval=0.25))
-    else:
-        source = Deezer(CachedClient(cache / "deezer", min_interval=0.12))
-    print(f"Discovery source: {source.name}")
-    # Release dates for the AI check always come from Deezer: free, and it spares Spotify's limits.
-    dates = source if isinstance(source, Deezer) else Deezer(CachedClient(cache / "deezer", min_interval=0.12))
-    mb = MusicBrainz(CachedClient(cache / "musicbrainz", min_interval=1.1, ttl_hours=24 * 14))
-
-    extra_known = tuple(
-        line.strip() for line in read_text_file(DATA / "known_artists.txt", KNOWN_TEMPLATE).splitlines()
-        if line.strip() and not line.lstrip().startswith("#")
-    )
-    plus, minus = parse_feedback_file(read_text_file(DATA / "feedback.txt", FEEDBACK_TEMPLATE))
-
-    settings = Settings(
-        n_seeds=args.seeds,
-        n_artists=args.artists,
-        tracks_per_artist=args.tracks_per_artist,
-        max_listeners=source.default_max_audience if args.max_listeners is None else (args.max_listeners or None),
-        adapt_max_listeners=args.max_listeners is None,
-        include_unverified=args.include_unverified,
-        repeat_after_days=args.repeat_after_days,
-        lastfm_user=args.lastfm_user if source.name == "Last.fm" else None,
-        extra_known=extra_known,
-        preview=args.dry_run,
-        manual_plus=plus,
-        manual_minus=minus,
-        balance=min(max(args.balance, 0), 100) / 100,
-    )
-    verdicts_path = cache / "verdicts.json"
-    verdicts = safeio.read_json(verdicts_path, default={})   # unreadable: start over, it's only a cache
-    if not isinstance(verdicts, dict):
-        verdicts = {}
-    library = Library(spotify, cache / "library.json", today, refresh=args.refresh_library)
-    extra = ExtraSources(cache, os.getenv("DISCOGS_TOKEN") or vault.get(DISCOGS_KEY))
-    if extra.notice:
-        print(f"Note: {extra.notice}.")
     try:
-        result = run(spotify, source, mb, settings, feedback.last_recommended(), today,
-                     library=library, dates=dates, feedback=feedback, extra=extra, verdicts=verdicts)
+        plays = spotify.recent_plays()
     except SpotifyRateLimited as e:
         print(rate_limit_message(e.retry_after, isinstance(e, SpotifyQuotaExceeded)), file=sys.stderr)
         return 2
-    finally:
-        spotify.save_search_cache()
-        feedback.save()   # what was learned from your library is kept even if the run stops
-        safeio.write_json(verdicts_path, verdicts)
-
-    if extra.notice:
-        result.notices.insert(0, extra.notice)
-    if feedback.recovered:
-        result.notices.insert(0, feedback.recovered)
-    if git_warning:
-        result.notices.insert(0, git_warning)
-
-    exit_code = 0
-    playlist_url = None
-    quota = "request budget" in (result.stopped_early or "")
-    if not result.picks:
-        # Say why, and keep the report: it holds every artist that was filtered or skipped.
-        message, exit_code = explain_no_picks(result)
-        print(message)
-    elif result.spotify_blocked and not args.dry_run:
-        print("\nSpotify blocked further requests, so no playlist was created this time.")
-        print(rate_limit_message(None, quota))
-        exit_code = 2
-    elif not args.dry_run:
-        playlist_url, exit_code = make_playlist(spotify, feedback, result, today, args.public)
-
-    report = write_report(result, report_path(paths.reports, today, args.dry_run), today, playlist_url, feedback)
-    print(f"\n{len(result.picks)} artists, {sum(len(p.tracks) for p in result.picks)} tracks "
-          f"({spotify.calls} Spotify requests).")
-    print(f"Report: {report}")
-    if playlist_url:
-        print(f"Playlist: {playlist_url}")
-    return exit_code
+    feedback.observe_plays(plays, feedback.scout_playlist_ids(), today)
+    feedback.save()
+    played = {norm(a) for p in plays for a in p["artists"]}
+    scouted = [a["name"] for k, a in feedback.data["artists"].items() if k in played and a["recommended"]]
+    print(f"Logged recent plays. Scout artists you played: {', '.join(scouted) or 'none'}.")
+    return 0
 
 
 def set_discogs_token(vault, ask=getpass.getpass) -> int:
@@ -358,91 +238,6 @@ def set_discogs_token(vault, ask=getpass.getpass) -> int:
     if os.getenv("DISCOGS_TOKEN"):
         print("Note: DISCOGS_TOKEN in .env still wins over the saved token. Delete that line to use the saved one.")
     return 0
-
-
-def explain_no_picks(result) -> tuple[str, int]:
-    """What to tell you when a run found no artists, and the exit code (2 = something went wrong)."""
-    if result.spotify_blocked:
-        quota = "request budget" in (result.stopped_early or "")
-        return ("\nSpotify blocked further requests before any artist was found." + rate_limit_message(None, quota), 2)
-    if result.stopped_early:
-        return f"\nNo artists this time: {result.stopped_early}.", 2
-    return ("\nNo artists made it through the filters. Try --include-unverified or a higher --max-listeners.", 0)
-
-
-def make_playlist(spotify, feedback, result, today: dt.date, public: bool) -> tuple[str | None, int]:
-    """Create the playlist and add the tracks. Every Spotify failure is caught: the report is always
-    written, with a note saying what went wrong, and only picks whose tracks really landed are recorded.
-    Returns (playlist link or None, exit code)."""
-    uris = [t["uri"] for pick in result.picks for t in pick.tracks]
-    names = ", ".join(pk.candidate.name for pk in result.picks[:4])
-    try:
-        playlist = spotify.create_playlist(
-            f"Scout: {today:%b %d, %Y}",
-            f"{len(result.picks)} new-to-you artists, vetted for AI-generated music. Featuring {names} and more.",
-            public=public,
-        )
-    except SpotifyError as e:
-        why = _spotify_failure(e)
-        result.notices.insert(0, f"Spotify wouldn't create the playlist ({why}). Nothing was recorded, so these "
-                                 f"artists can come up again")
-        print(f"\nSpotify wouldn't create the playlist ({why}).", file=sys.stderr)
-        if isinstance(e, SpotifyRateLimited):
-            print(rate_limit_message(e.retry_after, isinstance(e, SpotifyQuotaExceeded)), file=sys.stderr)
-        return None, 2
-    playlist_url = (playlist.get("external_urls") or {}).get("spotify")
-    exit_code, added, snapshot = 0, len(uris), None
-    try:
-        snapshot = spotify.add_items(playlist["id"], uris)
-    except SpotifyError as e:
-        added = getattr(e, "added", 0)
-        why = _spotify_failure(e)
-        state = "is empty: you can delete it" if added == 0 else f"has the first {added} of {len(uris)} tracks"
-        result.notices.insert(0, f"Spotify created the playlist but refused the tracks ({why}). The playlist "
-                                 f"{state}. Only artists whose tracks were added are recorded; the rest can come up again")
-        print(f"\nSpotify refused the tracks ({why}); the playlist {state}.", file=sys.stderr)
-        if isinstance(e, SpotifyRateLimited):
-            print(rate_limit_message(e.retry_after, isinstance(e, SpotifyQuotaExceeded)), file=sys.stderr)
-        exit_code = 2
-    landed = set(uris[:added])
-    recorded = [(pk.candidate.key, pk.candidate.name, pk.listeners, pk.tracks, pk.spotify_id)
-                for pk in result.picks if pk.tracks and all(t["uri"] in landed for t in pk.tracks)]
-    if recorded:
-        feedback.record_playlist(playlist["id"], snapshot, today, recorded)
-        feedback.save()
-    return playlist_url, exit_code
-
-
-def _spotify_failure(e: Exception) -> str:
-    if isinstance(e, SpotifyQuotaExceeded):
-        return "request budget used up"
-    if isinstance(e, SpotifyRateLimited):
-        return "rate limit"
-    return str(e)[:120]
-
-
-def report_path(reports: Path, today: dt.date, dry_run: bool) -> Path:
-    """scout-2026-12-09.md for a real run, scout-2026-12-09-preview.md for a dry run.
-    A second run on the same day gets -2, -3..., so no report is ever overwritten."""
-    base = f"scout-{today}" + ("-preview" if dry_run else "")
-    path, n = reports / f"{base}.md", 2
-    while path.exists():
-        path, n = reports / f"{base}-{n}.md", n + 1
-    return path
-
-
-def rate_limit_message(retry_after: int | None, quota: bool = False) -> str:
-    if quota:
-        msg = ("\nSpotify's request budget (quota) for your developer account is used up.\n"
-               "Since July 2026 all apps on one developer account share it, so another app of yours can use it up too.\n"
-               "Spotify asks apps not to retry automatically: wait before running again.\n")
-    else:
-        msg = ("\nSpotify has temporarily blocked this app for making too many requests.\n"
-               "Don't run the script again until the block ends: more requests can extend it.\n")
-    if retry_after:
-        until = dt.datetime.now() + dt.timedelta(seconds=retry_after)
-        msg += f"Spotify asks to wait {retry_after / 3600:.1f} hours, until about {until:%A %I:%M %p}.\n"
-    return msg
 
 
 if __name__ == "__main__":

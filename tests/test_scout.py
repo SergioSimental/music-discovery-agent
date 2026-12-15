@@ -2927,3 +2927,58 @@ def test_deezer_unreadable_parts_reach_the_evidence_notes():
     res = run(FakeSpotify(), Src(), FakeMB(), Settings(n_artists=10), {}, TODAY, **QUIET)
     whirr = next(p for p in res.picks if p.candidate.name == "Whirr")
     assert "(Deezer: release dates unreadable)" in whirr.vetting.reasons
+
+
+# ---- a playlist whose picks were logged but which itself wasn't (Dec 7 in the real log) ----------------------
+
+def _report(day_line_pl: str | None, picks) -> str:
+    out = "# Music Scout: December 07, 2026\n\n"
+    if day_line_pl:
+        out += f"Playlist: https://open.spotify.com/playlist/{day_line_pl}\n\n## New artists ({len(picks)})\n\n"
+    for name, aid, tracks in picks:
+        out += f"### [{name}](https://open.spotify.com/artist/{aid})\n- Because you like: X\n"
+        out += "- Tracks: " + "; ".join(f"[{t}](https://open.spotify.com/track/{tid})" for t, tid in tracks) + "\n\n"
+    return out
+
+
+def test_a_missing_playlist_is_put_back_from_its_report(tmp_path):
+    fb = FeedbackStore(tmp_path / "log.json")
+    for key, name, day in (("leomiddea", "Leo Middea", "2026-12-07"), ("ceu", "Céu", "2026-12-07"),
+                           ("wado", "Wado", "2026-12-08")):
+        fb.artist(key, name)["recommended"].append(day)
+    fb.record_playlist("PL8", "s8", dt.date(2026, 12, 8), [("wado", "Wado", 100, ["spotify:track:w1"])])
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    (reports / "scout-2026-12-07.md").write_text(_report("PL7", [
+        ("Leo Middea", "a1", [("Carnaval", "t1"), ("Borboleta \\[Efeito\\]", "t2")]),
+        ("Céu", "a2", [("Malemolencia", "t3")]),
+        ("Someone Else", "a3", [("Not logged", "t9")])]), encoding="utf-8")       # not recommended that day: skipped
+    (reports / "scout-2026-12-08.md").write_text(_report("PL8", [("Wado", "a4", [("x", "w1")])]), encoding="utf-8")
+    (reports / "scout-2026-12-09-preview.md").write_text(_report("PLP", [("Wado", "a4", [("x", "w2")])]),
+                                                       encoding="utf-8")         # previews make no playlist
+    (reports / "scout-2026-12-10.md").write_text(_report(None, [("Wado", "a4", [("x", "w3")])]),
+                                                 encoding="utf-8")               # a run stopped before its playlist
+    assert fb.adopt_missing_playlists(reports) == [dt.date(2026, 12, 7)]
+    assert [p["id"] for p in fb.data["playlists"]] == ["PL7", "PL8"]           # in date order
+    pl7 = fb.data["playlists"][0]
+    assert pl7["created"] == "2026-12-07" and pl7["snapshot"] is None and pl7["from_report"]
+    assert [(t["uri"], t["artist"], t["name"]) for t in pl7["tracks"]] == [
+        ("spotify:track:t1", "leomiddea", "Carnaval"), ("spotify:track:t2", "leomiddea", "Borboleta [Efeito]"),
+        ("spotify:track:t3", "ceu", "Malemolencia")]
+    assert fb.data["artists"]["leomiddea"]["recommended"] == ["2026-12-07"]    # not counted a second time
+    assert fb.adopt_missing_playlists(reports) == []                          # once only
+    fb.save()
+    again = FeedbackStore(tmp_path / "log.json")                              # the log still loads as valid
+    assert again.recovered is None and len(again.data["playlists"]) == 2
+    # the next run checks it like any other: a removed track is noticed
+    assert again.observe_playlist("PL7", "new-snap", ["spotify:track:t1", "spotify:track:t3"], dt.date(2026, 12, 15)) == 1
+    assert again.data["artists"]["leomiddea"]["removed"]
+
+
+def test_unrelated_reports_add_nothing(tmp_path):
+    fb = FeedbackStore(tmp_path / "log.json")
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    (reports / "scout-2026-12-07.md").write_text(_report("PL7", [("Nobody", "a1", [("t", "t1")])]), encoding="utf-8")
+    assert fb.adopt_missing_playlists(reports) == [] and fb.data["playlists"] == []
+    assert fb.adopt_missing_playlists(None) == [] and fb.adopt_missing_playlists(tmp_path / "missing") == []

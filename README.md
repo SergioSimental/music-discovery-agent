@@ -106,6 +106,31 @@ Open a terminal, go to the folder, and turn on the environment. Your prompt then
 | Go to the folder | `cd $HOME\Desktop\music-scout` | `cd ~/music-scout` |
 | Turn on the environment | `.venv\Scripts\Activate.ps1` | `source .venv/bin/activate` |
 
+## The app window
+
+Everything below also works from a window instead of the terminal. Start it (in the activated environment):
+
+| Windows | macOS / Linux |
+|---|---|
+| `python scout_app.py` | `python3 scout_app.py` |
+
+- **Today**: the latest playlist or preview with each artist's tracks, why it was picked and its
+  human-made check. **Preview** makes a report without a playlist; **Run now** makes the playlist.
+  ✓ and ✕ next to an artist write `+` / `-` lines to `data/feedback.txt`.
+- While a run goes, the window shows each step, the artists picked so far and the details. **Stop run**
+  ends it after the current artist: nothing is created and no report is written, and every file stays whole.
+- **Past playlists**, **Reports**: how each playlist did, and every report, readable in the window.
+- **Likes and dislikes**: artists Scout learned you like or don't, and your never-recommend list
+  (`data/known_artists.txt`). Changes apply from the next run.
+- **Appearance**: colours (any colour, or a preset), fonts, text size, row spacing, side menu position,
+  table columns, high contrast and colour-blind modes. Themes can be saved, exported and imported as
+  `.mstheme` files, which hold only the look, never keys or listening data.
+- **Settings**: Client ID, redirect address, Discogs token, sign in or out, and the picking options.
+
+The window and `scout.py` share the same files and give the same picks. Only one run happens at a time:
+a second one (from the window or the terminal) is told to wait. The window's own options and look are
+kept in `app.json` in your Music Scout folder; `scout.py` keeps using its command-line options.
+
 ## Run it
 
 | What | Windows | macOS / Linux |
@@ -471,6 +496,8 @@ Paths are inside your Music Scout folder.
 | `data/scout_log.json` | Every recommendation and your reactions: the learning memory | **No**: it forgets what it learned |
 | `data/scout_log.json.bak` | The previous version of the learning memory, used if the main file is damaged | Only together with `scout_log.json` |
 | `data/feedback.txt`, `data/known_artists.txt` | Your own lists | Only if you want to clear them |
+| `app.json` | The app window's options, look and saved themes | Yes: back to the defaults |
+| `run.lock` | Present only while a run is going | Only if no run is going (one older than 3 hours is ignored) |
 
 Every file is saved safely: written to a temporary file first, then swapped in, so stopping a run
 (Ctrl+C, a crash, sleep) never leaves a half-written file. If the learning memory can't be read, Scout
@@ -583,8 +610,9 @@ only works if its owner has Last.fm Pro ($4.99/month). Get a key at https://www.
 ## Tests
 
 The tests run offline against fake versions of Spotify, Deezer and MusicBrainz, covering ranking,
-the AI filter, the library cache, learning from your reactions, and dropped connections. See
-"Maintenance" for the command.
+the AI filter, the library cache, learning from your reactions, and dropped connections. The app window's
+tests run without a screen and check that a run from the window matches `scout.py`, that Stop leaves no
+half-written files, and that the window keeps responding during a run. See "Maintenance" for the command.
 
 ## Ideas for later
 

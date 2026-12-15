@@ -1,0 +1,68 @@
+"""The app's own preferences, in app.json in the Music Scout folder: run options, appearance, saved themes and
+the window size. No secrets. The command line doesn't read this file; it keeps its own options.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+
+from .. import safeio
+from ..runner import RunOptions
+from .theme import Appearance
+
+MAX_THEMES = 50
+
+# Run options the app lets you change, with their allowed range.
+RUN_LIMITS = {"artists": (5, 50), "tracks_per_artist": (1, 5), "seeds": (5, 50), "repeat_after_days": (30, 720),
+              "balance": (0, 100)}
+
+
+@dataclass
+class AppPrefs:
+    run: RunOptions = field(default_factory=RunOptions)
+    appearance: Appearance = field(default_factory=Appearance)
+    themes: list[tuple[str, Appearance]] = field(default_factory=list)
+    window: tuple[int, int] = (1280, 820)
+
+    @classmethod
+    def load(cls, path: Path) -> "AppPrefs":
+        raw = safeio.read_json(Path(path), default={})
+        if not isinstance(raw, dict):
+            return cls()
+        p = cls()
+        r = raw.get("run")
+        if isinstance(r, dict):
+            vals = {}
+            for k, (lo, hi) in RUN_LIMITS.items():
+                v = r.get(k)
+                if isinstance(v, int) and not isinstance(v, bool):
+                    vals[k] = min(hi, max(lo, v))
+            v = r.get("max_listeners")
+            if v is None or (isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= 1_000_000_000):
+                vals["max_listeners"] = v
+            for k in ("include_unverified", "public"):
+                if isinstance(r.get(k), bool):
+                    vals[k] = r[k]
+            p.run = replace(p.run, **vals)
+        p.appearance = Appearance.from_dict(raw.get("appearance"))
+        themes = raw.get("themes")
+        if isinstance(themes, list):
+            for t in themes[:MAX_THEMES]:
+                if isinstance(t, dict) and isinstance(t.get("name"), str) and t["name"].strip():
+                    p.themes.append((t["name"].strip()[:60], Appearance.from_dict(t.get("appearance"))))
+        w = raw.get("window")
+        if (isinstance(w, list) and len(w) == 2 and all(isinstance(x, int) and not isinstance(x, bool) for x in w)):
+            p.window = (min(5000, max(800, w[0])), min(4000, max(560, w[1])))
+        return p
+
+    def save(self, path: Path) -> None:
+        r = self.run
+        data = {
+            "run": {"artists": r.artists, "tracks_per_artist": r.tracks_per_artist, "seeds": r.seeds,
+                    "repeat_after_days": r.repeat_after_days, "balance": r.balance, "max_listeners": r.max_listeners,
+                    "include_unverified": r.include_unverified, "public": r.public},
+            "appearance": self.appearance.to_dict(),
+            "themes": [{"name": n, "appearance": a.to_dict()} for n, a in self.themes[:MAX_THEMES]],
+            "window": list(self.window),
+        }
+        safeio.write_json(Path(path), data, indent=1, sort_keys=True)

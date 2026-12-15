@@ -1,0 +1,548 @@
+"""Phase 2: the app window, without a screen (QT_QPA_PLATFORM=offscreen). Skipped if PySide6 isn't installed."""
+import datetime as dt
+import json
+import os
+import time
+
+import pytest
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+pytest.importorskip("PySide6.QtWidgets", reason="the app window needs PySide6")
+
+from music_scout import appdata  # noqa: E402
+from music_scout.report import write_report  # noqa: E402
+from music_scout.runner import report_path  # noqa: E402
+from music_scout.vault import MemoryVault  # noqa: E402
+
+from test_app import CID, ctx_for, home  # noqa: E402
+
+
+
+
+@pytest.fixture(autouse=True)
+def no_modal_dialogs(monkeypatch):
+    """A message box waits for a click nobody makes here: record it instead, so a test can't hang."""
+    from PySide6.QtWidgets import QMessageBox
+    shown = []
+    for name in ("warning", "information", "critical"):
+        monkeypatch.setattr(QMessageBox, name, staticmethod(lambda *a, n=name, **k: shown.append((n, a[1:3])) or 0))
+    monkeypatch.setattr(QMessageBox, "exec", lambda self: shown.append(("exec", self.text())) or 0)
+    return shown
+
+
+@pytest.fixture(scope="module")
+def qapp():
+    from PySide6.QtWidgets import QApplication
+    return QApplication.instance() or QApplication([])
+
+
+@pytest.fixture
+def window(tmp_path, qapp):
+    from music_scout.app.window import MainWindow
+    from test_scout import _picks
+    paths = home(tmp_path, "h")
+    write_report(_picks(n=3), report_path(paths.reports, dt.date.today(), False), dt.date.today(),
+                 "https://open.spotify.com/playlist/p1")
+    w = MainWindow(ctx_for(paths))
+    w.show()
+    yield w
+    if w.worker:
+        w.worker.stop()
+        w.worker.thread.wait(5000)
+    w.worker = None
+    w._restyle_timer.stop()
+    w.close()
+    w.deleteLater()
+    from PySide6.QtCore import QCoreApplication, QEvent
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)   # really gone, or later tests slow down
+    qapp.processEvents()
+
+
+def _pump(qapp, seconds=0.0):
+    end = time.monotonic() + seconds
+    while True:
+        qapp.processEvents()
+        if time.monotonic() >= end:
+            break
+        time.sleep(0.01)
+
+
+def test_every_page_opens(window, qapp):
+    for key in ["today", "playlists", "reports", "likes", "appearance", "settings"]:
+        window.go(key)
+        _pump(qapp)
+        assert window.stack.currentWidget() is window.pages[key]
+    assert window.pages["today"].table.rowCount() == 3
+    assert window.pages["reports"].list.count() == 1
+
+
+def test_verdict_buttons_write_feedback_txt(window, qapp):
+    page = window.pages["today"]
+    name = page._picks[0].name
+    cell = page.table.cellWidget(0, 4)
+    from PySide6.QtWidgets import QPushButton
+    like = [b for b in cell.findChildren(QPushButton) if b.text() == "✓"][0]
+    like.click()
+    _pump(qapp)
+    plus, _ = appdata.Opinions(window.ctx.paths.data).read()
+    assert name in plus.values()
+    liked = [b for b in page.table.cellWidget(0, 4).findChildren(QPushButton) if "Liked" in b.text()]
+    assert liked
+
+
+def test_appearance_applies_live_and_saves_only_on_save(window, qapp):
+    from music_scout.app.prefs import AppPrefs
+    from music_scout.app.theme import PRESETS
+    page = window.pages["appearance"]
+    window.go("appearance")
+    page._set(colours=PRESETS["Midnight"], side="icons")
+    _pump(qapp, 0.3)                     # quick changes are applied together a moment later
+    assert PRESETS["Midnight"].bg in qapp.styleSheet()
+    assert window.sidebar.width() == 64
+    assert not window.ctx.paths.app_prefs.exists() or \
+        AppPrefs.load(window.ctx.paths.app_prefs).appearance.colours != PRESETS["Midnight"]
+    page.save()
+    assert AppPrefs.load(window.ctx.paths.app_prefs).appearance.colours == PRESETS["Midnight"]
+    page._set(colours=PRESETS["Light"])
+    page.undo()
+    assert window.appearance.colours == PRESETS["Midnight"]
+
+
+def test_window_never_freezes_during_a_run_and_stop_works(window, qapp, monkeypatch):
+    import music_scout.app.window as win_mod
+    from music_scout.runner import RunOutcome
+
+    def slow_job(ctx, opts, *, log, progress=None, should_stop=None, **_):
+        progress("library", 0, 0)
+        for i in range(300):            # up to 3 s of "work" on the background thread
+            if should_stop():
+                return RunOutcome(cancelled=True, message="Stopped.")
+            time.sleep(0.01)
+            if i % 20 == 0:
+                log(f"  + Artist {i} (verified, score 5)")
+        return RunOutcome(message="done")
+    monkeypatch.setattr(win_mod, "run_job", slow_job)
+    from PySide6.QtCore import QTimer
+    ticks = []
+    timer = QTimer()
+    timer.timeout.connect(lambda: ticks.append(1))
+    timer.start(20)
+    window.start_run(dry_run=True)
+    assert window.running and window.stack.currentWidget() is window.pages["running"]
+    _pump(qapp, 0.6)
+    assert len(ticks) >= 15            # the window kept handling events while the run worked
+    assert "Artist 0" in window.pages["running"].picked.text()
+    window.stop_run()
+    deadline = time.monotonic() + 5
+    while window.running and time.monotonic() < deadline:
+        _pump(qapp, 0.05)
+    timer.stop()
+    assert not window.running and window.stack.currentWidget() is window.pages["today"]
+    assert window.statusBar().currentMessage() == "Stopped."
+
+
+def test_run_without_client_id_offers_settings(tmp_path, qapp, monkeypatch):
+    from PySide6.QtWidgets import QMessageBox
+    from music_scout.app.job import AppContext
+    from music_scout.app.window import MainWindow
+    ctx = AppContext.load(home(tmp_path, "h"), environ={})
+    ctx.vault = MemoryVault()
+    w = MainWindow(ctx)
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.Yes)
+    w.start_run(dry_run=False)
+    assert not w.running and w.stack.currentWidget() is w.pages["settings"]
+    w.close()
+    w.deleteLater()
+
+
+def test_settings_page_saves_run_options(window, qapp):
+    from music_scout.app.prefs import AppPrefs
+    page = window.pages["settings"]
+    window.go("settings")
+    page.client_id.setText(CID)
+    page.n_artists.setValue(25)
+    page.balance.setValue(80)
+    page.cut_mode.setCurrentIndex(2)
+    page._save()
+    p = AppPrefs.load(window.ctx.paths.app_prefs)
+    assert p.run.artists == 25 and p.run.balance == 80 and p.run.max_listeners == 0
+    assert json.loads(window.ctx.paths.settings.read_text())["spotify_client_id"] == CID
+
+
+def test_sign_in_again_finishes_on_the_window_thread_and_cancel_stops_it(window, qapp, monkeypatch):
+    import threading
+    import music_scout.app.window as win_mod
+    seen = {}
+
+    def waits(ctx, log=None, should_stop=None, **_):
+        t = time.monotonic()
+        while not should_stop() and time.monotonic() - t < 10:
+            time.sleep(0.02)
+        return "stopped" if should_stop() else None
+    monkeypatch.setattr(win_mod, "sign_in_job", waits)
+    real_refresh = window.refresh_status
+
+    def refresh():          # called from _sign_in_done: note which thread it runs on
+        seen["main"] = threading.current_thread() is threading.main_thread()
+        real_refresh()
+    monkeypatch.setattr(window, "refresh_status", refresh)
+    window.sign_in_again()
+    _pump(qapp, 0.1)
+    t0 = time.monotonic()
+    window._sign_box.reject()                      # the Cancel button
+    while window._sign_worker is not None and time.monotonic() - t0 < 5:
+        _pump(qapp, 0.02)
+    assert window._sign_worker is None and time.monotonic() - t0 < 2
+    assert seen.get("main") is True and window.statusBar().currentMessage() == "Sign-in cancelled."
+
+
+# ---- fixes from the phase 2 test report -------------------------------------------------------------------
+
+def test_pages_fit_a_small_window_at_large_text(window, qapp):            # U1
+    from music_scout.app.theme import Appearance, PRESETS
+    window.preview_appearance(Appearance(colours=PRESETS["Light"], size=150, side="icons"), now=True)
+    window.resize(900, 600)
+    for key in ["today", "playlists", "reports", "likes", "appearance", "settings"]:
+        window.go(key)
+        _pump(qapp)
+        page = window.pages[key]
+        assert page.widget().minimumSizeHint().width() <= page.viewport().width(), key
+
+    window.go("today")
+    _pump(qapp)
+    from PySide6.QtWidgets import QBoxLayout
+    today = window.pages["today"]
+    assert all(lay.direction() == QBoxLayout.Direction.TopToBottom
+               for lay, *_ in today._reflows if lay is not today.actions)   # the buttons stack only if needed
+    window.preview_appearance(Appearance(), now=True)
+    window.resize(1600, 1000)
+    _pump(qapp)
+    window.pages["today"].apply_reflow()
+    assert window.pages["today"].head.direction() == QBoxLayout.Direction.LeftToRight
+
+
+def test_keyboard_focus_is_visible_and_readable(window, qapp):             # A1
+    from PySide6.QtCore import Qt
+    from music_scout.app.theme import PRESETS, Appearance, contrast, focus_colour, palette
+    window.go("settings")
+    b = window.pages["settings"].sign_in_btn
+    before = b.grab().toImage()
+    b.setFocus(Qt.FocusReason.TabFocusReason)
+    _pump(qapp)
+    after = b.grab().toImage()
+    changed = sum(before.pixel(x, y) != after.pixel(x, y) for x in range(before.width()) for y in range(before.height()))
+    assert changed > 100
+    for c in PRESETS.values():
+        for hc in (False, True):
+            p = palette(Appearance(colours=c, high_contrast=hc))
+            assert min(contrast(focus_colour(p), x) for x in (p.bg, p.surface, p.panel2)) >= 3
+
+
+def test_long_artist_lists_show_a_page_and_search_finds_the_rest(qapp):    # P1
+    from music_scout.app.pages import MAX_LIST_ROWS, ArtistList
+    al = ArtistList("Liked", "", "Not for me", lambda names: None, searchable=True)
+    al.set_items([(f"Artist {i}", "") for i in range(5000)])
+    assert al.list.count() == MAX_LIST_ROWS + 1 and "more: search" in al.list.item(MAX_LIST_ROWS).text()
+    al.search.setText("Artist 4999")
+    assert al.list.count() == 1 and al.list.item(0).text() == "Artist 4999"
+
+
+def test_report_links_open_only_https(monkeypatch, qapp):                 # S1
+    from PySide6.QtGui import QDesktopServices
+    from music_scout.app import qtbits
+    opened = []
+    monkeypatch.setattr(QDesktopServices, "openUrl", staticmethod(lambda u: opened.append(u.toString()) or True))
+    for url in ["file:///C:/Windows/System32/calc.exe", "http://x.com", "javascript:alert(1)", "spotify:track:1",
+                "https://", "https://open.spotify.com/artist/x"]:
+        qtbits.open_link(url)
+    assert opened == ["https://open.spotify.com/artist/x"]
+
+
+def test_a_locked_file_is_reported_not_ignored(window, qapp, monkeypatch, no_modal_dialogs):   # C1
+    from music_scout import appdata as ad
+
+    def locked(*a, **k):
+        raise PermissionError(13, "The process cannot access the file")
+    window.go("today")
+    page = window.pages["today"]
+    from PySide6.QtWidgets import QPushButton
+    monkeypatch.setattr(ad.Opinions, "set", locked)
+    [b for b in page.table.cellWidget(0, 4).findChildren(QPushButton) if b.text() == "✓"][0].click()
+    assert any(kind == "warning" and "Couldn't change feedback.txt" in str(args) for kind, args in no_modal_dialogs)
+    window.go("likes")
+    monkeypatch.setattr(ad.NeverList, "add", locked)
+    window.pages["likes"].new_name.setText("Radiohead")
+    window.pages["likes"]._add_never()
+    assert window.pages["likes"].new_name.text() == "Radiohead"      # kept, so you can try again
+    assert sum("known_artists.txt" in str(a) for _, a in no_modal_dialogs) == 1
+
+
+def test_a_long_folder_path_never_widens_a_page(tmp_path, qapp):          # U1, found on Windows
+    from music_scout.app.theme import Appearance, PRESETS
+    from music_scout.app.window import MainWindow
+    # One long folder name with nothing to break on, kept well under Windows' 260-character path limit.
+    deep = tmp_path / "Users_sergi_AppData_Roaming_OneDrive_Documents_no_spaces_at_all_here"
+    w = MainWindow(ctx_for(home(deep, "h")))
+    w.show()
+    w.preview_appearance(Appearance(colours=PRESETS["Light"], size=150), now=True)
+    w.resize(900, 600)
+    for key in ["today", "reports", "settings"]:
+        w.go(key)
+        _pump(qapp)
+        page = w.pages[key]
+        assert page.widget().minimumSizeHint().width() <= page.viewport().width(), key
+    w._restyle_timer.stop()
+    w.close()
+    w.deleteLater()
+
+
+def test_a_shortened_line_never_asks_for_its_full_width(qapp):            # U1, found on Windows
+    from music_scout.app.qtbits import Elided
+    e = Elided("Your data: C:\\Users\\sergi\\AppData\\Local\\Temp\\" + "x" * 300)
+    e.resize(200, 20)
+    assert e.minimumSizeHint().width() <= 40 and e.sizeHint().width() <= 400
+    assert e.text().endswith("…") and e.toolTip().endswith("x" * 300)
+
+
+# ---- found running the real window on Windows (Dec 13) ----------------------------------------------------
+
+def test_the_app_draws_with_fusion_on_every_system(window, qapp):
+    """Windows 11's own style painted accent bars on table cells, bar-shaped spin-box arrows and a dark strip
+    behind the tab bar under our stylesheet."""
+    assert qapp.property("ms_fusion")
+    assert window.pages["appearance"].tabs.tabBar().drawBase() is False
+
+
+def test_spin_and_dropdown_arrows_are_images_not_bars(window, qapp):
+    from pathlib import Path
+    css = qapp.styleSheet()
+    assert "border-bottom: 5px solid" not in css and "border-top: 5px solid" not in css
+    for rule in ("QSpinBox::up-arrow", "QSpinBox::down-arrow", "QComboBox::down-arrow"):
+        start = css.index(rule)
+        url = css[start:css.index("}", start)].split('url("')[1].split('")')[0]
+        svg = Path(url).read_text(encoding="utf-8")
+        assert svg.startswith("<svg") and "polyline" in svg and window.palette.text2 in svg
+
+
+def test_side_menu_ring_shows_only_for_keyboard_focus(window, qapp):
+    from PySide6.QtCore import Qt
+    nav = window.nav
+    nav["today"].setFocus(Qt.FocusReason.OtherFocusReason)      # where focus lands when the window opens
+    qapp.processEvents()
+    assert not nav["today"].property("kbfocus")
+    nav["playlists"].click()                                     # a mouse click elsewhere: only one looks chosen
+    qapp.processEvents()
+    assert not any(b.property("kbfocus") for b in nav.values())
+    assert [k for k, b in nav.items() if b.isChecked()] == ["playlists"]
+    nav["reports"].setFocus(Qt.FocusReason.TabFocusReason)       # Tab: the ring shows
+    qapp.processEvents()
+    assert nav["reports"].property("kbfocus")
+    nav["likes"].click()                                         # then a mouse click: the ring goes
+    qapp.processEvents()
+    assert not any(b.property("kbfocus") for b in nav.values())
+    assert [k for k, b in nav.items() if b.isChecked()] == ["likes"]
+
+
+def test_fonts_that_cant_scale_are_not_offered(window, qapp):
+    from PySide6.QtGui import QFontDatabase
+    from music_scout.app.qtbits import font_ok, font_problem
+    for name in ("Roman", "Modern", "Script", "@MS Gothic"):
+        assert font_problem(name), name
+    page = window.pages["appearance"]
+    window.go("appearance")
+    for key, box in page.fonts.items():
+        offered = [box.itemText(i) for i in range(box.count())]
+        installed = [f for f in offered if f in QFontDatabase.families()]
+        assert all(font_ok(f, key == "mono_font") for f in installed), key
+        assert not {"Roman", "Modern", "Script"} & set(offered)
+    for f in QFontDatabase.families():   # symbol, bitmap and oversized fonts installed here are left out
+        if font_problem(f):
+            assert page.fonts["font"].findText(f) < 0, f
+
+
+def test_a_saved_font_that_cant_scale_is_swapped_for_the_default(window, qapp):
+    from dataclasses import replace
+    from PySide6.QtGui import QFontDatabase
+    from music_scout.app.qtbits import font_problem
+    from music_scout.app.theme import Appearance
+    bad = next((f for f in QFontDatabase.families() if font_problem(f)), None)
+    if bad is None:
+        pytest.skip("no unsuitable font installed here to try")
+    window.preview_appearance(replace(Appearance(), font=bad, heading_font=bad), now=True)
+    assert window.appearance.font == Appearance().font and window.appearance.heading_font == Appearance().font
+    window.preview_appearance(replace(Appearance(), font="A Font From Another Computer"), now=True)
+    assert window.appearance.font == "A Font From Another Computer"   # not installed: kept, drawn with a similar one
+
+
+def test_no_visible_text_spells_colour_the_british_way(window, qapp):
+    from PySide6.QtWidgets import QAbstractButton, QLabel, QTabWidget, QWidget
+    seen = []
+    for key in window.pages:
+        if key != "running":
+            window.go(key)
+    for w in window.findChildren(QWidget):
+        texts = [w.toolTip(), w.accessibleName()]
+        if isinstance(w, (QLabel, QAbstractButton)):
+            texts.append(w.text())
+        if isinstance(w, QTabWidget):
+            texts += [w.tabText(i) for i in range(w.count())]
+        seen += [t for t in texts if "colour" in t.lower()]
+    assert not seen, seen
+    assert window.pages["appearance"].tabs.tabText(0) == "Colors"
+
+
+def test_buttons_swatch_shows_the_system_accent_when_it_is_used(window, qapp):
+    from dataclasses import replace
+    from music_scout.app.theme import PRESETS, Appearance
+    window._system_accent = "#3A96DD"
+    page = window.pages["appearance"]
+    window.go("appearance")
+    page._set(colours=PRESETS["Plum"], windows_accent=True)
+    sw = page.main_sw["accent"]
+    assert sw._colour == "#3A96DD" and not sw.isEnabled() and "system accent" in sw.toolTip()
+    page._set(windows_accent=False)
+    assert sw._colour == PRESETS["Plum"].accent and sw.isEnabled()
+    page._set(high_contrast=True)
+    assert not sw.isEnabled() and sw._colour == window.palette.accent
+    window.preview_appearance(Appearance(), now=True)
+
+
+def test_an_empty_list_shows_a_note_not_a_fake_artist_row(window, qapp):
+    window.go("likes")
+    never = window.pages["likes"].never
+    never.set_items([])
+    assert never.list.isHidden() and not never.empty.isHidden() and never.list.count() == 0
+    assert "Add one above" in never.empty.text()
+    liked = window.pages["likes"].liked
+    liked.set_items([("Trashiii", "liked a track")])
+    assert not liked.list.isHidden() and liked.empty.isHidden() and liked.list.count() == 1
+    liked.search.setText("zzz")
+    assert liked.list.isHidden() and "zzz" in liked.empty.text()
+
+
+def test_env_note_reads_correctly():
+    from music_scout.app.pages import and_list, env_note
+    assert and_list(["a"]) == "a" and and_list(["a", "b"]) == "a and b" and and_list(["a", "b", "c"]) == "a, b and c"
+    assert env_note([]) == ""
+    assert env_note(["Client ID"]) == ("Your .env file sets the Client ID, which wins over what's saved here. "
+                                       "Delete that line from .env to use this.")
+    assert env_note(["Client ID", "redirect address"]) == (
+        "Your .env file sets the Client ID and redirect address, which win over what's saved here. "
+        "Delete those lines from .env to use these.")
+
+
+def test_a_ticked_box_shows_a_tick_not_just_a_fill(window, qapp):
+    """Ticked and empty boxes differed only by fill: hard to tell apart in greyscale or with colour blindness."""
+    from pathlib import Path
+    from music_scout.app.theme import contrast
+    css = qapp.styleSheet()
+    start = css.index("QCheckBox::indicator:checked { image")
+    url = css[start:css.index("}", start)].split('url("')[1].split('")')[0]
+    svg = Path(url).read_text(encoding="utf-8")
+    assert "polyline" in svg and window.palette.button_text in svg
+    p = window.palette
+    assert contrast(p.muted, p.surface) >= 3.0           # an empty box's outline stands out from its panel
+    assert f"border: 2px solid {p.muted}" in css
+
+
+# ---- the Colors tab: colors grouped by where they show, beside a live preview ----------------------------
+
+def _colors(window, qapp):
+    window.go("appearance")
+    page = window.pages["appearance"]
+    page.tabs.setCurrentIndex(0)
+    _pump(qapp, 0.05)
+    page.colours.preview.grab()          # draws it, so it knows where each color is
+    return page, page.colours
+
+
+def test_every_color_has_a_row_that_says_where_it_shows(window, qapp):
+    from music_scout.app.colours_tab import GROUPS
+    from music_scout.app.theme import ADVANCED
+    page, tab = _colors(window, qapp)
+    keys = [k for _, rows in GROUPS for k, _, _ in rows]
+    assert sorted(keys) == sorted(list(ADVANCED) + ["bg", "surface", "text", "accent", "button_text"])
+    for k in keys:
+        r = tab.rows[k]
+        assert r.use.text() and r.hex.text() == getattr(window.palette, k)
+
+
+def test_a_row_and_its_part_of_the_preview_point_at_each_other(window, qapp):
+    page, tab = _colors(window, qapp)
+    from PySide6.QtCore import QPoint, Qt
+    from PySide6.QtTest import QTest
+    QTest.mouseClick(tab.rows["surface"], Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, QPoint(5, 5))
+    assert tab.sel == "surface" and tab.preview.selected == "surface"
+    assert [k for k, r in tab.rows.items() if r.property("selected")] == ["surface"]
+    from PySide6.QtCore import QPointF
+    A = {k: v[0] for k, v in tab.preview._areas.items()}
+    spots = {   # a point in each part that belongs to that color alone
+        "button_text": A["button_text"].center(), "accent": QPointF(A["accent"].left() + 3, A["accent"].center().y()),
+        "link": A["link"].center(), "liked": A["liked"].center(), "disliked": A["disliked"].center(),
+        "sidebar": QPointF(A["sidebar"].left() + 5, A["sidebar"].bottom() - 5),
+        "panel2": QPointF(A["panel2"].center().x(), A["panel2"].bottom() - 10),
+        "highlight": QPointF(A["highlight"].right() - 4, A["highlight"].center().y()),
+        "surface": QPointF(A["surface"].right() - 5, A["surface"].top() + 5),
+        "bg": QPointF(A["bg"].right() - 5, A["bg"].bottom() - 5),
+        "muted": A["muted"].center(), "text": A["text"].center(),
+        "border": QPointF(A["surface"].center().x(), A["surface"].bottom() - 1)}
+    for key, pt in spots.items():
+        assert tab.preview.key_at(pt) == key, key                 # clicking that part finds that color
+        QTest.mouseClick(tab.preview, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, pt.toPoint())
+        assert tab.sel == key and tab.rows[key].property("selected"), key
+
+
+def test_a_worked_out_color_can_be_your_own_then_auto_again(window, qapp):
+    page, tab = _colors(window, qapp)
+    row = tab.rows["border"]
+    assert row.status.text() == "Auto · from Panels" and row.reset.isHidden()
+    tab._pick("border", "#FF00AA")
+    assert window.appearance.overrides == {"border": "#FF00AA"} and window.palette.border == "#FF00AA"
+    assert row.status.text() == "Your color" and not row.reset.isHidden()
+    assert not any(b.isChecked() for b in tab.presets.values())    # no longer exactly a preset
+    row.reset.click()
+    assert window.appearance.overrides == {} and row.status.text() == "Auto · from Panels"
+    tab._pick("bg", "#101010")                                      # a main color changes the colors themselves
+    assert window.appearance.colours.bg == "#101010" and tab.rows["bg"].status.text() == "Your color"
+
+
+def test_presets_show_their_colors_and_which_is_in_use(window, qapp):
+    from music_scout.app.theme import PRESETS
+    page, tab = _colors(window, qapp)
+    assert [n for n, b in tab.presets.items() if b.isChecked()] == ["Charcoal"]
+    assert all(not b.icon().isNull() for b in tab.presets.values())
+    tab.presets["Light"].click()
+    assert window.appearance.colours == PRESETS["Light"]
+    assert [n for n, b in tab.presets.items() if b.isChecked()] == ["Light"]
+    assert tab.rows["bg"].status.text() == "From the Light preset"
+
+
+def test_locked_colors_say_why(window, qapp):
+    page, tab = _colors(window, qapp)
+    page._set(high_contrast=True)
+    for k, r in tab.rows.items():
+        assert not r.swatch.isEnabled() and r.status.text().startswith("High contrast"), k
+    assert "high contrast replaces it" in tab.hint.text()
+    page._set(high_contrast=False)
+    assert all(r.swatch.isEnabled() for r in tab.rows.values())
+
+
+def test_numbers_match_the_list(window, qapp):
+    page, tab = _colors(window, qapp)
+    tab.labels_btn.click()
+    assert tab.preview.numbers and all(not r.number.isHidden() for r in tab.rows.values())
+    spots = tab.preview._badge_spots(tab.preview._areas, 16)
+    assert set(spots) == set(tab.rows)
+    pts = list(spots.values())
+    assert all(abs(a[0] - b[0]) > 8 or abs(a[1] - b[1]) > 8 for i, a in enumerate(pts) for b in pts[i + 1:])
+    tab.labels_btn.click()
+    assert not tab.preview.numbers and all(r.number.isHidden() for r in tab.rows.values())
+
+
+def test_the_preview_grows_with_the_text_size(window, qapp):
+    from dataclasses import replace
+    page, tab = _colors(window, qapp)
+    small = tab.preview.sizeHint().height()
+    window.preview_appearance(replace(window.appearance, size=150), now=True)
+    _pump(qapp, 0.05)
+    assert tab.preview.sizeHint().height() > small

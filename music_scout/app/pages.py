@@ -1,0 +1,1058 @@
+"""The window's pages: Today, the run in progress, Past playlists, Reports, Likes and dislikes, Settings.
+(Appearance is in appearance_page.py.)"""
+from __future__ import annotations
+
+import datetime as dt
+import re
+
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtWidgets import (QAbstractItemView, QBoxLayout, QComboBox, QFrame, QGridLayout,
+                               QHBoxLayout, QHeaderView, QInputDialog, QLineEdit, QListWidget, QListWidgetItem,
+                               QMessageBox, QPlainTextEdit, QProgressBar, QScrollArea, QSlider, QSpinBox,
+                               QTableWidget, QTableWidgetItem, QTextBrowser, QVBoxLayout, QWidget)
+
+from .. import appdata
+from ..runner import DISCOGS_KEY
+from ..settings import client_id_problem, redirect_problem
+from .qtbits import Elided, ResponsiveGrid, Segmented, button, button_row, card, check_with_note, frame, label, open_link, open_path
+
+
+class Page(QScrollArea):
+    """A scrolling page with a heading. Subclasses fill self.body and implement refresh()."""
+
+    def __init__(self, win, title: str, subtitle: str = ""):
+        super().__init__()
+        self.win = win
+        self.setWidgetResizable(True)
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        inner = QWidget()
+        inner.setObjectName("page")
+        self.setWidget(inner)
+        self.body = QVBoxLayout(inner)
+        self.body.setContentsMargins(28, 22, 28, 20)
+        self.body.setSpacing(16)
+        self.head = QBoxLayout(QBoxLayout.Direction.LeftToRight)
+        self.head.setSpacing(12)
+        titles = QVBoxLayout()
+        titles.setSpacing(2)
+        self.title = label(title, "h1")
+        self.subtitle = label(subtitle, "muted")
+        titles.addWidget(self.title)
+        titles.addWidget(self.subtitle)
+        self.head.addLayout(titles, 1)
+        # The page's buttons: beside the title, under it when narrow, and one under another when even a
+        # row of them doesn't fit (a large text size, or a wide font).
+        self.actions = QBoxLayout(QBoxLayout.Direction.LeftToRight)
+        self.actions.setSpacing(8)
+        self.actions.addStretch(1)
+        self.head.addLayout(self.actions)
+        self.head.setAlignment(self.actions, Qt.AlignmentFlag.AlignBottom)
+        self.body.addLayout(self.head)
+        self._reflows = []
+        self.reflow(self.head, 75)
+        self.reflow(self.actions, 0)
+
+    # ---- fitting the window -----------------------------------------------------------------------------
+    def add_action(self, w) -> None:
+        self.actions.addWidget(w)
+
+    def reflow(self, layout: QBoxLayout, chars: int, on_change=None) -> None:
+        """Lay this row out side by side when the page is at least `chars` average characters wide, else one
+        under the other. Counting in characters means a bigger text size switches earlier."""
+        self._reflows.append((layout, chars, on_change))
+
+    def apply_reflow(self) -> None:
+        width = self.viewport().width() - 56
+        cw = max(self.fontMetrics().averageCharWidth(), 1)
+        for layout, chars, on_change in self._reflows:
+            # Side by side needs the room each part asks for; fonts differ between computers, so this is
+            # checked as well as the width in characters.
+            side_by_side = sum(layout.itemAt(i).minimumSize().width() for i in range(layout.count())) \
+                + layout.spacing() * max(layout.count() - 1, 0)
+            narrow = width < max(chars * cw, side_by_side)
+            want = QBoxLayout.Direction.TopToBottom if narrow else QBoxLayout.Direction.LeftToRight
+            if layout.direction() != want:
+                layout.setDirection(want)
+                if on_change:
+                    on_change(narrow)
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self.apply_reflow()
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        self.apply_reflow()
+
+    @property
+    def ctx(self):
+        return self.win.ctx
+
+    def refresh(self) -> None:
+        pass
+
+
+def _date(d: dt.date) -> str:
+    return f"{d:%b} {d.day}"
+
+
+def _fans(n) -> str:
+    return f"{n:,}" if isinstance(n, int) else "–"
+
+
+# ======================================================================================================
+class TodayPage(Page):
+    def __init__(self, win):
+        super().__init__(win, "Today")
+        self.open_playlist = button("Open playlist in Spotify", slot=lambda: open_link(self._playlist or ""))
+        self.preview_btn = button("Preview (no playlist)", slot=lambda: win.start_run(dry_run=True),
+                                  tip="Find and check artists and write a report, without making a playlist")
+        self.run_btn = button("Run now", "primary", slot=lambda: win.start_run(dry_run=False))
+        for b in (self.open_playlist, self.preview_btn, self.run_btn):
+            self.add_action(b)
+
+        c1, self.c1v, self.c1s = card("Last playlist", "–")
+        c2, self.c2v, self.c2s = card("Where today's picks came from", "–")
+        c3, self.c3v, self.c3s = card("Mainstream cutoff", "–")
+        self.cards = ResponsiveGrid([c1, c2, c3], 22, max_cols=3, spacing=6)   # stacks when narrow
+        self.body.addWidget(self.cards)
+
+        row = QBoxLayout(QBoxLayout.Direction.LeftToRight)
+        row.setSpacing(16)
+        self.table = QTableWidget(0, 5)
+        self.table.setHorizontalHeaderLabels(["Artist and tracks", "Because you like", "Fans", "Human-made", "Your verdict"])
+        self.table.verticalHeader().setVisible(False)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.setWordWrap(True)
+        self.table.setShowGrid(False)
+        h = self.table.horizontalHeader()
+        h.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        h.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        for i in (2, 3, 4):
+            h.setSectionResizeMode(i, QHeaderView.ResizeMode.ResizeToContents)
+        # Names never shrink to "n…": below this width per column the table scrolls sideways instead.
+        h.setMinimumSectionSize(self.fontMetrics().averageCharWidth() * 14)
+        self.table.itemSelectionChanged.connect(self._show_detail)
+        self.table.setMinimumHeight(360)
+        row.addWidget(self.table, 3)
+
+        self.detail, dl = frame("panel")
+        self.detail.setMinimumWidth(260)
+        self.detail.setMaximumWidth(360)
+        self.d_name = label("", "h2")
+        self.d_because = label("", "muted")
+        self.d_checks = label("")
+        self.d_tracks = label("", "small")
+        self.d_open = button("Open artist in Spotify", slot=lambda: open_link(self._artist_url or ""))
+        for w in (self.d_name, self.d_because, label("Why it looks human-made", "small"), self.d_checks,
+                  self.d_tracks):
+            dl.addWidget(w)
+        dl.addStretch(1)
+        dl.addWidget(self.d_open)
+        row.addWidget(self.detail, 1)
+        self.body.addLayout(row, 1)
+        self.reflow(row, 115, lambda narrow: self.detail.setMaximumWidth(16777215 if narrow else 360))
+
+        self.empty = label("No runs yet. Press Preview to see what Music Scout would pick, or Run now to make your "
+                           "first playlist.", "muted")
+        self.body.addWidget(self.empty)
+
+        foot = QBoxLayout(QBoxLayout.Direction.LeftToRight)
+        self.where = Elided("", "small")   # a long folder path ends in … rather than widening the page
+        foot.addWidget(self.where, 1)
+        foot.addWidget(button("Open reports folder", slot=lambda: open_path(self.ctx.paths.reports)))
+        self.open_report = button("Open this report", slot=self._open_report)
+        foot.addWidget(self.open_report)
+        self.body.addLayout(foot)
+        self.reflow(foot, 90)
+        self._picks, self._playlist, self._artist_url, self._report = [], None, None, None
+
+    def refresh(self) -> None:
+        ctx = self.ctx
+        today = dt.date.today()
+        self.title.setText(f"Today · {today:%A}, {_date(today)}")
+        self.where.set_full(f"Your data: {ctx.paths.home}")
+        reports = appdata.list_reports(ctx.paths.reports)
+        latest = reports[0] if reports else None
+        self._report = latest.path if latest else None
+        summary = appdata.parse_report(appdata.read_report(latest.path)) if latest else appdata.ReportSummary()
+        self._playlist = summary.playlist_url
+        self.open_playlist.setEnabled(bool(self._playlist))
+        self.open_report.setEnabled(bool(latest))
+        self._picks = summary.picks
+        n_tracks = sum(len(p.tracks) for p in summary.picks)
+        if latest:
+            kind = "Preview" if latest.preview else "Playlist"
+            when = "today" if latest.date == today else _date(latest.date)
+            self.subtitle.setText(f"{kind} from {when} · {len(summary.picks)} new artists · {n_tracks} tracks"
+                                  + (f" · stopped early: {summary.stopped_early}" if summary.stopped_early else ""))
+        else:
+            self.subtitle.setText("Nothing yet")
+        self.cards.setVisible(self.win.appearance.show_cards)
+
+        fb, _ = appdata.open_feedback(ctx.paths)
+        rows = appdata.playlist_rows(fb, today) if fb else []
+        last = next((r for r in rows if r.created < today), rows[0] if rows else None)
+        if last:
+            self.c1v.setText(f"{_date(last.created)} · {len(last.hits)} of {last.artists} hits")
+            self.c1s.setText(f"{last.removed} removed · {last.waiting} waiting for a reaction")
+        else:
+            self.c1v.setText("–")
+            self.c1s.setText("Shows here once you've made a playlist")
+        own = sum(1 for p in summary.picks if not p.learned)
+        self.c2v.setText(f"{own} + {len(summary.picks) - own}" if summary.picks else "–")
+        self.c2s.setText(f"{own} from your top artists · {len(summary.picks) - own} from past hits"
+                         if summary.picks else "")
+        text = appdata.read_report(latest.path) if latest else ""
+        m = re.search(r"^Mainstream cutoff[^\n]*?([\d,]{3,}) ", text, re.M)
+        self.c3v.setText(f"{m.group(1)} fans" if m else ("No limit" if "cutoff: none" in text else "–"))
+        self.c3s.setText("Artists with more fans are skipped" if m else "")
+
+        plus, minus = appdata.Opinions(ctx.paths.data).read()
+        self._fill_table(summary.picks, plus, minus)
+        has = bool(summary.picks)
+        self.table.setVisible(has)
+        self.detail.setVisible(has)
+        self.empty.setVisible(not has)
+        if latest and not has:
+            self.empty.setText("The latest run found no new artists. Its report says why.")
+        if has:
+            self.table.selectRow(0)
+        busy = self.win.running
+        self.run_btn.setEnabled(not busy)
+        self.preview_btn.setEnabled(not busy)
+
+    def _fill_table(self, picks, plus, minus) -> None:
+        from ..util import norm
+        cols = set(self.win.appearance.columns)
+        for r in range(self.table.rowCount()):
+            old = self.table.cellWidget(r, 4)
+            if old is not None:
+                old.hide()
+        self.table.setRowCount(0)
+        self.table.setRowCount(len(picks))
+        for r, p in enumerate(picks):
+            name = QTableWidgetItem(p.name + ("\n" + " · ".join(p.tracks) if p.tracks else ""))
+            name.setToolTip(p.name)
+            self.table.setItem(r, 0, name)
+            self.table.setItem(r, 1, QTableWidgetItem(p.because + (" (past hits)" if p.learned else "")))
+            fans = QTableWidgetItem(_fans(p.audience))
+            fans.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            self.table.setItem(r, 2, fans)
+            score = "unverified" if not p.verified else (f"score {p.score}" if p.score is not None else "–")
+            self.table.setItem(r, 3, QTableWidgetItem(score))
+            self.table.setCellWidget(r, 4, self._verdict_cell(p.name, norm(p.name), plus, minus))
+        for i, key in ((1, "because"), (2, "fans"), (3, "check"), (4, "verdict")):
+            self.table.setColumnHidden(i, key not in cols)
+        self.table.resizeRowsToContents()
+
+    def _verdict_cell(self, name, key, plus, minus) -> QWidget:
+        w = QWidget()
+        lay = QHBoxLayout(w)
+        lay.setContentsMargins(4, 2, 4, 2)
+        lay.setSpacing(6)
+        ops = appdata.Opinions(self.ctx.paths.data)
+
+        def set_(op):
+            self.win.change_files("feedback.txt", lambda: ops.set(name, op))
+            self.win.refresh_all()
+        if key in plus:
+            lay.addWidget(button("✓ Liked", "chipLiked", lambda: set_(None), "Click to take it back"))
+        elif key in minus:
+            lay.addWidget(button("✕ Not for me", "chipNot", lambda: set_(None), "Click to take it back"))
+        else:
+            like = button("✓", "mini", lambda: set_("+"), f"Like {name}: more like them in future")
+            nope = button("✕", "mini", lambda: set_("-"), f"Not for me: {name} is never recommended again")
+            like.setAccessibleName(f"Like {name}")
+            nope.setAccessibleName(f"Not for me: {name}")
+            lay.addWidget(like)
+            lay.addWidget(nope)
+        lay.addStretch(1)
+        return w
+
+    def _show_detail(self) -> None:
+        rows = self.table.selectionModel().selectedRows()
+        if not rows or rows[0].row() >= len(self._picks):
+            return
+        p = self._picks[rows[0].row()]
+        self.d_name.setText(p.name)
+        self.d_because.setText(("Found through " + p.because if p.because else "")
+                               + (" (past hits you liked)" if p.learned else ""))
+        checks = [c.strip() for c in p.checks.split(";") if c.strip()]
+        self.d_checks.setText("\n".join(checks) if checks else "No details in the report.")
+        self.d_tracks.setText("Tracks: " + "; ".join(p.tracks) if p.tracks else "")
+        self._artist_url = p.url
+        self.d_open.setEnabled(bool(p.url))
+
+    def _open_report(self) -> None:
+        if self._report:
+            self.win.show_report(self._report)
+
+
+# ======================================================================================================
+STEPS = [("library", "Read your listening"), ("learning", "Learn from your reactions"),
+         ("candidates", "Find new artists"), ("checking", "Check and pick artists"), ("saving", "Save playlist and report")]
+WEIGHT = {"library": (0, 15), "learning": (15, 22), "candidates": (22, 30), "checking": (30, 95), "saving": (95, 100)}
+
+
+class RunPage(Page):
+    def __init__(self, win):
+        super().__init__(win, "Making today's playlist",
+                         "You can switch to other pages while it runs. It keeps going until it's done.")
+        self.stop_btn = button("Stop run", slot=win.stop_run)
+        self.add_action(self.stop_btn)
+        box, lay = frame("panel", spacing=12, margins=(20, 18, 20, 18))
+        top = QHBoxLayout()
+        self.stage = label("Starting…", "h2")
+        self.step_of = label("", "muted", wrap=False)
+        top.addWidget(self.stage, 1)
+        top.addWidget(self.step_of)
+        lay.addLayout(top)
+        self.bar = QProgressBar()
+        self.bar.setRange(0, 100)
+        self.bar.setTextVisible(False)
+        self.bar.setFixedHeight(8)
+        self.bar.setAccessibleName("Run progress")
+        lay.addWidget(self.bar)
+        steps = QBoxLayout(QBoxLayout.Direction.LeftToRight)
+        steps.setSpacing(10)
+        self.step_labels = {}
+        for key, text in STEPS:
+            f, fl = frame("inner", spacing=2, margins=(10, 8, 10, 8))
+            t = label(text)
+            fl.addWidget(t)
+            steps.addWidget(f, 1)
+            self.step_labels[key] = (f, t)
+        lay.addLayout(steps)
+        self.reflow(steps, 110)
+        self.body.addWidget(box)
+
+        row = QBoxLayout(QBoxLayout.Direction.LeftToRight)
+        row.setSpacing(16)
+        picked, pl = frame("panel")
+        pl.addWidget(label("Picked so far", "h2"))
+        self.picked = label("", wrap=True)
+        pl.addWidget(self.picked)
+        pl.addStretch(1)
+        picked.setMinimumWidth(280)
+        row.addWidget(picked, 1)
+        logbox, ll = frame("panel")
+        ll.addWidget(label("Details", "h2"))
+        self.log = QPlainTextEdit()
+        self.log.setObjectName("log")
+        self.log.setReadOnly(True)
+        self.log.setMaximumBlockCount(3000)
+        self.log.setMinimumHeight(260)
+        ll.addWidget(self.log)
+        row.addWidget(logbox, 2)
+        self.body.addLayout(row, 1)
+        self.reflow(row, 100)
+        self._names = []
+
+    def start(self, dry_run: bool) -> None:
+        self.title.setText("Making a preview" if dry_run else "Making today's playlist")
+        self.stage.setText("Starting…")
+        self.step_of.setText("")
+        self.bar.setValue(0)
+        self.log.clear()
+        self._names = []
+        self.picked.setText("None yet")
+        self.stop_btn.setEnabled(True)
+        self.stop_btn.setText("Stop run")
+        self._mark(None)
+
+    def on_log(self, line: str) -> None:
+        self.log.appendPlainText(line.rstrip("\n"))
+        m = re.match(r"\s+\+ (.+?) \((?:verified|unverified)", line)
+        if m:
+            self._names.append(m.group(1))
+            self.picked.setText(" · ".join(self._names))
+        if "Opening your browser to sign in" in line:
+            self.stage.setText("Waiting for you to sign in to Spotify in your browser…")
+
+    def on_progress(self, stage: str, done: int, total: int) -> None:
+        lo, hi = WEIGHT.get(stage, (0, 0))
+        frac = (done / total) if total else 0
+        self.bar.setValue(int(lo + (hi - lo) * frac))
+        text = dict(STEPS).get(stage, stage)
+        if stage == "checking" and total:
+            text += f" · {done} of {total}"
+        self.stage.setText(text)
+        keys = [k for k, _ in STEPS]
+        if stage in keys:
+            self.step_of.setText(f"Step {keys.index(stage) + 1} of {len(keys)}")
+        self._mark(stage)
+
+    def stopping(self) -> None:
+        self.stop_btn.setEnabled(False)
+        self.stop_btn.setText("Stopping…")
+        self.stage.setText("Stopping after the current artist…")
+
+    def _mark(self, current: str | None) -> None:
+        keys = [k for k, _ in STEPS]
+        idx = keys.index(current) if current in keys else -1
+        for i, k in enumerate(keys):
+            f, t = self.step_labels[k]
+            state = "done" if i < idx else ("now" if i == idx else "todo")
+            t.setText(("✓ " if state == "done" else "") + dict(STEPS)[k])
+            t.setObjectName("ok" if state == "done" else ("h2" if state == "now" else "muted"))
+            t.style().unpolish(t)
+            t.style().polish(t)
+
+
+# ======================================================================================================
+class PlaylistsPage(Page):
+    def __init__(self, win):
+        super().__init__(win, "Past playlists",
+                         "How each playlist did. A hit is an artist you liked, saved, followed or kept playing; "
+                         "removed means you took a track out.")
+        c1, self.c1v, self.c1s = card("Playlists made", "–")
+        c2, self.c2v, self.c2s = card("Artists recommended", "–", "Never the same one twice")
+        c3, self.c3v, self.c3s = card("Best recent playlist", "–")
+        self.cards = ResponsiveGrid([c1, c2, c3], 22, max_cols=3, spacing=6)   # stacks when narrow
+        self.body.addWidget(self.cards)
+        row = QBoxLayout(QBoxLayout.Direction.LeftToRight)
+        row.setSpacing(16)
+        self.table = QTableWidget(0, 6)
+        self.table.setHorizontalHeaderLabels(["Playlist", "Artists", "Hits", "Removed", "Waiting", "No interest"])
+        self.table.verticalHeader().setVisible(False)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.setShowGrid(False)
+        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        self.table.itemSelectionChanged.connect(self._show)
+        self.table.setMinimumHeight(300)
+        row.addWidget(self.table, 3)
+        side, sl = frame("panel")
+        self.side = side
+        side.setMinimumWidth(260)
+        side.setMaximumWidth(360)
+        self.s_title = label("", "h2")
+        self.s_nums = label("", "muted")
+        self.s_hits = label("", "small")
+        self.s_open = button("Open in Spotify", slot=lambda: open_link(self._sel.url if self._sel else ""))
+        self.s_report = button("Open its report", slot=self._open_report)
+        for w in (self.s_title, self.s_nums, self.s_hits):
+            sl.addWidget(w)
+        sl.addStretch(1)
+        sl.addWidget(self.s_open)
+        sl.addWidget(self.s_report)
+        row.addWidget(side, 1)
+        self.body.addLayout(row, 1)
+        self.reflow(row, 100, lambda narrow: self.side.setMaximumWidth(16777215 if narrow else 360))
+        self.msg = label("", "muted")
+        self.body.addWidget(self.msg)
+        later, ll = frame("dashed")
+        ll.addWidget(label("Hits over time (coming in a later version)", "h2"))
+        ll.addWidget(label("A chart of hits and removals per playlist will go here.", "muted"))
+        self.body.addWidget(later)
+        self._rows, self._sel = [], None
+
+    def refresh(self) -> None:
+        fb, why = appdata.open_feedback(self.ctx.paths)
+        today = dt.date.today()
+        self._rows = appdata.playlist_rows(fb, today) if fb else []
+        self.msg.setText(why or "")
+        self.msg.setVisible(bool(why))
+        self.cards.setVisible(self.win.appearance.show_cards)
+        if fb:
+            self.c1v.setText(str(len(fb.data["playlists"])))
+            self.c1s.setText("Since you started")
+            self.c2v.setText(str(sum(1 for a in fb.data["artists"].values() if a["recommended"])))
+        recent = [r for r in self._rows[:6] if r.created < today]
+        best = max(recent, key=lambda r: (len(r.hits), r.created), default=None)
+        self.c3v.setText(f"{_date(best.created)} · {len(best.hits)} hits" if best else "–")
+        self.c3s.setText(f"{best.removed} removed" if best else "")
+        self.table.setRowCount(len(self._rows))
+        for i, r in enumerate(self._rows):
+            vals = [f"Scout · {_date(r.created)}" + (" (new today)" if r.created == today else ""), str(r.artists),
+                    str(len(r.hits)), str(r.removed), str(r.waiting), str(r.no_interest)]
+            for j, v in enumerate(vals):
+                it = QTableWidgetItem(v)
+                if j:
+                    it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                self.table.setItem(i, j, it)
+        if self._rows:
+            self.table.selectRow(0)
+        else:
+            self._sel = None
+            self.s_title.setText("No playlists yet")
+            self.s_nums.setText("")
+            self.s_hits.setText("")
+            self.s_open.setEnabled(False)
+            self.s_report.setEnabled(False)
+
+    def _show(self) -> None:
+        rows = self.table.selectionModel().selectedRows()
+        if not rows or rows[0].row() >= len(self._rows):
+            return
+        r = self._sel = self._rows[rows[0].row()]
+        self.s_title.setText(f"Scout · {_date(r.created)}")
+        self.s_nums.setText(f"{len(r.hits)} hits · {r.some_interest} some interest · {r.removed} removed · "
+                            f"{r.waiting} waiting · {r.no_interest} no interest")
+        self.s_hits.setText("Hits: " + ", ".join(r.hits) if r.hits else "No hits yet.")
+        self.s_open.setEnabled(True)
+        self.s_report.setEnabled(self._report_for(r) is not None)
+
+    def _report_for(self, r):
+        for e in appdata.list_reports(self.ctx.paths.reports):
+            if e.date == r.created and not e.preview:
+                return e.path
+        return None
+
+    def _open_report(self) -> None:
+        if self._sel and self._report_for(self._sel):
+            self.win.show_report(self._report_for(self._sel))
+
+
+# ======================================================================================================
+class ReportsPage(Page):
+    def __init__(self, win):
+        super().__init__(win, "Reports", "One report per run, plus previews. Kept in your reports folder.")
+        self.add_action(button("Open reports folder", slot=lambda: open_path(self.ctx.paths.reports)))
+        self.add_action(button("Delete old previews…", slot=self._delete_previews))
+        row = QBoxLayout(QBoxLayout.Direction.LeftToRight)
+        row.setSpacing(16)
+        left, ll = frame("panel")
+        self.list_panel = left
+        left.setMinimumWidth(250)
+        left.setMaximumWidth(330)
+        self.filter = Segmented([("all", "All"), ("runs", "Runs"), ("previews", "Previews")], "all")
+        self.filter.changed.connect(lambda _: self._fill())
+        ll.addWidget(self.filter)
+        self.list = QListWidget()
+        self.list.currentRowChanged.connect(self._show)
+        ll.addWidget(self.list, 1)
+        row.addWidget(left, 1)
+        right, rl = frame("panel")
+        self.file = Elided("", "mono")
+        rl.addWidget(self.file)
+        rl.addWidget(button_row(button("Open in editor", slot=lambda: self._cur and open_path(self._cur)),
+                                button("Show in folder", slot=lambda: open_path(self.ctx.paths.reports))))
+        self.view = QTextBrowser()
+        self.view.setOpenLinks(False)
+        self.view.anchorClicked.connect(lambda u: open_link(u.toString()))
+        self.view.setMinimumHeight(420)
+        rl.addWidget(self.view, 1)
+        row.addWidget(right, 3)
+        self.body.addLayout(row, 1)
+        self.reflow(row, 100, lambda narrow: self.list_panel.setMaximumWidth(16777215 if narrow else 330))
+        self._entries, self._shown, self._cur, self._want = [], [], None, None
+
+    def refresh(self) -> None:
+        self._entries = appdata.list_reports(self.ctx.paths.reports)
+        self._fill()
+
+    def select(self, path) -> None:
+        self._want = path
+        self.filter.set("all")
+        self.refresh()
+
+    def _fill(self) -> None:
+        mode = next((k for k, b in self.filter.buttons.items() if b.isChecked()), "all")
+        self._shown = [e for e in self._entries
+                       if mode == "all" or (mode == "previews") == e.preview]
+        self.list.blockSignals(True)
+        self.list.clear()
+        for e in self._shown:
+            QListWidgetItem(e.label, self.list)
+        self.list.blockSignals(False)
+        idx = 0
+        if self._want is not None:
+            idx = next((i for i, e in enumerate(self._shown) if e.path == self._want), 0)
+            self._want = None
+        if self._shown:
+            self.list.setCurrentRow(idx)
+            self._show(idx)
+        else:
+            self._cur = None
+            self.file.set_full("")
+            self.view.setMarkdown("No reports yet. They appear here after each run or preview.")
+
+    def _show(self, i: int) -> None:
+        if not 0 <= i < len(self._shown):
+            return
+        e = self._shown[i]
+        self._cur = e.path
+        self.file.set_full(e.path.name)
+        self.view.setMarkdown(appdata.read_report(e.path) or "This report couldn't be read.")
+
+    def _delete_previews(self) -> None:
+        previews = [e for e in self._entries if e.preview]
+        old = previews[1:]   # keep the newest preview
+        if not old:
+            QMessageBox.information(self, "Music Scout", "There are no old previews to delete. The newest preview "
+                                                        "is always kept.")
+            return
+        if QMessageBox.question(self, "Delete old previews",
+                                f"Delete {len(old)} preview report{'s' if len(old) != 1 else ''}? Reports from real "
+                                f"runs and the newest preview are kept.") != QMessageBox.StandardButton.Yes:
+            return
+        failed = []
+        for e in old:
+            try:
+                e.path.unlink(missing_ok=True)
+            except OSError:
+                failed.append(e.path.name)
+        self.refresh()
+        if failed:
+            self.win.change_failed(f"{len(failed)} preview report{'s' if len(failed) != 1 else ''} "
+                                   f"({', '.join(failed[:3])}{'…' if len(failed) > 3 else ''})")
+
+
+def and_list(items: list[str]) -> str:
+    """'a', 'a and b', 'a, b and c'."""
+    if len(items) <= 1:
+        return "".join(items)
+    return ", ".join(items[:-1]) + " and " + items[-1]
+
+
+def env_note(names: list[str]) -> str:
+    """The note shown when .env sets something that Settings also holds."""
+    if not names:
+        return ""
+    one = len(names) == 1
+    return (f"Your .env file sets the {and_list(names)}, which {'wins' if one else 'win'} over what's saved here. "
+            f"Delete {'that line' if one else 'those lines'} from .env to use {'this' if one else 'these'}.")
+
+
+# ======================================================================================================
+MAX_LIST_ROWS = 300
+
+
+class ArtistList(QFrame):
+    """A titled, searchable list of artists with one action for the ones you select. A plain list widget, so
+    it stays quick with thousands of artists."""
+    def __init__(self, title: str, note: str, action_text: str, on_action, searchable: bool = False,
+                 empty_text: str = "No artists here yet."):
+        super().__init__()
+        self.setObjectName("panel")
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setSpacing(8)
+        head = QHBoxLayout()
+        if title:
+            head.addWidget(label(title, "h2"), 1)
+        else:
+            head.addStretch(1)
+        self.count = label("", "small", wrap=False)
+        head.addWidget(self.count)
+        lay.addLayout(head)
+        if note:
+            lay.addWidget(label(note, "small"))
+        self.search = None
+        if searchable:
+            self.search = QLineEdit()
+            self.search.setPlaceholderText("Search")
+            self.search.setAccessibleName(f"Search {title.lower()}")
+            self.search.textChanged.connect(lambda _: self._fill())
+            lay.addWidget(self.search)
+        self.list = QListWidget()
+        self.list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.list.setAccessibleName(title or note or "Artists")
+        self.list.setMinimumHeight(260)
+        self.list.setWordWrap(True)
+        self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.list.itemSelectionChanged.connect(self._selection)
+        self.list.itemDoubleClicked.connect(lambda _: self._act())
+        lay.addWidget(self.list, 1)
+        # An empty list shows a plain note in its place, so "nothing here" never looks like an artist row
+        self.empty = label("", "muted")
+        self.empty.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop)
+        self.empty.setContentsMargins(8, 24, 8, 8)
+        self.empty.setMinimumHeight(260)
+        self.empty.hide()
+        lay.addWidget(self.empty, 1)
+        self.empty_text = empty_text
+        self.action = button(action_text, slot=self._act)
+        self.action.setEnabled(False)
+        row = QHBoxLayout()
+        row.addStretch(1)
+        row.addWidget(self.action)
+        lay.addLayout(row)
+        self.action_text, self.on_action = action_text, on_action
+        self._items = []
+
+    def set_items(self, items: list[tuple[str, str]]) -> None:
+        self._items = items
+        self.count.setText(f"{len(items)} artist{'s' if len(items) != 1 else ''}")
+        self._fill()
+
+    def _fill(self) -> None:
+        q = (self.search.text().strip().lower() if self.search else "")
+        self.list.clear()
+        matches = [it for it in self._items if q in it[0].lower()]
+        shown = matches[:MAX_LIST_ROWS]   # thousands of rows are slow to lay out; search finds the rest
+        self.list.setUpdatesEnabled(False)
+        for name, detail in shown:
+            it = QListWidgetItem(name + (f"\n{detail}" if detail else ""))
+            it.setData(Qt.ItemDataRole.UserRole, name)
+            it.setToolTip(detail or name)
+            self.list.addItem(it)
+        self.empty.setText(self.empty_text if not q else f"No artist matches “{self.search.text().strip()}”.")
+        self.list.setVisible(bool(shown))
+        self.empty.setVisible(not shown)
+        if len(matches) > len(shown):
+            it = QListWidgetItem(f"…and {len(matches) - len(shown):,} more: search to find one")
+            it.setFlags(Qt.ItemFlag.NoItemFlags)
+            self.list.addItem(it)
+        self.list.setUpdatesEnabled(True)
+        self._selection()
+
+    def _selected(self) -> list[str]:
+        return [it.data(Qt.ItemDataRole.UserRole) for it in self.list.selectedItems()
+                if it.data(Qt.ItemDataRole.UserRole)]
+
+    def _selection(self) -> None:
+        n = len(self._selected())
+        self.action.setEnabled(n > 0)
+        self.action.setText(self.action_text + (f" ({n})" if n > 1 else ""))
+
+    def _act(self) -> None:
+        names = self._selected()
+        if names:
+            self.on_action(names)
+
+
+class LikesPage(Page):
+    def __init__(self, win):
+        super().__init__(win, "Likes and dislikes",
+                         "What Music Scout has learned from your playlists. Changes here apply from the next run.")
+        c1, self.c1v, _ = card("Hits learned", "–", "Similar artists get a boost")
+        c2, self.c2v, _ = card("Not for me", "–", "Never suggested again")
+        c3, self.c3v, _ = card("Never recommend", "–", "Artists you already know")
+        self.cards = ResponsiveGrid([c1, c2, c3], 22, max_cols=3, spacing=6)   # stacks when narrow
+        self.body.addWidget(self.cards)
+        self.msg = label("", "muted")
+        self.body.addWidget(self.msg)
+        row = QBoxLayout(QBoxLayout.Direction.LeftToRight)
+        row.setSpacing(16)
+        self.liked = ArtistList("Liked", "Artists from your playlists that you liked, saved, followed or kept "
+                                "playing. Select one or more to change your mind.", "Not for me", self._not_for_me,
+                                searchable=True, empty_text="No liked artists yet. They appear after you react "
+                                                            "to a Scout playlist.")
+        self.nope = ArtistList("Not for me", "You removed one of their tracks or marked them. They won't be "
+                               "suggested again.", "Allow again", self._allow, searchable=True,
+                               empty_text="No artists marked as not for you.")
+        never = QFrame()
+        never.setObjectName("panel")
+        nl = QVBoxLayout(never)
+        nl.setContentsMargins(16, 14, 16, 14)
+        nl.setSpacing(8)
+        nl.addWidget(label("Never recommend", "h2"))
+        nl.addWidget(label("Artists you already know but haven't saved on Spotify.", "small"))
+        add = QHBoxLayout()
+        self.new_name = QLineEdit()
+        self.new_name.setPlaceholderText("Artist name")
+        self.new_name.setAccessibleName("Artist name to never recommend")
+        self.new_name.returnPressed.connect(self._add_never)
+        add.addWidget(self.new_name, 1)
+        add.addWidget(button("Add", "primary", self._add_never))
+        nl.addLayout(add)
+        self.never = ArtistList("", "", "Remove", self._remove_never,
+                                empty_text="No artists yet. Add one above to keep them out of your playlists.")
+        self.never.setObjectName("plain")
+        self.never.layout().setContentsMargins(0, 0, 0, 0)
+        self.never.list.setMinimumHeight(200)
+        nl.addWidget(self.never, 1)
+        for w in (self.liked, self.nope, never):
+            row.addWidget(w, 1)
+        self.body.addLayout(row, 1)
+        self.reflow(row, 120)
+
+    def refresh(self) -> None:
+        data, why = appdata.likes_cached(self.ctx.paths, dt.date.today())
+        self.msg.setText(why or "")
+        self.msg.setVisible(bool(why))
+        self.cards.setVisible(self.win.appearance.show_cards)
+        self.c1v.setText(str(len(data.liked)))
+        self.c2v.setText(str(len(data.not_for_me)))
+        self.c3v.setText(str(len(data.never)))
+        def picked(iso: str) -> str:
+            try:
+                return " · picked " + _date(dt.date.fromisoformat(iso))
+            except ValueError:
+                return ""
+        self.liked.set_items([(r.name, r.detail + picked(r.when)) for r in data.liked])
+        self.nope.set_items([(r.name, r.detail) for r in data.not_for_me])
+        self.never.set_items([(n, "") for n in data.never])
+
+    def _not_for_me(self, names: list[str]) -> None:
+        ops = appdata.Opinions(self.ctx.paths.data)
+        self.win.change_files("feedback.txt", lambda: [ops.set(name, "-") for name in names])
+
+    def _allow(self, names: list[str]) -> None:
+        from ..util import norm
+        ops = appdata.Opinions(self.ctx.paths.data)
+        _, minus = ops.read()
+        removed = [n for n in names if norm(n) not in minus]
+        if removed and QMessageBox.question(
+                self, "Allow again",
+                f"Allow {', '.join(removed[:5])}{' and more' if len(removed) > 5 else ''} again? Music Scout will "
+                f"count {'them' if len(removed) > 1 else 'this artist'} as liked, so similar artists can come up "
+                f"again.") != QMessageBox.StandardButton.Yes:
+            return
+        # only your '-' mark: just take it back
+        self.win.change_files("feedback.txt",
+                              lambda: [ops.set(name, None if norm(name) in minus else "+") for name in names])
+
+    def _add_never(self) -> None:
+        name = appdata.clean_name(self.new_name.text())
+        if not name:
+            return
+        if self.win.change_files("known_artists.txt", lambda: appdata.NeverList(self.ctx.paths.data).add(name)):
+            self.new_name.clear()
+
+    def _remove_never(self, names: list[str]) -> None:
+        nl = appdata.NeverList(self.ctx.paths.data)
+        self.win.change_files("known_artists.txt", lambda: [nl.remove(name) for name in names])
+
+
+# ======================================================================================================
+class SettingsPage(Page):
+    signed_changed = Signal()
+
+    def __init__(self, win):
+        super().__init__(win, "Settings", "Sign-ins and keys are kept in your system's password store, never in a file.")
+        cols = QBoxLayout(QBoxLayout.Direction.LeftToRight)
+        cols.setSpacing(16)
+        left, right = QVBoxLayout(), QVBoxLayout()
+        left.setSpacing(16)
+        right.setSpacing(16)
+
+        sp, sl = frame("panel", spacing=8)
+        top = QHBoxLayout()
+        top.addWidget(label("Spotify", "h2"), 1)
+        self.sp_state = label("", "ok", wrap=False)
+        top.addWidget(self.sp_state)
+        sl.addLayout(top)
+        sl.addWidget(label("Client ID", "small"))
+        self.client_id = QLineEdit()
+        self.client_id.setAccessibleName("Spotify Client ID")
+        self.client_id.setPlaceholderText("32 letters and numbers from developer.spotify.com")
+        self.client_id.textChanged.connect(self._check)
+        sl.addWidget(self.client_id)
+        sl.addWidget(label("Redirect address", "small"))
+        self.redirect = QLineEdit()
+        self.redirect.setAccessibleName("Redirect address")
+        self.redirect.textChanged.connect(self._check)
+        sl.addWidget(self.redirect)
+        self.problem = label("", "bad")
+        sl.addWidget(self.problem)
+        self.env_note = label("", "small")
+        sl.addWidget(self.env_note)
+        self.sign_in_btn = button("Sign in again", slot=win.sign_in_again)
+        self.sign_out_btn = button("Sign out", "danger", self._sign_out)
+        sl.addWidget(button_row(self.sign_in_btn, self.sign_out_btn))
+        left.addWidget(sp)
+
+        dc, dl = frame("panel", spacing=8)
+        top = QHBoxLayout()
+        top.addWidget(label("Discogs", "h2"), 1)
+        self.dc_state = label("", "ok", wrap=False)
+        top.addWidget(self.dc_state)
+        dl.addLayout(top)
+        dl.addWidget(label("A free personal token lets Music Scout count an artist's releases when checking for "
+                           "AI-made music. Get one at discogs.com › Settings › Developers.", "small"))
+        self.dc_remove = button("Remove token", "danger", self._remove_discogs)
+        dl.addWidget(button_row(button("Add or replace token…", slot=self._set_discogs), self.dc_remove))
+        left.addWidget(dc)
+
+        lf, ll = frame("panel", spacing=8)
+        ll.addWidget(label("Last.fm (optional)", "h2"))
+        ll.addWidget(label("Username", "small"))
+        self.lastfm = QLineEdit()
+        self.lastfm.setAccessibleName("Last.fm username")
+        self.lastfm.setPlaceholderText("Leave empty to skip")
+        ll.addWidget(self.lastfm)
+        left.addWidget(lf)
+        left.addStretch(1)
+
+        pk, pl = frame("panel", spacing=8)
+        pl.addWidget(label("Picking", "h2"))
+        pl.addWidget(label("Mainstream cutoff", "small"))
+        cut = QVBoxLayout()   # the choice above the number, so the row fits a narrow window
+        self.cut_mode = QComboBox()
+        self.cut_mode.addItems(["Learn from my hits", "Set it myself", "No limit"])
+        self.cut_mode.setAccessibleName("Mainstream cutoff")
+        self.cut_mode.currentIndexChanged.connect(lambda i: self.cut_value.setEnabled(i == 1))
+        self.cut_value = QSpinBox()
+        self.cut_value.setRange(1_000, 100_000_000)
+        self.cut_value.setSingleStep(50_000)
+        self.cut_value.setGroupSeparatorShown(True)
+        self.cut_value.setSuffix(" fans")
+        self.cut_value.setAccessibleName("Cutoff in fans")
+        for box in (self.cut_mode, self.cut_value):
+            box.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon) \
+                if isinstance(box, QComboBox) else None
+        cut.addWidget(self.cut_mode)
+        cut.addWidget(self.cut_value)
+        pl.addLayout(cut)
+        self.balance_label = label("", "small")
+        pl.addWidget(self.balance_label)
+        self.balance = QSlider(Qt.Orientation.Horizontal)
+        self.balance.setRange(0, 100)
+        self.balance.setSingleStep(5)
+        self.balance.setPageStep(10)
+        self.balance.setAccessibleName("Share from your own top artists")
+        self.balance.valueChanged.connect(self._balance_text)
+        pl.addWidget(self.balance)
+        grid = QGridLayout()
+        grid.addWidget(label("Artists per playlist", "small"), 0, 0)
+        self.n_artists = QSpinBox()
+        self.n_artists.setRange(5, 50)
+        grid.addWidget(self.n_artists, 0, 1)
+        grid.addWidget(label("Tracks per artist", "small"), 1, 0)
+        self.n_tracks = QSpinBox()
+        self.n_tracks.setRange(1, 5)
+        grid.addWidget(self.n_tracks, 1, 1)
+        pl.addLayout(grid)
+        private_box, self.private = check_with_note("Make the playlist private")
+        unverified_box, self.unverified = check_with_note(
+            "Include unconfirmed artists", "Also keep artists that couldn't be confirmed as human; they're marked "
+                                           "in the report.")
+        pl.addWidget(private_box)
+        pl.addWidget(unverified_box)
+        right.addWidget(pk)
+
+        dt_, dtl = frame("panel", spacing=8)
+        dtl.addWidget(label("Your data", "h2"))
+        self.data_path = label("", "mono")
+        self.data_path.setWordWrap(True)
+        self.data_path.setMinimumWidth(10)
+        dtl.addWidget(self.data_path)
+        dtl.addWidget(label("Learning log, reports, caches and settings. Only on this computer.", "small"))
+        b = QHBoxLayout()
+        b.addWidget(button("Open folder", slot=lambda: open_path(self.ctx.paths.home)))
+        b.addStretch(1)
+        dtl.addLayout(b)
+        right.addWidget(dt_)
+        right.addStretch(1)
+
+        cols.addLayout(left, 1)
+        cols.addLayout(right, 1)
+        self.body.addLayout(cols)
+        self.reflow(cols, 120)
+        bar = QHBoxLayout()
+        self.saved = label("", "small")
+        bar.addWidget(self.saved, 1)
+        bar.addWidget(button("Undo changes", slot=self.refresh))
+        self.save_btn = button("Save", "primary", self._save)
+        bar.addWidget(self.save_btn)
+        self.body.addLayout(bar)
+        self.body.addStretch(1)
+
+    def refresh(self) -> None:
+        ctx = self.ctx
+        s = ctx.saved_settings
+        self.client_id.setText(s.spotify_client_id)
+        self.redirect.setText(s.redirect_uri)
+        self.lastfm.setText(s.lastfm_username)
+        env = [n for n in ctx.env_overrides if n in ("spotify_client_id", "redirect_uri", "lastfm_username")]
+        names = {"spotify_client_id": "Client ID", "redirect_uri": "redirect address", "lastfm_username": "Last.fm username"}
+        self.env_note.setText(env_note([names[n] for n in env]))
+        self.env_note.setVisible(bool(env))
+        signed = ctx.signed_in()
+        self.sp_state.setText("Signed in" if signed else "Not signed in")
+        self.sp_state.setObjectName("ok" if signed else "bad")
+        self.sp_state.style().unpolish(self.sp_state)
+        self.sp_state.style().polish(self.sp_state)
+        self.sign_out_btn.setEnabled(signed and not self.win.running)
+        self.sign_in_btn.setEnabled(not self.win.running)
+        dc = ctx.discogs_connected()
+        self.dc_state.setText("Connected" if dc else "Not connected")
+        self.dc_state.setObjectName("ok" if dc else "muted")
+        self.dc_state.style().unpolish(self.dc_state)
+        self.dc_state.style().polish(self.dc_state)
+        self.dc_remove.setEnabled(dc)
+        r = ctx.prefs.run
+        self.cut_mode.setCurrentIndex(0 if r.max_listeners is None else (2 if r.max_listeners == 0 else 1))
+        self.cut_value.setValue(r.max_listeners or 500_000)
+        self.cut_value.setEnabled(self.cut_mode.currentIndex() == 1)
+        self.balance.setValue(r.balance)
+        self._balance_text(r.balance)
+        self.n_artists.setValue(r.artists)
+        self.n_tracks.setValue(r.tracks_per_artist)
+        self.private.setChecked(not r.public)
+        self.unverified.setChecked(r.include_unverified)
+        # zero-width spaces after each separator let a long path wrap at a folder boundary
+        self.data_path.setText(str(ctx.paths.home).replace("\\", "\\\u200b").replace("/", "/\u200b"))
+        self.saved.setText("")
+        self._check()
+
+    def _balance_text(self, v: int) -> None:
+        self.balance_label.setText(f"At least {v}% from your own top artists; the rest from past hits")
+
+    def _check(self) -> None:
+        cid = self.client_id.text().strip()
+        p = (client_id_problem(cid) if cid else "No Spotify Client ID yet: runs can't start without one.") \
+            or redirect_problem(self.redirect.text().strip())
+        self.problem.setText(p or "")
+        self.problem.setVisible(bool(p))
+
+    def _save(self) -> None:
+        from dataclasses import replace
+        from .job import save_settings
+        cid = self.client_id.text().strip()
+        old_cid = self.ctx.saved_settings.spotify_client_id
+        try:
+            problem = save_settings(self.ctx, cid, self.redirect.text(), self.lastfm.text())
+        except OSError:
+            self.win.change_failed("settings.json")
+            return
+        if problem:
+            self.saved.setText("")
+            QMessageBox.warning(self, "Not saved", problem)
+            return
+        mode = self.cut_mode.currentIndex()
+        cutoff = None if mode == 0 else (0 if mode == 2 else self.cut_value.value())
+        self.ctx.prefs.run = replace(self.ctx.prefs.run, max_listeners=cutoff, balance=self.balance.value(),
+                                     artists=self.n_artists.value(), tracks_per_artist=self.n_tracks.value(),
+                                     public=not self.private.isChecked(),
+                                     include_unverified=self.unverified.isChecked())
+        self.win.save_prefs()
+        self.refresh()
+        self.saved.setText("Saved." + (" Sign in again to use the new Client ID." if cid and cid.lower() != old_cid else ""))
+        self.win.refresh_status()
+
+    def _sign_out(self) -> None:
+        if QMessageBox.question(self, "Sign out", "Sign out of Spotify on this computer? The next run opens your "
+                                "browser to sign in again.") != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            self.ctx.tokens().clear()
+            (self.ctx.paths.cache / "spotify_token.json").unlink(missing_ok=True)
+        except Exception:  # noqa: BLE001 - the password store or a locked file
+            self.win.change_failed("your Spotify sign-in")
+        self.refresh()
+        self.win.refresh_status()
+
+    def _set_discogs(self) -> None:
+        token, ok = QInputDialog.getText(self, "Discogs token", "Paste your Discogs personal token:",
+                                         QLineEdit.EchoMode.Password)
+        token = token.strip()
+        if not ok or not token:
+            return
+        if not token.isascii() or not token.isprintable() or " " in token or len(token) > 200:
+            QMessageBox.warning(self, "Not saved", "That doesn't look like a Discogs token (it's one word of letters "
+                                                   "and numbers). Nothing changed.")
+            return
+        try:
+            self.ctx.vault.set(DISCOGS_KEY, token)
+        except Exception:  # noqa: BLE001 - the password store refused
+            self.win.change_failed("the Discogs token")
+        self.refresh()
+
+    def _remove_discogs(self) -> None:
+        try:
+            self.ctx.vault.delete(DISCOGS_KEY)
+        except Exception:  # noqa: BLE001
+            self.win.change_failed("the Discogs token")
+        self.refresh()
+
+
+__all__ = ["TodayPage", "RunPage", "PlaylistsPage", "ReportsPage", "LikesPage", "SettingsPage"]
