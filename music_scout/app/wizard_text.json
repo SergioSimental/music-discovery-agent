@@ -68,7 +68,7 @@
                 "Go back one step and paste the Client ID again from your app's Settings page."],
      "not_allowed": ["Spotify says this account can't use your app yet.",
                      "New Spotify apps only let in the accounts listed under User Management. Open your app, choose User Management, add the name and email of the Spotify account you're signing in with, then try again. The account must also have Premium."],
-     "declined": ["Sign-in was cancelled.",
+     "declined": ["Sign-in was canceled.",
                   "Nothing was changed. When you're ready, try again and press Agree on Spotify's page."],
      "no_reply": ["Spotify didn't send you back to Music Scout.",
                   "This usually means Spotify showed an error page. Check that your app's Redirect URIs list includes exactly this address:"],

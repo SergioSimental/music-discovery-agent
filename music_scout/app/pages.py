@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import re
+import sys
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (QAbstractItemView, QBoxLayout, QComboBox, QFrame, QGridLayout,
@@ -101,6 +102,19 @@ def _fans(n) -> str:
 
 
 # ======================================================================================================
+class _VerdictCell(QWidget):
+    """The buttons in Today's verdict column. The table sizes the column from this widget's size hint but then
+    pads the cell 8 px a side (QTableWidget::item in theme.py), so the hint includes that padding: otherwise the
+    chip ("✕ Disliked") gets squeezed and its text is cut off."""
+    PAD = 16
+
+    def sizeHint(self):
+        self.ensurePolished()
+        size = super().sizeHint()
+        size.setWidth(size.width() + self.PAD)
+        return size
+
+
 class TodayPage(Page):
     def __init__(self, win):
         super().__init__(win, "Today")
@@ -250,15 +264,17 @@ class TodayPage(Page):
             self.table.setItem(r, 2, fans)
             score = "unverified" if not p.verified else (f"score {p.score}" if p.score is not None else "–")
             self.table.setItem(r, 3, QTableWidgetItem(score))
-            self.table.setCellWidget(r, 4, self._verdict_cell(p.name, norm(p.name), plus, minus))
+            cell = self._verdict_cell(p.name, norm(p.name), plus, minus)
+            cell.ensurePolished()   # styled (bold) chip text is measured before the column sizes itself
+            self.table.setCellWidget(r, 4, cell)
         for i, key in ((1, "because"), (2, "fans"), (3, "check"), (4, "verdict")):
             self.table.setColumnHidden(i, key not in cols)
         self.table.resizeRowsToContents()
 
     def _verdict_cell(self, name, key, plus, minus) -> QWidget:
-        w = QWidget()
+        w = _VerdictCell()
         lay = QHBoxLayout(w)
-        lay.setContentsMargins(4, 2, 4, 2)
+        lay.setContentsMargins(0, 2, 0, 2)   # the table already pads each cell
         lay.setSpacing(6)
         ops = appdata.Opinions(self.ctx.paths.data)
 
@@ -268,7 +284,7 @@ class TodayPage(Page):
         if key in plus:
             lay.addWidget(button("✓ Liked", "chipLiked", lambda: set_(None), "Click to take it back"))
         elif key in minus:
-            lay.addWidget(button("✕ Not for me", "chipNot", lambda: set_(None), "Click to take it back"))
+            lay.addWidget(button("✕ Disliked", "chipNot", lambda: set_(None), "Click to take it back"))
         else:
             like = button("✓", "mini", lambda: set_("+"), f"Like {name}: more like them in future")
             nope = button("✕", "mini", lambda: set_("-"), f"Not for me: {name} is never recommended again")
@@ -929,6 +945,8 @@ class SettingsPage(Page):
         pl.addWidget(unverified_box)
         right.addWidget(pk)
 
+        right.addWidget(self._schedule_panel(win))
+
         dt_, dtl = frame("panel", spacing=8)
         dtl.addWidget(label("Your data", "h2"))
         self.data_path = label("", "mono")
@@ -968,6 +986,90 @@ class SettingsPage(Page):
         self.body.addLayout(bar)
         self.body.addStretch(1)
 
+    def _schedule_panel(self, win) -> QFrame:
+        from .prefs import SCHEDULE_HOURS
+        from .schedule import hour_text
+        sc, scl = frame("panel", spacing=8)
+        scl.addWidget(label("Schedule", "h2"))
+        scl.addWidget(label("Make a new playlist", "small"))
+        self.often = Segmented([("0", "Off"), ("1", "Every day"), ("3", "Every 3 days"), ("7", "Every week")], "0")
+        self.often.setAccessibleName("How often to make a new playlist")
+        self.often.changed.connect(lambda v: self.hour.setEnabled(v != "0"))
+        scl.addWidget(self.often)
+        at = QHBoxLayout()
+        at.addWidget(label("At", "small"))
+        self.hour = QComboBox()
+        self.hour.setAccessibleName("Time of day for scheduled playlists")
+        for h in SCHEDULE_HOURS:
+            self.hour.addItem(hour_text(h), h)
+        at.addWidget(self.hour)
+        at.addStretch(1)
+        scl.addLayout(at)
+        scl.addWidget(label("If your computer is off or asleep at that time, it runs as soon as it's back on.", "small"))
+        login_box, self.login = check_with_note(
+            "Start Music Scout when I log in to this computer",
+            "Not in Test mode: only your real (Live) Music Scout starts when you log in." if win.ctx.test
+            else "It opens straight into the tray, without a window.")
+        self.login.setEnabled(not win.ctx.test)
+        scl.addWidget(login_box)
+        scl.addWidget(label("When I close the window", "small"))
+        self.close_action = QComboBox()
+        self.close_action.setAccessibleName("When I close the window")
+        for value, text in (("ask", "Ask me"), ("tray", "Keep running in the tray"), ("quit", "Quit Music Scout")):
+            self.close_action.addItem(text, value)
+        scl.addWidget(self.close_action)
+        scl.addWidget(label("Scheduled playlists are only made while Music Scout is running.", "small"))
+        plays_box, self.play_check = check_with_note(
+            "Note what I play once a day",
+            "Spotify only remembers your last 50 plays. One quick check a day makes sure the artists you listened "
+            "to get credit. It doesn't make a playlist or show a notification.")
+        scl.addWidget(plays_box)
+        self.last_run = label("", "rowName")
+        self.next_run = label("", "rowName")
+        self.plays_at = label("", "rowName")
+        cells = []
+        for title, value in (("Last playlist", self.last_run), ("Next playlist", self.next_run),
+                             ("Plays last noted", self.plays_at)):
+            cell = QWidget()
+            cl = QVBoxLayout(cell)
+            cl.setContentsMargins(0, 0, 0, 0)
+            cl.setSpacing(2)
+            cl.addWidget(label(title, "small"))
+            value.setWordWrap(True)
+            cl.addWidget(value)
+            cells.append(cell)
+        status = ResponsiveGrid(cells, 14, max_cols=3, spacing=10)
+        scl.addWidget(status)
+        self.paused_box, pbl = frame("panel", vertical=False)
+        pbl.addWidget(label("The schedule is paused. No playlists are made until you resume it."), 1)
+        pbl.addWidget(button("Resume", slot=win.toggle_pause))
+        scl.addWidget(self.paused_box)
+        self.schedule_problem = label("", "bad")
+        scl.addWidget(self.schedule_problem)
+        self.recheck_line = label("", "small")
+        self.recheck_line.setWordWrap(True)
+        scl.addWidget(self.recheck_line)
+        scl.addWidget(label("Notifications appear when a playlist is ready and when something needs your attention. "
+                            "You can turn them off in Windows Settings › Notifications." if sys.platform == "win32"
+                            else "Notifications appear when a playlist is ready and when something needs your "
+                                 "attention.", "small"))
+        return sc
+
+    def refresh_schedule(self) -> None:
+        """Only the status lines (they change on their own); the choices change only on refresh()."""
+        from .schedule import ScheduleState, texts
+        bg = self.win.background
+        prefs = self.ctx.prefs
+        t = bg.texts() if bg is not None else texts(prefs, self.ctx.paths, ScheduleState.load(self.ctx.paths.home))
+        self.last_run.setText(t["last"])
+        self.next_run.setText(t["next"])
+        self.plays_at.setText(t["plays"])
+        self.paused_box.setVisible(bool(prefs.schedule_days and prefs.schedule_paused))
+        self.schedule_problem.setText(f"Last scheduled run: {t['problem']}" if t["problem"] else "")
+        self.recheck_line.setText(t.get("recheck", ""))
+        self.recheck_line.setVisible(bool(t.get("recheck")))
+        self.schedule_problem.setVisible(bool(self.schedule_problem.text()))
+
     def refresh(self) -> None:
         ctx = self.ctx
         s = ctx.saved_settings
@@ -1003,6 +1105,14 @@ class SettingsPage(Page):
         self.n_artists.setValue(r.artists)
         self.n_tracks.setValue(r.tracks_per_artist)
         self.private.setChecked(not r.public)
+        p = ctx.prefs
+        self.often.set(str(p.schedule_days))
+        self.hour.setCurrentIndex(max(0, self.hour.findData(p.schedule_hour)))
+        self.hour.setEnabled(bool(p.schedule_days))
+        self.login.setChecked(p.start_at_login and not ctx.test)
+        self.close_action.setCurrentIndex(max(0, self.close_action.findData(p.close_action)))
+        self.play_check.setChecked(p.play_check)
+        self.refresh_schedule()
         self.unverified.setChecked(r.include_unverified)
         # zero-width spaces after each separator let a long path wrap at a folder boundary
         self.data_path.setText(str(ctx.paths.home).replace("\\", "\\\u200b").replace("/", "/\u200b"))
@@ -1040,7 +1150,18 @@ class SettingsPage(Page):
                                      artists=self.n_artists.value(), tracks_per_artist=self.n_tracks.value(),
                                      public=not self.private.isChecked(),
                                      include_unverified=self.unverified.isChecked())
+        p = self.ctx.prefs
+        p.schedule_days = next((int(v) for v, b in self.often.buttons.items() if b.isChecked()), 0)
+        p.schedule_hour = self.hour.currentData() or 9
+        p.close_action = self.close_action.currentData() or "ask"
+        p.play_check = self.play_check.isChecked()
+        if not self.ctx.test:
+            p.start_at_login = self.login.isChecked()
         self.win.save_prefs()
+        from . import autostart
+        login_problem = autostart.sync(p.start_at_login, test=self.ctx.test)
+        if login_problem:
+            QMessageBox.warning(self, "Start at login", login_problem)
         self.refresh()
         self.saved.setText("Saved." + (" Sign in again to use the new Client ID." if cid and cid.lower() != old_cid else ""))
         self.win.refresh_status()

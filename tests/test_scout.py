@@ -694,7 +694,9 @@ def test_pipeline_end_to_end(tmp_path):
     assert [c.name for c, _ in res.dropped] == ["Ambient AI Moods"]
     skipped = dict(res.skipped)
     assert "too mainstream" in skipped["Huge Band"] and "couldn't link" in skipped["Ghost Act"]
-    assert all(len(p.tracks) == 2 for p in res.picks) and res.picks[0].tracks[0]["name"] == "Song A"
+    # Fewer artists than the 10 asked for: each gets its 2 songs, then more of their songs fill toward 20.
+    assert all(len(p.tracks) >= 2 for p in res.picks) and res.picks[0].tracks[0]["name"] == "Song A"
+    assert res.song_count <= 20 and (res.extra_songs == 0 or res.fill_line)
     text = write_report(res, tmp_path / "r.md", TODAY, "https://open.spotify.com/playlist/x").read_text(encoding="utf-8")
     assert "Whirr" in text and "Filtered out" in text and "Balance:" in text
 
@@ -2590,7 +2592,8 @@ def _names(res, who):
 
 
 def test_same_song_not_picked_twice_in_one_playlist():
-    res = run(CollabSpotify(), FakeSource(), CollabMB(), Settings(n_artists=10), {}, TODAY, **QUIET)
+    # Settings ask for the five artists this world has, so nothing is filled (see test_fill_*).
+    res = run(CollabSpotify(), FakeSource(), CollabMB(), Settings(n_artists=5), {}, TODAY, **QUIET)
     titles = [split_title(t["name"])[0] for p in res.picks for t in p.tracks]
     assert titles.count("levelselect") == 1
     assert len(_names(res, "Whirr")) == 2 and len(_names(res, "Hatchie")) == 2   # the other got its next-best song
@@ -2601,7 +2604,7 @@ def test_same_song_from_an_earlier_playlist_is_not_picked_again(tmp_path):
     fb.record_playlist("old", "s", TODAY - dt.timedelta(days=7), [
         ("someone", "Someone", 1, [{"uri": "spotify:track:ls-original", "name": "Level Select",
                                     "artist_ids": ["someone", "whirr"]}])])
-    res = run(CollabSpotify(), FakeSource(), CollabMB(), Settings(n_artists=10), {}, TODAY, feedback=fb, **QUIET)
+    res = run(CollabSpotify(), FakeSource(), CollabMB(), Settings(n_artists=5), {}, TODAY, feedback=fb, **QUIET)
     # Both new copies credit Whirr, who is on the old one: neither is picked, both artists get other songs
     titles = [split_title(t["name"])[0] for p in res.picks for t in p.tracks]
     assert titles.count("levelselect") == 0
@@ -2613,7 +2616,7 @@ def test_same_title_by_unrelated_artists_is_still_allowed(tmp_path):
     fb.record_playlist("old", "s", TODAY - dt.timedelta(days=7), [
         ("someone", "Someone", 1, [{"uri": "spotify:track:ls-original", "name": "Level Select",
                                     "artist_ids": ["someone"]}])])
-    res = run(CollabSpotify(), FakeSource(), CollabMB(), Settings(n_artists=10), {}, TODAY, feedback=fb, **QUIET)
+    res = run(CollabSpotify(), FakeSource(), CollabMB(), Settings(n_artists=5), {}, TODAY, feedback=fb, **QUIET)
     titles = [split_title(t["name"])[0] for p in res.picks for t in p.tracks]
     assert titles.count("levelselect") == 1
 

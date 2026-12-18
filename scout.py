@@ -26,11 +26,10 @@ from music_scout.feedback import LogUnreadable
 from music_scout.paths import MoveFailed, Paths, default_home, migrate_from_project
 from music_scout.runner import (DISCOGS_KEY, FEEDBACK_TEMPLATE, KNOWN_TEMPLATE, ExtraSources, RunBusy,  # noqa: F401
                                 RunOptions, build_services, ensure_signed_in, execute, explain_no_picks,
-                                load_feedback, make_playlist, rate_limit_message, read_text_file, report_path,
-                                run_lock)
+                                load_feedback, log_recent_plays, make_playlist, rate_limit_message, read_text_file,
+                                report_path, run_lock)
 from music_scout.settings import AppSettings, client_id_problem, redirect_problem
 from music_scout.spotify import Spotify, SpotifyError, SpotifyQuotaExceeded, SpotifyRateLimited
-from music_scout.util import norm
 from music_scout.vault import Vault
 
 ROOT = Path(__file__).resolve().parent   # the project folder: .env and the git checks
@@ -242,19 +241,13 @@ def want_test_playlist(given: bool, ask=input, interactive=None) -> bool:
 def log_plays(paths: Paths, spotify, today: dt.date) -> int:
     """--log-plays: 1 Spotify request, notes which past Scout artists you played recently."""
     try:
-        feedback = load_feedback(paths, spotify)
+        scouted = log_recent_plays(paths, spotify, today)
     except LogUnreadable as e:
         print(f"Stopped: {e}", file=sys.stderr)
         return 1
-    try:
-        plays = spotify.recent_plays()
     except SpotifyRateLimited as e:
         print(rate_limit_message(e.retry_after, isinstance(e, SpotifyQuotaExceeded)), file=sys.stderr)
         return 2
-    feedback.observe_plays(plays, feedback.scout_playlist_ids(), today)
-    feedback.save()
-    played = {norm(a) for p in plays for a in p["artists"]}
-    scouted = [a["name"] for k, a in feedback.data["artists"].items() if k in played and a["recommended"]]
     print(f"Logged recent plays. Scout artists you played: {', '.join(scouted) or 'none'}.")
     return 0
 

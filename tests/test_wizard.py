@@ -286,7 +286,7 @@ def test_a_client_id_from_env_is_offered_and_saved(make_wizard, qapp):
 
 
 @pytest.mark.parametrize("kind, shows", [("ok", "Signed in as Sergio"), ("not_allowed", "User Management"),
-                                         ("declined", "cancelled"), ("no_reply", "Redirect URIs"),
+                                         ("declined", "canceled"), ("no_reply", "Redirect URIs"),
                                          ("error", "port 8888")])
 def test_sign_in_shows_each_result_and_its_fix(make_wizard, qapp, monkeypatch, kind, shows):
     import music_scout.app.wizard as WZ

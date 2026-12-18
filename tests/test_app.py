@@ -167,8 +167,10 @@ def test_window_run_gives_the_same_picks_and_report_as_the_command_line(tmp_path
 
 def test_the_window_reports_what_it_made(tmp_path):
     out, api, lines = _app_run(home(tmp_path, "h"), dry_run=False)
-    assert out.code == 0 and out.playlist_url.endswith("/pl1") and out.tracks == 2 * out.picks
+    assert out.code == 0 and out.playlist_url.endswith("/pl1") and out.tracks >= 2 * out.picks
     assert out.message.startswith(f"{out.picks} new artists")
+    # Only 4 of the 20 artists asked for exist in this stand-in world: the report says how it was filled.
+    assert "Short on artists: 4 of 20." in out.report.read_text(encoding="utf-8")
     assert any(line.startswith("Report: ") for line in lines)
 
 

@@ -16,7 +16,7 @@ from pathlib import Path
 from ..auth import SignInError, TokenStore
 from ..paths import Paths
 from ..runner import (DISCOGS_KEY, RunBusy, RunOptions, RunOutcome, build_services, ensure_signed_in, execute,
-                      publish_preview, run_lock)
+                      log_recent_plays, publish_preview, run_lock)
 from ..settings import AppSettings, ENV_KEYS, client_id_problem, redirect_problem
 from ..spotify import Spotify, SpotifyError
 from ..vault import Vault
@@ -105,24 +105,25 @@ def setup_problem(settings: AppSettings) -> str | None:
 
 
 def run_job(ctx: AppContext, opts: RunOptions, *, log, progress=None, should_stop=None, today: dt.date | None = None,
-            make_spotify=None, make_services=None) -> RunOutcome:
-    """One run from the window. Never raises: every problem comes back as RunOutcome.message.
-    Everything it says (log lines and the message) passes through redact()."""
+            make_spotify=None, make_services=None, interactive: bool = True) -> RunOutcome:
+    """One run from the window. Never raises: every problem comes back as RunOutcome.message (and .kind).
+    Everything it says (log lines and the message) passes through redact().
+    interactive=False (a scheduled run): never opens the browser to sign in; a missing sign-in is kind "signin"."""
     shown_log = log
     log = lambda line: shown_log(redact(line))   # noqa: E731
     opts = replace(opts, test=ctx.test)   # Test mode's playlists are always private and named [TEST]
     outcome = _run_job(ctx, opts, log=log, progress=progress, should_stop=should_stop, today=today,
-                       make_spotify=make_spotify, make_services=make_services)
+                       make_spotify=make_spotify, make_services=make_services, interactive=interactive)
     outcome.message = redact(outcome.message)
     return outcome
 
 
 def _run_job(ctx: AppContext, opts: RunOptions, *, log, progress, should_stop, today, make_spotify,
-             make_services) -> RunOutcome:
+             make_services, interactive=True) -> RunOutcome:
     stop = should_stop or (lambda: False)
     problem = setup_problem(ctx.settings)
     if problem:
-        return RunOutcome(code=1, message=problem)
+        return RunOutcome(code=1, message=problem, kind="setup")
     if client_id_problem(ctx.settings.spotify_client_id):
         log(f"Note: {client_id_problem(ctx.settings.spotify_client_id)}")
     if ctx.settings.user_agent:
@@ -132,10 +133,12 @@ def _run_job(ctx: AppContext, opts: RunOptions, *, log, progress, should_stop, t
     try:
         spotify = (make_spotify or ctx.make_spotify)(opts.public, log)
         try:
+            if not interactive and not spotify.signed_in():
+                return RunOutcome(code=1, kind="signin", message=SIGN_IN_NEEDED)
             ensure_signed_in(spotify, ctx.paths.cache, log, should_stop=stop)
         except SpotifyError as e:
-            return RunOutcome(code=2, message=f"Couldn't check your Spotify sign-in ({e}). Check your internet "
-                                              "connection and try again.")
+            return RunOutcome(code=2, kind="network", message=f"Couldn't check your Spotify sign-in ({e}). Check "
+                                                              "your internet connection and try again.")
         if stop():
             return RunOutcome(cancelled=True, message="Stopped before the run started.")
         with run_lock(ctx.paths):
@@ -144,13 +147,51 @@ def _run_job(ctx: AppContext, opts: RunOptions, *, log, progress, should_stop, t
                               err=log, progress=progress, should_stop=stop)
         return outcome
     except SignInError as e:
-        return RunOutcome(code=1, message=f"Stopped: {e}")
+        return RunOutcome(code=1, kind="signin", message=f"Stopped: {e}")
     except RunBusy as e:
-        return RunOutcome(code=1, message=f"Stopped: {e}.")
+        return RunOutcome(code=1, kind="busy", message=f"Stopped: {e}.")
     except Exception as e:  # noqa: BLE001 - the window must always get an answer
         log("".join(traceback.format_exception_only(type(e), e)).strip())
-        return RunOutcome(code=2, message=f"Something went wrong ({type(e).__name__}). The details are in the run's "
+        return RunOutcome(code=2, kind="error", message=f"Something went wrong ({type(e).__name__}). The details are in the run's "
                                           "log; your learning log and earlier reports are unchanged.")
+
+
+SIGN_IN_NEEDED = "Your Spotify sign-in has expired. Sign in again, and it'll try once more."
+
+
+def play_check_job(ctx: AppContext, *, log=lambda *_: None, today: dt.date | None = None,
+                   make_spotify=None) -> tuple[bool, str]:
+    """The daily play check: one Spotify request noting which Scout artists you played recently. Silent and never
+    raises; never opens the browser. Returns (done, what happened) and skips when a run holds the lock."""
+    if setup_problem(ctx.settings):
+        return False, "not set up"
+    try:
+        spotify = (make_spotify or ctx.make_spotify)(False, log)
+        if not spotify.signed_in():
+            return False, "not signed in"
+        with run_lock(ctx.paths):
+            played = log_recent_plays(ctx.paths, spotify, today or dt.date.today(), log)
+        return True, redact(f"Scout artists you played: {', '.join(played) or 'none'}.")
+    except RunBusy:
+        return False, "a run is going"
+    except Exception as e:  # noqa: BLE001 - a background check must never take the app down
+        return False, redact(f"{type(e).__name__}: {str(e)[:120]}")
+
+
+def recheck_job(ctx: AppContext, *, log=lambda *_: None, today: dt.date | None = None, make_services=None,
+                limit: int | None = None) -> dict:
+    """One batch of the background re-check of turned-away artists (recheck.py). Never raises; skips when a
+    run holds the lock. Returns recheck_batch's counts, or {"busy": True} / {"error": "..."}."""
+    from ..recheck import BATCH, already_recommended, recheck_batch
+    try:
+        with run_lock(ctx.paths):
+            services = (make_services or build_services)(ctx.paths, ctx.vault, log=lambda *_: None)
+            return recheck_batch(ctx.paths.cache, services, today or dt.date.today(), limit or BATCH, log,
+                                 already=already_recommended(ctx.paths.data / "scout_log.json"))
+    except RunBusy:
+        return {"busy": True}
+    except Exception as e:  # noqa: BLE001 - a background check must never take the app down
+        return {"error": redact(f"{type(e).__name__}: {str(e)[:120]}")}
 
 
 def sign_in_job(ctx: AppContext, *, log, should_stop=None, force: bool = True, make_spotify=None) -> str | None:

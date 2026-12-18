@@ -90,45 +90,114 @@ class MusicBrainz:
 
     def _lookup(self, mbid: str) -> dict | None:
         url = f"{BASE}artist/{mbid}"
-        data = self.http.get_json(url, params={"inc": "url-rels+release-groups", "fmt": "json"},
+        data = self.http.get_json(url, params={"inc": "url-rels+release-groups+aliases", "fmt": "json"},
                                   valid=artist_fully_readable)
         if data is not None and not whole_answer_ok(data):
             raise ServiceUnavailable(url, "unreadable answer")
         return data
 
-    def artist(self, name: str, mbid: str | None = None) -> dict | None:
-        """Return a summary of the artist, or None if MusicBrainz has no confident match.
+    def by_id(self, mbid: str, found_by: str = "its MusicBrainz id") -> dict | None:
+        """The artist with this MusicBrainz id (from Wikidata, say), summarised; None if there's no such artist."""
+        data = self._lookup(mbid) if isinstance(mbid, str) and MBID_RE.fullmatch(mbid) else None
+        return summarize(data, found_by) if data else None
+
+    def by_link(self, page_url: str, name: str) -> dict | None:
+        """The artist whose MusicBrainz page links to this page (their Deezer page, say). Names and languages
+        don't matter: it's the same page. When several artists link to it (a duo's shared page), only the one
+        called `name` (or with it as another spelling) counts."""
+        url = f"{BASE}url"
+        res = self.http.get_json(url, params={"resource": page_url, "inc": "artist-rels", "fmt": "json"})
+        if res is None:
+            return None   # no MusicBrainz page links there
+        if not isinstance(res, dict):
+            raise ServiceUnavailable(url, "unreadable answer")
+        ids = []
+        for r in res.get("relations") or []:
+            a = r.get("artist") if isinstance(r, dict) else None
+            if isinstance(a, dict) and isinstance(a.get("id"), str) and a["id"] not in ids:
+                ids.append(a["id"])
+        if len(ids) != 1:
+            for mbid in ids:
+                data = self._lookup(mbid)
+                if data and _names(data) & {norm(name)}:
+                    return summarize(data, "its Deezer page")
+            return None
+        data = self._lookup(ids[0])
+        return summarize(data, "its Deezer page") if data else None
+
+    def artist(self, name: str, mbid: str | None = None, deezer_id=None, titles=None) -> dict | None:
+        """Return a summary of the artist, or None if MusicBrainz has no confident match. Tried in order:
+          1. an id from Last.fm (when its name, or another spelling of it, matches)
+          2. a search for the exact name (the usual case: two requests, as always)
+          3. only when that finds nothing: the MusicBrainz page that links to the artist's Deezer page (exact,
+             whatever language the name is in), then other spellings MusicBrainz knows from the same search
+             ("Yumi Matsutoya" for 松任谷由実). A match on another spelling only counts when one of its releases
+             has the same title as one on Deezer (`titles`): two artists can share a spelling, rarely a release too.
         Raises ServiceUnavailable when MusicBrainz can't be reached or its answer can't be read at all."""
         data = self._lookup(mbid) if isinstance(mbid, str) and mbid else None
-        if data and norm(data["name"]) != norm(name):
-            data = None  # stale or wrong MBID from Last.fm; fall back to search
-        search_bad = False
-        if not data:
-            escaped = name.replace("\\", "\\\\").replace('"', '\\"')
-            url = f"{BASE}artist/"
-            res = self.http.get_json(url, params={"query": f'artist:"{escaped}"', "fmt": "json", "limit": 5},
-                                     valid=search_fully_readable)
-            if res is not None and not search_answer_ok(res):
-                raise ServiceUnavailable(url, "unreadable answer")
-            entries = (res or {}).get("artists", [])
-            search_bad = not search_fully_readable(res) if res is not None else False
-            match = next(
-                (a for a in entries
-                 if isinstance(a, dict) and isinstance(a.get("id"), str) and isinstance(a.get("name"), str)
-                 and (_score(a.get("score")) or 0) >= 90 and norm(a["name"]) == norm(name)),
-                None,
-            )
-            if not match:
-                if search_bad:   # a match may have been among the unreadable entries: say so, don't conclude
-                    raise ServiceUnavailable(url, "unreadable answer to its search")
-                return None
+        if data and norm(name) not in _names(data):
+            data = None  # stale or wrong MBID from Last.fm; fall back to the other ways
+        if data:
+            return summarize(data, "its MusicBrainz id")
+        escaped = name.replace("\\", "\\\\").replace('"', '\\"')
+        url = f"{BASE}artist/"
+        # No field named: MusicBrainz searches the name, its sort name and every other spelling it knows.
+        res = self.http.get_json(url, params={"query": f'"{escaped}"', "fmt": "json", "limit": 10},
+                                 valid=search_fully_readable)
+        if res is not None and not search_answer_ok(res):
+            raise ServiceUnavailable(url, "unreadable answer")
+        entries = [a for a in (res or {}).get("artists", [])
+                   if isinstance(a, dict) and isinstance(a.get("id"), str) and isinstance(a.get("name"), str)
+                   and (_score(a.get("score")) or 0) >= 90]
+        search_bad = not search_fully_readable(res) if res is not None else False
+        key = norm(name)
+        match = next((a for a in entries if norm(a["name"]) == key), None)
+        if match:
             data = self._lookup(match["id"])
+            return summarize(data, "its name") if data else None
+        if deezer_id is not None and str(deezer_id).isdigit():
+            found = self.by_link(f"https://www.deezer.com/artist/{deezer_id}", name)
+            if found:
+                return found
+        wanted = {norm(t) for t in titles or [] if isinstance(t, str) and norm(t)}
+        for a in entries:
+            if key not in _names(a) or not wanted:
+                continue
+            data = self._lookup(a["id"])
             if not data:
-                return None
-        return summarize(data)
+                continue
+            shared = [g.get("title") for g in data.get("release-groups") or []
+                      if isinstance(g, dict) and isinstance(g.get("title"), str) and norm(g["title"]) in wanted]
+            if shared:
+                return summarize(data, f"another spelling of its name, with a release in common ({shared[0]})")
+        if search_bad:   # a match may have been among the unreadable entries: say so, don't conclude
+            raise ServiceUnavailable(url, "unreadable answer to its search")
+        return None
 
 
-def summarize(a: dict) -> dict:
+MBID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+
+
+def _flip(sort_name: str) -> str:
+    """'Matsutoya, Yumi' -> 'Yumi Matsutoya'."""
+    if sort_name.count(",") == 1:
+        last, first = (p.strip() for p in sort_name.split(","))
+        return f"{first} {last}"
+    return sort_name
+
+
+def _names(a: dict) -> set[str]:
+    """Every spelling MusicBrainz has for this artist: name, sort name (both ways round) and other spellings."""
+    out = set()
+    for v in [a.get("name"), a.get("sort-name")] + [x.get(k) for x in a.get("aliases") or [] if isinstance(x, dict)
+                                                    for k in ("name", "sort-name")]:
+        if isinstance(v, str) and v.strip():
+            out.update({norm(v), norm(_flip(v))})
+    out.discard("")
+    return out
+
+
+def summarize(a: dict, found_by: str = "its name") -> dict:
     """The facts the AI check uses. Parts holding the wrong kind of value are left out and listed
     under "unreadable"."""
     bad = unreadable_parts(a)
@@ -162,4 +231,5 @@ def summarize(a: dict) -> dict:
         "wikidata": wikidata,
         "discogs": discogs,
         "unreadable": bad,
+        "found_by": found_by,   # how Scout found it: its name, its Deezer page, another spelling...
     }

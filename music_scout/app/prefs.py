@@ -12,6 +12,8 @@ from .theme import Appearance
 
 MAX_THEMES = 50
 SCHEDULE_DAYS = (0, 1, 3, 7)   # the choices the setup wizard and Settings offer
+SCHEDULE_HOURS = range(5, 24)  # "At": 5:00 AM to 11:00 PM
+CLOSE_ACTIONS = ("ask", "tray", "quit")   # what closing the window does
 
 # Run options the app lets you change, with their allowed range.
 RUN_LIMITS = {"artists": (5, 50), "tracks_per_artist": (1, 5), "seeds": (5, 50), "repeat_after_days": (30, 720),
@@ -27,6 +29,11 @@ class AppPrefs:
     schedule_days: int = 0          # 0: only when you press Run; else a new playlist every N days (phase 4 runs it)
     start_at_login: bool = False
     setup_done: bool = False        # the setup wizard was finished (or the app was set up before it existed)
+    schedule_hour: int = 9          # scheduled playlists are made at (or after) this hour
+    schedule_paused: bool = False   # paused from the tray or Settings
+    close_action: str = "ask"       # "ask", "tray" (keep running in the tray) or "quit"
+    play_check: bool = True         # note recent plays once a day while running in the tray
+    tray_tip_shown: bool = False    # "still running in the tray" was shown once
 
     @classmethod
     def load(cls, path: Path) -> "AppPrefs":
@@ -57,7 +64,12 @@ class AppPrefs:
         d = raw.get("schedule_days")
         if isinstance(d, int) and not isinstance(d, bool) and d in SCHEDULE_DAYS:
             p.schedule_days = d
-        for k in ("start_at_login", "setup_done"):
+        h = raw.get("schedule_hour")
+        if isinstance(h, int) and not isinstance(h, bool) and h in SCHEDULE_HOURS:
+            p.schedule_hour = h
+        if raw.get("close_action") in CLOSE_ACTIONS:
+            p.close_action = raw["close_action"]
+        for k in ("start_at_login", "setup_done", "schedule_paused", "play_check", "tray_tip_shown"):
             if isinstance(raw.get(k), bool):
                 setattr(p, k, raw[k])
         w = raw.get("window")
@@ -77,5 +89,10 @@ class AppPrefs:
             "schedule_days": self.schedule_days,
             "start_at_login": self.start_at_login,
             "setup_done": self.setup_done,
+            "schedule_hour": self.schedule_hour,
+            "schedule_paused": self.schedule_paused,
+            "close_action": self.close_action,
+            "play_check": self.play_check,
+            "tray_tip_shown": self.tray_tip_shown,
         }
         safeio.write_json(Path(path), data, indent=1, sort_keys=True)

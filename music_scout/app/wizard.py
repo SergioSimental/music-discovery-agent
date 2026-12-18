@@ -226,7 +226,7 @@ class SetupWizard(QMainWindow):
     def _copy(self, b: QPushButton, value: str) -> None:
         QGuiApplication.clipboard().setText(value)
         b.setText(self.t["buttons"]["copied"])
-        QTimer.singleShot(1400, lambda: b.setText(self.t["buttons"]["copy"]))
+        QTimer.singleShot(1400, b, lambda: b.setText(self.t["buttons"]["copy"]))
 
     def _address_row(self) -> QWidget:
         w = QWidget()
@@ -479,7 +479,8 @@ class SetupWizard(QMainWindow):
             items.append(b)
         lay.addWidget(ResponsiveGrid(items, 16, max_cols=4))
         box, self.at_login = check_with_note(st["at_login"])   # its words wrap in a narrow window
-        self.at_login.setChecked(self.ctx.prefs.start_at_login or not self.ctx.prefs.setup_done)
+        self.at_login.setChecked((self.ctx.prefs.start_at_login or not self.ctx.prefs.setup_done) and not self.ctx.test)
+        self.at_login.setEnabled(not self.ctx.test)   # Test mode never starts at login
         lay.addWidget(box)
         return w
 
@@ -678,8 +679,11 @@ class SetupWizard(QMainWindow):
             self.discogs_box.clear()
         if n == 7:
             ctx.prefs.schedule_days = next((d for d, b in self.often.items() if b.isChecked()), 0)
-            ctx.prefs.start_at_login = self.at_login.isChecked()
+            if not ctx.test:
+                ctx.prefs.start_at_login = self.at_login.isChecked()
             self._save_prefs()
+            from . import autostart
+            autostart.sync(ctx.prefs.start_at_login, test=ctx.test)   # a problem shows later, in Settings
         return True
 
     def _save_prefs(self) -> None:

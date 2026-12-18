@@ -16,6 +16,9 @@ from ..runner import RunOutcome
 from .appearance_page import AppearancePage
 from .job import AppContext, run_job, setup_problem, sign_in_job
 from .pages import LikesPage, PlaylistsPage, ReportsPage, RunPage, SettingsPage, TodayPage
+from .background import Background
+from .schedule import in_sentence
+from .tray import Tray, available as tray_available
 from .qtbits import ICON_SIZE, Worker, body_for_mode, font_installed, font_ok, icon, label
 from . import titlebar
 from .theme import Appearance, arrow_svg, is_dark, palette, stylesheet
@@ -142,7 +145,10 @@ class KeyboardFocusRing(QObject):
 
 
 class MainWindow(QMainWindow):
-    def __init__(self, ctx: AppContext, startup_notes: list[str] | None = None):
+    def __init__(self, ctx: AppContext, startup_notes: list[str] | None = None, *, background: bool = False,
+                 make_tray=None):
+        """background=True (the real app): scheduled runs, the daily play check and the tray icon. Tests leave it
+        off, or pass make_tray(window) to use a stand-in tray."""
         super().__init__()
         app = QGuiApplication.instance()
         self._system_accent = system_accent()   # read once, before the style or our own palette replace it
@@ -155,6 +161,11 @@ class MainWindow(QMainWindow):
         self._sign_worker: Worker | None = None
         self._sign_box: QMessageBox | None = None
         self._run_dry = False
+        self._run_scheduled = False
+        self._quitting = False
+        self.ends_app = False   # set by the app's start-up: quitting from the tray ends Music Scout
+        self.tray = None
+        self.background = None
         self.appearance = ctx.prefs.appearance
         self.palette = palette(self.appearance)
 
@@ -196,6 +207,9 @@ class MainWindow(QMainWindow):
         sb.setContentsMargins(10, 8, 10, 8)
         self.signed_label = label("", "small")
         sb.addWidget(self.signed_label)
+        self.next_label = label("", "small")
+        self.next_label.setAccessibleName("Next playlist")
+        sb.addWidget(self.next_label)
         side.addWidget(self.signed_box)
 
         self.stack = QStackedWidget()
@@ -215,10 +229,14 @@ class MainWindow(QMainWindow):
         if hints is not None and hasattr(hints, "colorSchemeChanged"):
             hints.colorSchemeChanged.connect(lambda *_: self.preview_appearance(self.appearance))
         self.preview_appearance(self.appearance, now=True)
+        if make_tray is not None or (background and tray_available()):
+            self.tray = (make_tray or (lambda w: Tray(w, ctx.test)))(self)
+        if background or make_tray is not None:
+            self.background = Background(self)
         self.go("today")
         self.refresh_status()
         if startup_notes:
-            QTimer.singleShot(0, lambda: QMessageBox.information(self, "Music Scout", "\n\n".join(startup_notes)))
+            QTimer.singleShot(0, self, lambda: QMessageBox.information(self, "Music Scout", "\n\n".join(startup_notes)))
 
     # ---- look --------------------------------------------------------------------------------------------
     def _system_dark(self) -> bool | None:
@@ -241,7 +259,7 @@ class MainWindow(QMainWindow):
         style_app(a, self.palette)
         current = self.stack.currentWidget()
         if hasattr(current, "apply_reflow"):
-            QTimer.singleShot(0, current.apply_reflow)   # a new text size can change what fits
+            QTimer.singleShot(0, current, current.apply_reflow)   # a new text size can change what fits
         self.pages["reports"].view.document().setDefaultStyleSheet(
             f"a {{ color: {self.palette.link}; }} table {{ border-color: {self.palette.border}; }}")
         # Other pages pick up column and card choices when you next open them (go() refreshes each page).
@@ -264,7 +282,7 @@ class MainWindow(QMainWindow):
             b.setToolTip(f"{text} ({keys(f'Ctrl+{NAV.index((key, text)) + 1}')})")
             b.setIcon(icon(key, self.palette.accent if b.isChecked() else self.palette.muted))
         self._fit_menu()
-        QTimer.singleShot(0, self._fit_menu)   # again once the new text size has reached the buttons
+        QTimer.singleShot(0, self, self._fit_menu)   # again once the new text size has reached the buttons
 
     MENU_WIDTH, MENU_MAX, WIDE_WINDOW = 220, 300, 1100
 
@@ -387,7 +405,28 @@ class MainWindow(QMainWindow):
                             f"antivirus or a sync tool like OneDrive. Nothing else was changed. Try again in a "
                             f"moment.")
 
+    def refresh_schedule(self) -> None:
+        """The sidebar's next-playlist line, the tray's tooltip and menu, and Settings' schedule status."""
+        bg = self.background
+        prefs = self.ctx.prefs
+        if bg is None:
+            nxt = "Only when you press Run" if not prefs.schedule_days else ""
+        else:
+            nxt = bg.texts()["next"]
+        text = "Making a playlist now…" if self.running and self._run_scheduled else \
+            (f"Next playlist: {nxt}" if nxt else "")
+        self.next_label.setText(text)
+        self.next_label.setVisible(bool(text))
+        settings = self.pages.get("settings") if hasattr(self, "pages") else None
+        if settings is not None and hasattr(settings, "refresh_schedule"):
+            settings.refresh_schedule()
+        if self.tray is not None and bg is not None:
+            self.tray.update(line=bg.tray_line(self.running, getattr(self, "_tray_progress", "")),
+                             schedule_on=bool(prefs.schedule_days), paused=prefs.schedule_paused,
+                             running=self.running, badge=bg.badge or bg.state.needs_sign_in)
+
     def refresh_status(self) -> None:
+        self.refresh_schedule()
         if self.ctx.signed_in():
             self.signed_label.setText("✓ Signed in to Spotify")
             self.signed_label.setObjectName("ok")
@@ -410,32 +449,55 @@ class MainWindow(QMainWindow):
     def running(self) -> bool:
         return self.worker is not None
 
-    def start_run(self, dry_run: bool) -> None:
+    def start_run(self, dry_run: bool, scheduled: bool = False) -> None:
         if self.running:
-            self.go("running")
+            if not scheduled:
+                self.go("running")
             return
         problem = setup_problem(self.ctx.settings)
         if problem:
+            if scheduled:
+                return
+            self.open_window()
             if QMessageBox.question(self, "Music Scout", f"{problem}\n\nOpen Settings now?") == QMessageBox.StandardButton.Yes:
                 self.go("settings")
             return
         from dataclasses import replace
         ask = self.pages["today"].test_playlist
-        if ask is not None and not dry_run:   # Test mode: a real playlist only when ticked, and only this once
+        if ask is not None and not dry_run and not scheduled:   # Test mode: a real playlist only when ticked, once
             dry_run = not ask.isChecked()
             ask.setChecked(False)
         opts = replace(self.ctx.prefs.run, dry_run=dry_run)
         self._run_dry = dry_run
-        w = Worker(lambda **kw: run_job(self.ctx, opts, **kw))
+        self._run_scheduled = scheduled
+        self._tray_progress = ""
+        w = Worker(lambda **kw: run_job(self.ctx, opts, interactive=not scheduled, **kw))
         page: RunPage = self.pages["running"]
         page.start(dry_run)
         w.log.connect(page.on_log)
         w.progress.connect(page.on_progress)
+        w.progress.connect(self._on_run_progress)
         w.done.connect(self._run_done)
         self.worker = w
-        self.go("running")
+        if not scheduled:   # a scheduled run works in the background; the Running page is there if you look
+            self.go("running")
         self.refresh_all()
         w.start()
+        self.refresh_schedule()
+
+    def start_scheduled_run(self) -> bool:
+        """The schedule says a playlist is due. Test mode makes the report only. True if a run started."""
+        if self.running:
+            return False
+        self.start_run(dry_run=self.ctx.test, scheduled=True)
+        return self.running
+
+    def _on_run_progress(self, stage: str, done: int, total: int) -> None:
+        self._tray_progress = f"{round(100 * done / total)}%" if total else ""
+        if self.tray is not None and self.background is not None:
+            self.tray.update(line=self.background.tray_line(True, self._tray_progress),
+                             schedule_on=bool(self.ctx.prefs.schedule_days), paused=self.ctx.prefs.schedule_paused,
+                             running=True, badge=self.background.badge)
 
     def stop_run(self) -> None:
         if self.worker:
@@ -447,12 +509,16 @@ class MainWindow(QMainWindow):
         if w is not None:
             w.thread.wait(5000)
         if not isinstance(outcome, RunOutcome):
-            outcome = RunOutcome(code=2, message=f"Something went wrong ({type(outcome).__name__}).")
+            outcome = RunOutcome(code=2, kind="error", message=f"Something went wrong ({type(outcome).__name__}).")
+        scheduled, self._run_scheduled = self._run_scheduled, False
+        if scheduled and self.background is not None:
+            self.background.run_finished(outcome)
         self.refresh_status()
         self.pages["reports"].refresh()
-        self.go("today")
+        if not scheduled or self.stack.currentWidget() is self.pages["running"]:
+            self.go("today")
         self.statusBar().showMessage(outcome.message, 15000)
-        if outcome.code and not outcome.cancelled:
+        if outcome.code and not outcome.cancelled and not scheduled:   # a scheduled run says so in a notification
             box = QMessageBox(self)
             box.setWindowTitle("Music Scout")
             box.setText(outcome.message)
@@ -517,14 +583,110 @@ class MainWindow(QMainWindow):
         if isinstance(err, Exception):
             err = str(err)
         if err and w is not None and w.stopping:
-            self.statusBar().showMessage("Sign-in cancelled.", 8000)   # you pressed Cancel: no warning needed
+            self.statusBar().showMessage("Sign-in canceled.", 8000)   # you pressed Cancel: no warning needed
         elif err:
             QMessageBox.warning(self, "Not signed in", err)
         else:
             self.statusBar().showMessage("Signed in to Spotify.", 8000)
 
+    # ---- the tray ---------------------------------------------------------------------------------------------
+    def open_window(self) -> None:
+        """From the tray, a notification or a second start: show the window and bring it to the front."""
+        if self.background is not None and self.background.badge:
+            self.background.badge = False
+            self.refresh_schedule()
+        if self.isMinimized():
+            self.showNormal()
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
+    def open_today(self) -> None:
+        self.open_window()
+        if not self.running:
+            self.go("today")
+
+    def open_settings(self) -> None:
+        self.open_window()
+        if not self.running:
+            self.go("settings")
+
+    def run_from_tray(self) -> None:
+        self.start_run(dry_run=False)
+
+    def preview_from_tray(self) -> None:
+        self.start_run(dry_run=True)
+
+    def toggle_pause(self) -> None:
+        prefs = self.ctx.prefs
+        prefs.schedule_paused = not prefs.schedule_paused
+        try:
+            prefs.save(self.ctx.paths.app_prefs)
+        except OSError:
+            pass
+        self.refresh_schedule()
+        self.statusBar().showMessage("Schedule paused." if prefs.schedule_paused else "Schedule resumed.", 8000)
+
+    def quit_app(self) -> None:
+        """Quit for real (the tray menu's Quit): no scheduled runs until Music Scout starts again."""
+        self._quitting = True
+        self.close()
+
+    def _ask_close(self) -> str | None:
+        """Closing the window the first time: keep running in the tray, or quit? None: you pressed Cancel."""
+        from PySide6.QtWidgets import QCheckBox
+        box = QMessageBox(self)
+        box.setWindowTitle("Music Scout")
+        box.setTextFormat(Qt.TextFormat.RichText)
+        box.setText("<b style='font-size: 115%'>Keep Music Scout running?</b>")
+        nxt = self.background.texts()["next"] if self.background is not None else ""
+        text = ("Music Scout can keep running in the tray, next to the clock, so it can make your playlists on "
+                "schedule. If you quit, scheduled playlists wait until you open it again.")
+        box.setInformativeText(text + (f"<br><br>Next playlist: {nxt}" if nxt else ""))
+        keep = QPushButton("Keep running in the tray")
+        keep.setObjectName("primary")   # named before it's shown, so the style picks it up
+        box.addButton(keep, QMessageBox.ButtonRole.AcceptRole)
+        leave = box.addButton("Quit Music Scout", QMessageBox.ButtonRole.DestructiveRole)
+        box.addButton(QMessageBox.StandardButton.Cancel)
+        box.setDefaultButton(keep)
+        remember = QCheckBox("Don't ask again (you can change this in Settings › Schedule)")
+        remember.setChecked(True)
+        box.setCheckBox(remember)
+        box.exec()
+        clicked = box.clickedButton()
+        choice = "tray" if clicked is keep else "quit" if clicked is leave else None
+        if choice and remember.isChecked():
+            self.ctx.prefs.close_action = choice
+        return choice
+
+    def _hide_to_tray(self) -> None:
+        self.ctx.prefs.window = (self.width(), self.height())
+        if not self.ctx.prefs.tray_tip_shown:
+            self.ctx.prefs.tray_tip_shown = True
+            when = in_sentence(self.background.texts()["next"]) if self.background is not None else ""
+            self.tray.notify("Music Scout is still running",
+                             (f"It'll make your next playlist {when}. " if when else "")
+                             + "To close it completely, right-click its icon in the tray and choose Quit Music Scout.")
+        try:
+            self.ctx.prefs.save(self.ctx.paths.app_prefs)
+        except OSError:
+            pass
+        self.hide()
+
     # ---- closing ----------------------------------------------------------------------------------------------
     def closeEvent(self, event) -> None:
+        if self.tray is not None and not self._quitting and not getattr(self, "_restarting", False):
+            choice = self.ctx.prefs.close_action
+            if choice == "ask":
+                choice = self._ask_close()
+            if choice is None:
+                event.ignore()
+                return
+            if choice == "tray":
+                event.ignore()
+                self._hide_to_tray()
+                return
+            self._quitting = True
         sw = getattr(self, "_sign_worker", None)
         if sw is not None:              # a sign-in waiting for the browser: end it before the window goes
             sw.stop()
@@ -533,6 +695,7 @@ class MainWindow(QMainWindow):
             if QMessageBox.question(self, "Music Scout", "A run is still going. Stop it and close Music Scout?\n\n"
                                     "It stops after the current artist; nothing half-written is left behind.") \
                     != QMessageBox.StandardButton.Yes:
+                self._quitting = False
                 event.ignore()
                 return
             self._quit_after_run = True
@@ -546,6 +709,13 @@ class MainWindow(QMainWindow):
                 self.ctx.prefs.save(self.ctx.paths.app_prefs)
             except OSError:
                 pass
+        if self.background is not None:
+            self.background.stop()
+        if self.tray is not None:
+            self.tray.hide()
+            app = QApplication.instance()
+            if app is not None and self._quitting and self.ends_app:
+                QTimer.singleShot(0, app.quit)   # with a tray, closing the last window doesn't end the app by itself
         event.accept()
 
     # ---- Test mode -----------------------------------------------------------------------------------------

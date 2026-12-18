@@ -198,7 +198,7 @@ class AppearancePage(Page):
         fl.addWidget(label("Changes the colors that tell things apart (liked / not for me) so they differ in "
                            "lightness too. Liked and not-for-me always carry ✓ and ✕ as well.", "small"))
         self.cb = Segmented([("off", "Off"), ("red-green", "Red-green"), ("blue-yellow", "Blue-yellow"),
-                             ("greyscale", "Greyscale")], self.a.colour_blind)
+                             ("greyscale", "Grayscale")], self.a.colour_blind)
         self.cb.changed.connect(lambda v: self._set(colour_blind=v))
         fl.addWidget(self.cb)
         follow_box, self.follow = check_with_note("Follow the system's light or dark setting",

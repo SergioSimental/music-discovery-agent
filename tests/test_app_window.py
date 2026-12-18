@@ -193,7 +193,7 @@ def test_sign_in_again_finishes_on_the_window_thread_and_cancel_stops_it(window,
     while window._sign_worker is not None and time.monotonic() - t0 < 5:
         _pump(qapp, 0.02)
     assert window._sign_worker is None and time.monotonic() - t0 < 2
-    assert seen.get("main") is True and window.statusBar().currentMessage() == "Sign-in cancelled."
+    assert seen.get("main") is True and window.statusBar().currentMessage() == "Sign-in canceled."
 
 
 # ---- fixes from the phase 2 test report -------------------------------------------------------------------
@@ -374,8 +374,11 @@ def test_a_saved_font_that_cant_scale_is_swapped_for_the_default(window, qapp):
     assert window.appearance.font == "A Font From Another Computer"   # not installed: kept, drawn with a similar one
 
 
-def test_no_visible_text_spells_colour_the_british_way(window, qapp):
-    from PySide6.QtWidgets import QAbstractButton, QLabel, QTabWidget, QWidget
+BRITISH = ("colour", "favourite", "cancelled", "grey", "catalogue", "centre", "recognis", "neighbour")
+
+
+def test_no_visible_text_uses_british_spelling(window, qapp):
+    from PySide6.QtWidgets import QAbstractButton, QComboBox, QLabel, QTabWidget, QWidget
     seen = []
     for key in window.pages:
         if key != "running":
@@ -386,7 +389,9 @@ def test_no_visible_text_spells_colour_the_british_way(window, qapp):
             texts.append(w.text())
         if isinstance(w, QTabWidget):
             texts += [w.tabText(i) for i in range(w.count())]
-        seen += [t for t in texts if "colour" in t.lower()]
+        if isinstance(w, QComboBox):
+            texts += [w.itemText(i) for i in range(w.count())]
+        seen += [t for t in texts if any(b in t.lower() for b in BRITISH)]
     assert not seen, seen
     assert window.pages["appearance"].tabs.tabText(0) == "Colors"
 
@@ -649,3 +654,17 @@ def test_side_menu_labels_fit_or_say_they_are_shortened(window, qapp):   # R2-U1
     window.preview_appearance(replace(window.appearance, side="icons"), now=True)
     _pump(qapp, 0.05)
     assert window.sidebar.width() == 64
+
+
+def test_wizard_text_and_reports_use_american_spelling(tmp_path):
+    import json
+    from pathlib import Path
+    import music_scout.app as app_pkg
+    wizard = json.dumps(json.loads((Path(app_pkg.__file__).parent / "wizard_text.json").read_text(encoding="utf-8")))
+    assert not [b for b in BRITISH if b in wizard.lower()]
+    from music_scout.report import write_report
+    from test_scout import QUIET, TODAY, FakeMB, FakeSource, FakeSpotify
+    from music_scout.pipeline import Settings, run
+    res = run(FakeSpotify(), FakeSource(), FakeMB(), Settings(n_artists=2, tracks_per_artist=1), {}, TODAY, **QUIET)
+    text = write_report(res, tmp_path / "r.md", TODAY, None).read_text(encoding="utf-8").lower()
+    assert "spotify favorites" in text and not [b for b in BRITISH if b in text]

@@ -30,7 +30,9 @@ from .pipeline import Settings, run
 from .report import write_report
 from .sources import Discogs, Wikidata, Wikipedia
 from .spotify import SpotifyError, SpotifyQuotaExceeded, SpotifyRateLimited
+from .recheck import load_rescued, save_rescued
 from .testmode import playlist_name
+from .util import norm
 
 DISCOGS_KEY = "discogs-token"
 LOCK_NAME = "run.lock"
@@ -82,6 +84,9 @@ class RunOutcome:
     cancelled: bool = False
     message: str = ""                  # one plain sentence for the app's status line
     result: object = None              # pipeline.Result, when the run got that far
+    kind: str = ""                     # why it failed, for scheduled runs: "signin", "busy", "ratelimit", "network",
+                                       # "setup" or "error" ("" when it worked)
+    retry_after: int | None = None     # seconds Spotify asked to wait, with kind "ratelimit"
 
 
 @dataclass
@@ -243,13 +248,16 @@ def execute(paths: Paths, opts: RunOptions, spotify, services: Services, *, toda
     if extra.notice:
         log(f"Note: {extra.notice}.")
     try:
+        rescued = load_rescued(cache, today)
         result = run(spotify, source, mb, settings, feedback.last_recommended(), today,
                      log=log, library=library, dates=dates, feedback=feedback, extra=extra, verdicts=verdicts,
-                     progress=progress, should_stop=stop)
+                     progress=progress, should_stop=stop,
+                     first=sorted(rescued.values(), key=lambda r: r.get("date", ""), reverse=True))
     except SpotifyRateLimited as e:
         msg = rate_limit_message(e.retry_after, isinstance(e, SpotifyQuotaExceeded))
         err(msg)
-        return RunOutcome(code=2, message=msg.strip().splitlines()[0], spotify_calls=spotify.calls)
+        return RunOutcome(code=2, message=msg.strip().splitlines()[0], spotify_calls=spotify.calls,
+                          kind="ratelimit", retry_after=e.retry_after)
     finally:
         spotify.save_search_cache()
         feedback.save()   # what was learned from your library is kept even if the run stops
@@ -266,6 +274,11 @@ def execute(paths: Paths, opts: RunOptions, spotify, services: Services, *, toda
         result.notices.insert(0, feedback.recovered)
     for n in reversed(notices):
         result.notices.insert(0, n)
+
+    if rescued and not opts.dry_run:   # a rechecked artist that's been picked (now or before) has had its turn
+        picked = {p.candidate.key for p in result.picks} | set(feedback.last_recommended())
+        if picked & set(rescued):
+            save_rescued(cache, {k: v for k, v in rescued.items() if k not in picked})
 
     progress("saving", 0, 0)
     code, playlist_url, message = 0, None, ""
@@ -291,8 +304,27 @@ def execute(paths: Paths, opts: RunOptions, spotify, services: Services, *, toda
         message = (f"{len(result.picks)} new artists, {n_tracks} tracks"
                    + (" (preview: no playlist made)" if opts.dry_run else "")
                    + (". Some problems: see the report's notes." if code else "."))
+    kind = ""
+    if result.spotify_blocked:
+        kind = "ratelimit"
+    elif not result.picks:
+        kind = "error" if result.stopped_early else "nopicks"
+    elif code and not opts.dry_run and not playlist_url:
+        kind = "error"   # no playlist was made; one made with some tracks refused counts as made
     return RunOutcome(code=code, report=report, playlist_url=playlist_url, picks=len(result.picks), tracks=n_tracks,
-                      spotify_calls=spotify.calls, message=message.strip(), result=result)
+                      spotify_calls=spotify.calls, message=message.strip(), result=result, kind=kind)
+
+
+def log_recent_plays(paths: Paths, spotify, today: dt.date, log=print) -> list[str]:
+    """One Spotify request: note which past Scout artists you played recently, so they get credit even when a run
+    is days away (Spotify only keeps your last 50 plays). Returns the Scout artists found among them.
+    Raises LogUnreadable or SpotifyError; call it under run_lock."""
+    feedback = load_feedback(paths, spotify, log)
+    plays = spotify.recent_plays()
+    feedback.observe_plays(plays, feedback.scout_playlist_ids(), today)
+    feedback.save()
+    played = {norm(a) for p in plays for a in p["artists"]}
+    return [a["name"] for k, a in feedback.data["artists"].items() if k in played and a["recommended"]]
 
 
 def publish_preview(paths: Paths, opts: RunOptions, spotify, result, *, today: dt.date, log=print,

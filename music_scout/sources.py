@@ -1,7 +1,9 @@
 """Extra evidence that an artist is a real, documented act: Wikidata, Wikipedia and Discogs.
 
 All three are free and need no account. They're reached through the links MusicBrainz already holds
-for the artist, so there's no guessing by name. Answers are cached for 14 days.
+for the artist, so there's no guessing by name. When MusicBrainz has no page for the artist, Wikidata is asked
+directly which item holds the artist's Deezer id (P2722), again without guessing by name, in any language.
+Answers are cached for 14 days.
 
   Wikidata   career start ("work period (start)", P2031), when a group formed (P571), whether the
              artist is a person or a group, its Spotify artist IDs (P1902), and its Wikipedia articles
@@ -32,9 +34,27 @@ def _claim_values(entity: dict, prop: str) -> list:
     return out
 
 
+DEEZER_ARTIST = "P2722"
+MUSICBRAINZ_ARTIST = "P434"
+DISCOGS_ARTIST = "P1953"
+QID_RE = re.compile(r"Q\d+")
+
+
 class Wikidata:
     def __init__(self, http: CachedClient):
         self.http = http
+
+    def by_deezer(self, deezer_id) -> str | None:
+        """The Wikidata item (Q-id) that records this Deezer artist id; None if none (or more than one) does."""
+        if deezer_id is None or not str(deezer_id).isdigit():
+            return None
+        data = self.http.get_json("https://www.wikidata.org/w/api.php",
+                                  params={"action": "query", "list": "search", "format": "json", "srlimit": 3,
+                                          "srsearch": f"haswbstatement:{DEEZER_ARTIST}={deezer_id}"})
+        hits = ((data or {}).get("query") or {}).get("search") if isinstance(data, dict) else None
+        qids = [h.get("title") for h in hits or [] if isinstance(h, dict) and isinstance(h.get("title"), str)
+                and QID_RE.fullmatch(h["title"])]
+        return qids[0] if len(qids) == 1 else None
 
     def artist(self, qid: str) -> dict | None:
         data = self.http.get_json(f"https://www.wikidata.org/wiki/Special:EntityData/{qid}.json")
@@ -57,6 +77,9 @@ class Wikidata:
             # A person's "inception" isn't meaningful; for groups it's when they formed.
             "formed": None if is_human else min((y for y in inception if y), default=None),
             "spotify_ids": [v for v in _claim_values(entity, "P1902") if isinstance(v, str)],
+            "mbid": next((v for v in _claim_values(entity, MUSICBRAINZ_ARTIST) if isinstance(v, str)), None),
+            "discogs": next((v for v in _claim_values(entity, DISCOGS_ARTIST) if isinstance(v, str) and v.isdigit()),
+                            None),
             "wikipedias": sorted(wikis),
             "enwiki_title": wikis.get("enwiki"),
         }

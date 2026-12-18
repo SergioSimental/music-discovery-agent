@@ -50,6 +50,7 @@ SCOUT_FIRST_PLAY, SCOUT_REPLAY, SCOUT_PLAY_CAP = 0.25, 0.5, 2.0
 HALF_LIFE_DAYS = 90
 RECENT_CAP = 5
 NO_REACTION_DAYS = 28
+SECOND_CHANCE_MAX = 3   # an artist you never reacted to is picked at most this many times in all
 HIT = 2.0
 MISS = -0.5
 TRACK_PLAYLISTS_DAYS = 120   # stop checking Scout playlists for removals after this long
@@ -604,6 +605,40 @@ class FeedbackStore:
         rows = [(max(a["recommended"] or [""]), key, a["name"]) for key, a in self.data["artists"].items()
                 if self.affinity(key, today) <= MISS]
         return {key: name for _, key, name in sorted(rows, reverse=True)[:limit]}
+
+    def second_chances(self, today: dt.date, min_days: int = 7, max_times: int = SECOND_CHANCE_MAX) -> list[dict]:
+        """Earlier picks you never reacted to (no like, follow, save, replay, play elsewhere or removal), picked at
+        least `min_days` ago: they may come back when a playlist would otherwise be short. Each artist comes back
+        at most max_times - 1 times. You played their song (once, from a Scout playlist): a different song next
+        time. You never played it: the same song, since you haven't heard it yet.
+        Oldest first. [{key, name, played, tracks, spotify_id, why}]"""
+        out = []
+        for key, a in self.data["artists"].items():
+            rec = sorted(a["recommended"])
+            if not rec or len(rec) >= max_times:
+                continue
+            if a["removed"] or a["signals"] or a.get("ever_positive") or a.get("recent_days"):
+                continue
+            last = _d(rec[-1])
+            if (today - last).days < min_days:
+                continue
+            played = any(a.get("scout_plays", {}).values())
+            tracks = []
+            for p in self.data["playlists"]:
+                mine = [t for t in p["tracks"] if t["artist"] == key]
+                if mine and p["created"] == rec[-1]:
+                    tracks = mine
+            tracks = [{"uri": t["uri"], "name": t.get("name") or "", "role": "own",
+                       "url": f"https://open.spotify.com/track/{t['uri'].rsplit(':', 1)[-1]}",
+                       **({"artist_ids": t["artist_ids"]} if t.get("artist_ids") else {}),
+                       **({"isrc": t["isrc"]} if t.get("isrc") else {})} for t in tracks]
+            when = f"{last:%b} {last.day}"
+            why = (f"picked {when}; you played it but didn't react, so here's a different song" if played
+                   else f"picked {when}; you hadn't played it yet, so it's the same song again")
+            out.append({"key": key, "name": a["name"], "played": played, "tracks": [t for t in tracks if t["name"]]
+                        or tracks, "spotify_id": a.get("spotify_id"), "why": why, "last": rec[-1]})
+        out.sort(key=lambda x: x["last"])
+        return out
 
     def blocked(self) -> set[str]:
         """Artists you removed tracks of, or marked '-': never recommended again (unless marked '+')."""
