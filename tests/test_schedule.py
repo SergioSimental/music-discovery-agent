@@ -541,7 +541,8 @@ def test_one_copy_at_a_time(qapp, tmp_path):
     assert second.returncode == 0 and got == ["show"]
     first.close()
     _KEEP.append(first)   # the app keeps it until it quits; deleting it mid-suite isn't what the app does
-    assert server_name(False).endswith("-live") and server_name(True).endswith("-test")
+    assert "-live" in server_name(False) and "-test" in server_name(True)
+    assert server_name(False).endswith(os.environ["MUSIC_SCOUT_INSTANCE_SUFFIX"])   # never your real Music Scout
 
 
 def test_settings_schedule_is_saved_and_login_entry_follows(win, qapp, monkeypatch):

@@ -9,6 +9,7 @@ Windows a message can be lost if the sender hangs up before it has been read.
 from __future__ import annotations
 
 import getpass
+import os
 import re
 from functools import partial
 
@@ -16,15 +17,20 @@ from PySide6.QtCore import QObject, Signal
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 
 SHOW = b"show"
+QUIT = b"quit"   # from the installer (Music Scout.exe --quit): it's about to replace or remove the app
 ACK = b"ok"
 
 
 def server_name(test: bool = False) -> str:
+    """One name per user and mode. MUSIC_SCOUT_INSTANCE_SUFFIX (the test suite) keeps a test's copy apart from
+    a Music Scout you have open, so a test can never ask your real one to show itself or quit."""
     try:
         user = getpass.getuser()
     except Exception:  # noqa: BLE001 - no user name: one name for everyone on this computer is still fine
         user = "user"
-    return f"MusicScout-{re.sub(r'[^A-Za-z0-9_-]', '_', user)[:40]}-{'test' if test else 'live'}"
+    suffix = re.sub(r"[^A-Za-z0-9_-]", "_", os.environ.get("MUSIC_SCOUT_INSTANCE_SUFFIX", ""))[:40]
+    return f"MusicScout-{re.sub(r'[^A-Za-z0-9_-]', '_', user)[:40]}-{'test' if test else 'live'}" \
+        + (f"-{suffix}" if suffix else "")
 
 
 def tell_running(name: str, message: bytes = SHOW, timeout_ms: int = 1500) -> bool:
@@ -45,7 +51,8 @@ def tell_running(name: str, message: bytes = SHOW, timeout_ms: int = 1500) -> bo
 
 
 class SingleInstance(QObject):
-    """Listens for later starts; `asked` is emitted with what they sent ("show", or "tray" from a login start).
+    """Listens for later starts; `asked` is emitted with what they sent ("show", "tray" from a login start, or
+    "quit" from the installer).
     Never blocks the window: it reads when the data arrives."""
     asked = Signal(str)
 

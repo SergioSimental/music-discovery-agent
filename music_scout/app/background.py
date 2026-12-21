@@ -75,6 +75,9 @@ class Background(QObject):
     def tick(self) -> None:
         now = self.clock()
         ctx = self.ctx
+        updater = getattr(self.win, "updater", None)
+        if updater is not None:
+            updater.tick()   # one small request a day; never waits for (or holds up) a run
         if self.state.needs_sign_in and ctx.signed_in():
             S.signed_in_again(self.state)
             self.save()

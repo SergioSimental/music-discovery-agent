@@ -233,6 +233,8 @@ class MainWindow(QMainWindow):
             self.tray = (make_tray or (lambda w: Tray(w, ctx.test)))(self)
         if background or make_tray is not None:
             self.background = Background(self)
+        from .updater import Updater
+        self.updater = Updater(self)
         self.go("today")
         self.refresh_status()
         if startup_notes:
@@ -405,6 +407,13 @@ class MainWindow(QMainWindow):
                             f"antivirus or a sync tool like OneDrive. Nothing else was changed. Try again in a "
                             f"moment.")
 
+    def refresh_updates(self) -> None:
+        """Today's new-version banner and Settings › About, after a check or a choice."""
+        if not hasattr(self, "pages"):
+            return
+        self.pages["today"].refresh_update_banner()
+        self.pages["settings"].refresh_about()
+
     def refresh_schedule(self) -> None:
         """The sidebar's next-playlist line, the tray's tooltip and menu, and Settings' schedule status."""
         bg = self.background
@@ -518,7 +527,8 @@ class MainWindow(QMainWindow):
         if not scheduled or self.stack.currentWidget() is self.pages["running"]:
             self.go("today")
         self.statusBar().showMessage(outcome.message, 15000)
-        if outcome.code and not outcome.cancelled and not scheduled:   # a scheduled run says so in a notification
+        if (outcome.code and not outcome.cancelled and not scheduled   # a scheduled run says so in a notification
+                and not getattr(self, "_no_questions", False)):
             box = QMessageBox(self)
             box.setWindowTitle("Music Scout")
             box.setText(outcome.message)
@@ -632,6 +642,15 @@ class MainWindow(QMainWindow):
         self._quitting = True
         self.close()
 
+    def quit_now(self) -> None:
+        """The installer is updating or removing Music Scout: quit without asking anything. A run in progress
+        stops after the artist it's on, as Stop does, so nothing half-written is left behind."""
+        self._quitting = True
+        self._no_questions = True
+        for box in self.findChildren(QMessageBox):
+            box.reject()
+        self.close()
+
     def _ask_close(self) -> str | None:
         """Closing the window the first time: keep running in the tray, or quit? None: you pressed Cancel."""
         from PySide6.QtWidgets import QCheckBox
@@ -692,8 +711,9 @@ class MainWindow(QMainWindow):
             sw.stop()
             sw.thread.wait(3000)
         if self.running:
-            if QMessageBox.question(self, "Music Scout", "A run is still going. Stop it and close Music Scout?\n\n"
-                                    "It stops after the current artist; nothing half-written is left behind.") \
+            if not getattr(self, "_no_questions", False) and QMessageBox.question(
+                    self, "Music Scout", "A run is still going. Stop it and close Music Scout?\n\n"
+                    "It stops after the current artist; nothing half-written is left behind.") \
                     != QMessageBox.StandardButton.Yes:
                 self._quitting = False
                 event.ignore()
@@ -711,6 +731,7 @@ class MainWindow(QMainWindow):
                 pass
         if self.background is not None:
             self.background.stop()
+        self.updater.stop()
         if self.tray is not None:
             self.tray.hide()
             app = QApplication.instance()

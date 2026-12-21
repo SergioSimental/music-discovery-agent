@@ -124,6 +124,7 @@ class TodayPage(Page):
         self.run_btn = button("Run now", "primary", slot=lambda: win.start_run(dry_run=False))
         for b in (self.open_playlist, self.preview_btn, self.run_btn):
             self.add_action(b)
+        self._update_banner()
         self.test_playlist = None   # Test mode: asked on every run, unticked again after each one
         if win.ctx.test:
             box, self.test_playlist = check_with_note(
@@ -190,9 +191,51 @@ class TodayPage(Page):
         self.reflow(foot, 90)
         self._picks, self._playlist, self._artist_url, self._report = [], None, None, None
 
+    # ---- a newer version (updates.py) ---------------------------------------------------------------------
+    def _update_banner(self) -> None:
+        self.update_box, ul = frame("okBox", spacing=8)
+        self.update_box.setAccessibleName("New version")
+        row = QBoxLayout(QBoxLayout.Direction.LeftToRight)
+        row.setSpacing(8)
+        self.update_text = label("")
+        self.update_text.setObjectName("rowName")
+        row.addWidget(self.update_text, 1)
+        self.update_notes_btn = button("What's new", slot=self._toggle_update_notes)
+        self.update_download = button("Download", "primary", slot=lambda: self.win.updater.open_download(),
+                                      tip="Opens the download page in your browser")
+        self.update_later = button("Not now", slot=lambda: self.win.updater.dismiss(),
+                                   tip="Hide this until there's a newer version")
+        for b in (self.update_notes_btn, self.update_download, self.update_later):
+            row.addWidget(b)
+        ul.addLayout(row)
+        self.reflow(row, 80)
+        self.update_notes = label("")   # plain text: release notes are shown, never run as links or markup
+        self.update_notes.setVisible(False)
+        ul.addWidget(self.update_notes)
+        ul.addWidget(label("Download opens the download page in your browser. Run the file you get to update; "
+                           "your settings, history and Spotify sign-in are kept.", "small"))
+        self.update_box.setVisible(False)
+        self.body.addWidget(self.update_box)
+
+    def _toggle_update_notes(self) -> None:
+        show = not self.update_notes.isVisible()
+        self.update_notes.setVisible(show)
+        self.update_notes_btn.setText("Hide what's new" if show else "What's new")
+
+    def refresh_update_banner(self) -> None:
+        updater = getattr(self.win, "updater", None)
+        rel = updater.banner() if updater is not None else None
+        self.update_box.setVisible(rel is not None)
+        if rel is None:
+            return
+        self.update_text.setText(f"Music Scout {rel.version} is available. You have {updater.current}.")
+        self.update_notes.setText(rel.notes or "This release doesn't say what changed.")
+        self.update_notes_btn.setVisible(True)
+
     def refresh(self) -> None:
         ctx = self.ctx
         today = dt.date.today()
+        self.refresh_update_banner()
         self.title.setText(f"Today · {today:%A}, {_date(today)}")
         self.where.set_full(f"Your data: {ctx.paths.home}")
         reports = appdata.list_reports(ctx.paths.reports)
@@ -959,6 +1002,7 @@ class SettingsPage(Page):
         b.addStretch(1)
         dtl.addLayout(b)
         right.addWidget(dt_)
+        right.addWidget(self._about_panel(win))
         self.test_reset_btn = self.test_copy_btn = None
         if win.ctx.test:
             tm, tml = frame("panel", spacing=8)
@@ -977,14 +1021,53 @@ class SettingsPage(Page):
         cols.addLayout(right, 1)
         self.body.addLayout(cols)
         self.reflow(cols, 120)
-        bar = QHBoxLayout()
-        self.saved = label("", "small")
-        bar.addWidget(self.saved, 1)
-        bar.addWidget(button("Undo changes", slot=self.refresh))
-        self.save_btn = button("Save", "primary", self._save)
-        bar.addWidget(self.save_btn)
-        self.body.addLayout(bar)
         self.body.addStretch(1)
+        # Beside the heading, as on Appearance: you see them as soon as you open Settings. What Save did goes
+        # on its own line under the heading, so a longer message never squeezes the buttons.
+        self.saved = label("", "small")
+        self.saved.setAccessibleName("Save status")
+        self.saved.setVisible(False)
+        self.body.insertWidget(1, self.saved)
+        self.add_action(button("Undo changes", slot=self.refresh))
+        self.save_btn = button("Save", "primary", self._save)
+        self.add_action(self.save_btn)
+
+    def _say(self, text: str) -> None:
+        self.saved.setText(text)
+        self.saved.setVisible(bool(text))
+
+    def _about_panel(self, win) -> QFrame:
+        from ..version import VERSION
+        ab, abl = frame("panel", spacing=8)
+        abl.addWidget(label("About", "h2"))
+        self.version_label = label(f"Music Scout {VERSION}" + (" (Test mode)" if win.ctx.test else ""))
+        abl.addWidget(self.version_label)
+        box, self.check_updates = check_with_note(
+            "Tell me when a new version is out",
+            "Once a day, Music Scout asks GitHub for the latest version number. Nothing about you is sent.")
+        abl.addWidget(box)
+        row = QHBoxLayout()
+        self.check_now_btn = button("Check now", slot=lambda: win.updater.check_now())
+        row.addWidget(self.check_now_btn)
+        self.about_download = button("Download", "primary", slot=lambda: win.updater.open_download(),
+                                     tip="Opens the download page in your browser")
+        row.addWidget(self.about_download)
+        row.addStretch(1)
+        abl.addLayout(row)
+        self.update_status = label("", "small")
+        self.update_status.setAccessibleName("Update check")
+        abl.addWidget(self.update_status)
+        return ab
+
+    def refresh_about(self) -> None:
+        """The update check's status line and buttons (they change on their own)."""
+        updater = getattr(self.win, "updater", None)
+        if updater is None:
+            return
+        self.update_status.setText(updater.status_text())
+        self.update_status.setVisible(bool(self.update_status.text()))
+        self.check_now_btn.setEnabled(not updater.checking)
+        self.about_download.setVisible(updater.state.available(updater.current) is not None)
 
     def _schedule_panel(self, win) -> QFrame:
         from .prefs import SCHEDULE_HOURS
@@ -1112,11 +1195,13 @@ class SettingsPage(Page):
         self.login.setChecked(p.start_at_login and not ctx.test)
         self.close_action.setCurrentIndex(max(0, self.close_action.findData(p.close_action)))
         self.play_check.setChecked(p.play_check)
+        self.check_updates.setChecked(p.check_updates)
         self.refresh_schedule()
+        self.refresh_about()
         self.unverified.setChecked(r.include_unverified)
         # zero-width spaces after each separator let a long path wrap at a folder boundary
         self.data_path.setText(str(ctx.paths.home).replace("\\", "\\\u200b").replace("/", "/\u200b"))
-        self.saved.setText("")
+        self._say("")
         self._check()
 
     def _balance_text(self, v: int) -> None:
@@ -1141,7 +1226,7 @@ class SettingsPage(Page):
             self.win.change_failed("settings.json")
             return
         if problem:
-            self.saved.setText("")
+            self._say("")
             QMessageBox.warning(self, "Not saved", problem)
             return
         mode = self.cut_mode.currentIndex()
@@ -1155,6 +1240,7 @@ class SettingsPage(Page):
         p.schedule_hour = self.hour.currentData() or 9
         p.close_action = self.close_action.currentData() or "ask"
         p.play_check = self.play_check.isChecked()
+        p.check_updates = self.check_updates.isChecked()
         if not self.ctx.test:
             p.start_at_login = self.login.isChecked()
         self.win.save_prefs()
@@ -1163,7 +1249,7 @@ class SettingsPage(Page):
         if login_problem:
             QMessageBox.warning(self, "Start at login", login_problem)
         self.refresh()
-        self.saved.setText("Saved." + (" Sign in again to use the new Client ID." if cid and cid.lower() != old_cid else ""))
+        self._say("Saved." + (" Sign in again to use the new Client ID." if cid and cid.lower() != old_cid else ""))
         self.win.refresh_status()
 
     def _sign_out(self) -> None:

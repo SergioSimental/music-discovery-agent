@@ -5,3 +5,6 @@ reports/
 __pycache__/
 .venv/
 *.log
+# What packaging/build.ps1 makes: never committed (the installer goes on a GitHub release instead)
+dist/
+build/

@@ -21,7 +21,7 @@ Spotify (your top artists + saved tracks)
    -> new Spotify playlist + reports/scout-DATE.md
 ```
 
-Deezer is used by default because its catalogue API is free and needs no account or key.
+Deezer is used by default because its catalog API is free and needs no account or key.
 Last.fm is an optional upgrade (see "Using Last.fm instead" below).
 
 ## What you need
@@ -32,6 +32,25 @@ Last.fm is an optional upgrade (see "Using Last.fm instead" below).
 - **Python 3.10+**
 - Nothing else is required. Deezer, MusicBrainz, Wikidata and Wikipedia need no account.
   A free Discogs token is recommended (see "How the AI filter works").
+
+## Windows: install the app
+
+On Windows you don't need Python or a terminal. Download **MusicScout-Setup** from the
+[releases page](https://github.com/SergioSimental/music-discovery-agent/releases) and run it. It installs
+for your Windows account only, so it doesn't need administrator rights, and puts Music Scout in the Start menu.
+The setup wizard then walks you through creating the Spotify app (step 1 below) and signing in.
+
+Music Scout isn't code-signed yet, so the first time Windows may say **Windows protected your PC**.
+Click **More info**, then **Run anyway**.
+
+- **Updates:** Music Scout checks once a day whether there's a newer version (Settings › About; nothing
+  about you is sent). When there is, it says so on Today. Download and run the new installer: it updates
+  in place, and your settings, history and Spotify sign-in are kept.
+- **Uninstalling:** Windows Settings › Apps › Installed apps › Music Scout › Uninstall. It asks whether to
+  also delete your data (No unless you choose Yes). Either way your playlists on Spotify stay, and the saved
+  sign-in and start at login are removed.
+
+The rest of this page is for running Music Scout from the source code (any system, and the command line).
 
 ## Setup (about 10 minutes)
 
@@ -122,8 +141,8 @@ Everything below also works from a window instead of the terminal. Start it (in 
 - **Past playlists**, **Reports**: how each playlist did, and every report, readable in the window.
 - **Likes and dislikes**: artists Scout learned you like or don't, and your never-recommend list
   (`data/known_artists.txt`). Changes apply from the next run.
-- **Appearance**: colours (any colour, or a preset), fonts, text size, row spacing, side menu position,
-  table columns, high contrast and colour-blind modes. Themes can be saved, exported and imported as
+- **Appearance**: colors (any color, or a preset), fonts, text size, row spacing, side menu position,
+  table columns, high contrast and color-blind modes. Themes can be saved, exported and imported as
   `.mstheme` files, which hold only the look, never keys or listening data.
 - **Settings**: Client ID, redirect address, Discogs token, sign in or out, and the picking options.
 
@@ -249,6 +268,18 @@ stops as described above.
 | Open the reports folder | `explorer "$env:APPDATA\Music Scout\reports"` | macOS: `open ~/Library/Application\ Support/Music\ Scout/reports` |
 
 On Linux the folder is `~/.local/share/music-scout`. Never delete the `data` folder: it holds the learning memory (see "What's saved where").
+
+### Making a Windows release
+
+1. Change `VERSION` in `music_scout/version.py` (say to `1.1.0`) and commit.
+2. To build on your own PC: install [Inno Setup](https://jrsoftware.org/isdl.php) (7, or 6) once, then run
+   `powershell -ExecutionPolicy Bypass -File packaging\build.ps1`. It runs the tests, builds the app and
+   checks that it starts, then makes `dist\MusicScout-Setup-1.1.0.exe`.
+3. To release it: push a tag with the same version, `git tag v1.1.0` then `git push origin v1.1.0`.
+   GitHub builds the installer the same way and attaches it to a **draft** release. Write what's new in it,
+   then press **Publish**. The app's update check only sees published releases.
+
+`dist/` and `build/` are never committed.
 
 ### After changing the code
 

@@ -34,6 +34,7 @@ class AppPrefs:
     close_action: str = "ask"       # "ask", "tray" (keep running in the tray) or "quit"
     play_check: bool = True         # note recent plays once a day while running in the tray
     tray_tip_shown: bool = False    # "still running in the tray" was shown once
+    check_updates: bool = True      # once a day, ask GitHub whether there's a newer version (updates.py)
 
     @classmethod
     def load(cls, path: Path) -> "AppPrefs":
@@ -69,7 +70,7 @@ class AppPrefs:
             p.schedule_hour = h
         if raw.get("close_action") in CLOSE_ACTIONS:
             p.close_action = raw["close_action"]
-        for k in ("start_at_login", "setup_done", "schedule_paused", "play_check", "tray_tip_shown"):
+        for k in ("start_at_login", "setup_done", "schedule_paused", "play_check", "tray_tip_shown", "check_updates"):
             if isinstance(raw.get(k), bool):
                 setattr(p, k, raw[k])
         w = raw.get("window")
@@ -94,5 +95,6 @@ class AppPrefs:
             "close_action": self.close_action,
             "play_check": self.play_check,
             "tray_tip_shown": self.tray_tip_shown,
+            "check_updates": self.check_updates,
         }
         safeio.write_json(Path(path), data, indent=1, sort_keys=True)

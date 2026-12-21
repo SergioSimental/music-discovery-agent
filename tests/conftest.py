@@ -1,6 +1,7 @@
 """Shared test setup.
 
-- The suite never changes this computer's login items (start at login).
+- The suite never changes this computer's login items (start at login), never asks GitHub for updates,
+  and never talks to a Music Scout you have open.
 - After each test, its windows are deleted. A window left behind would be restyled every time a later test opens
   one (the style applies to every window), so each test would get slower than the one before.
 """
@@ -9,6 +10,8 @@ import os
 import pytest
 
 os.environ["MUSIC_SCOUT_NO_AUTOSTART"] = "1"
+os.environ["MUSIC_SCOUT_NO_UPDATE_CHECK"] = "1"
+os.environ["MUSIC_SCOUT_INSTANCE_SUFFIX"] = f"pytest{os.getpid()}"   # never your running Music Scout
 
 
 @pytest.fixture(autouse=True)

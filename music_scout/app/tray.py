@@ -17,38 +17,47 @@ def available() -> bool:
     return QSystemTrayIcon.isSystemTrayAvailable()
 
 
-def app_icon(fill: str = GREEN, badge: bool = False, badge_color: str = BADGE) -> QIcon:
-    """Music Scout's icon, drawn here so there's no image file to lose: a rounded square with a note, and an
-    optional dot when something needs you."""
+def icon_pixmap(size: int, fill: str = GREEN, badge: bool = False, badge_color: str = BADGE) -> QPixmap:
+    """Music Scout's icon at one size: a rounded square with a note, and an optional dot when something needs
+    you. Also drawn into packaging/music-scout.ico for the installed app (packaging/make_icon.py)."""
+    pm = QPixmap(size, size)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    s = size / 20
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(QColor(fill))
+    p.drawRoundedRect(QRectF(1 * s, 1 * s, 18 * s, 18 * s), 4 * s, 4 * s)
+    pen = QPen(QColor(INK), 1.7 * s)
+    p.setPen(pen)
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    path = QPainterPath(QPointF(8 * s, 14 * s))
+    path.lineTo(8 * s, 6.5 * s)
+    path.lineTo(13 * s, 5.3 * s)
+    path.lineTo(13 * s, 12.5 * s)
+    p.drawPath(path)
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(QColor(INK))
+    p.drawEllipse(QPointF(6.8 * s, 14 * s), 1.7 * s, 1.7 * s)
+    p.drawEllipse(QPointF(11.8 * s, 12.6 * s), 1.7 * s, 1.7 * s)
+    if badge:
+        p.setBrush(QColor("#1C1C1C"))
+        p.drawEllipse(QPointF(15.5 * s, 4.5 * s), 4.5 * s, 4.5 * s)
+        p.setBrush(QColor(badge_color))
+        p.drawEllipse(QPointF(15.5 * s, 4.5 * s), 3.3 * s, 3.3 * s)
+    p.end()
+    return pm
+
+
+TRAY_SIZES = (16, 20, 24, 32, 48, 64)
+WINDOW_SIZES = TRAY_SIZES + (128, 256)   # the taskbar and Alt+Tab use the bigger ones
+
+
+def app_icon(fill: str = GREEN, badge: bool = False, badge_color: str = BADGE, sizes=TRAY_SIZES) -> QIcon:
+    """Music Scout's icon, drawn here so there's no image file to lose."""
     icon = QIcon()
-    for size in (16, 20, 24, 32, 48, 64):
-        pm = QPixmap(size, size)
-        pm.fill(Qt.GlobalColor.transparent)
-        p = QPainter(pm)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        s = size / 20
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor(fill))
-        p.drawRoundedRect(QRectF(1 * s, 1 * s, 18 * s, 18 * s), 4 * s, 4 * s)
-        pen = QPen(QColor(INK), 1.7 * s)
-        p.setPen(pen)
-        p.setBrush(Qt.BrushStyle.NoBrush)
-        path = QPainterPath(QPointF(8 * s, 14 * s))
-        path.lineTo(8 * s, 6.5 * s)
-        path.lineTo(13 * s, 5.3 * s)
-        path.lineTo(13 * s, 12.5 * s)
-        p.drawPath(path)
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor(INK))
-        p.drawEllipse(QPointF(6.8 * s, 14 * s), 1.7 * s, 1.7 * s)
-        p.drawEllipse(QPointF(11.8 * s, 12.6 * s), 1.7 * s, 1.7 * s)
-        if badge:
-            p.setBrush(QColor("#1C1C1C"))
-            p.drawEllipse(QPointF(15.5 * s, 4.5 * s), 4.5 * s, 4.5 * s)
-            p.setBrush(QColor(badge_color))
-            p.drawEllipse(QPointF(15.5 * s, 4.5 * s), 3.3 * s, 3.3 * s)
-        p.end()
-        icon.addPixmap(pm)
+    for size in sizes:
+        icon.addPixmap(icon_pixmap(size, fill, badge, badge_color))
     return icon
 
 

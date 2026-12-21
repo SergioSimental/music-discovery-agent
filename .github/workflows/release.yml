@@ -1,0 +1,67 @@
+# Builds the Windows installer on GitHub's own Windows computers.
+#
+# - Push a tag like v1.0.0 (it must match music_scout/version.py): the installer is built, tested and attached
+#   to a DRAFT release. Write what's new in it on GitHub, then press Publish. The app's update check only sees
+#   published releases, so nobody is told about a version until you publish it.
+# - Or run it by hand (Actions > Release > Run workflow) to just build: the installer is under the run's
+#   Artifacts, and no release is made.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write   # to create the draft release; nothing else
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      QT_QPA_PLATFORM: offscreen
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+
+      - name: Check the tag matches the app's version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $v = (python -c "from music_scout.version import VERSION; print(VERSION)").Trim()
+          if ("v$v" -ne "${{ github.ref_name }}") {
+            throw "The tag ${{ github.ref_name }} doesn't match music_scout/version.py (v$v). Change one of them."
+          }
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: choco install innosetup --no-progress -y
+
+      - name: Build (tests, app, installer)
+        shell: pwsh
+        run: ./packaging/build.ps1
+
+      - name: Keep the installer with this run
+        uses: actions/upload-artifact@v4
+        with:
+          name: MusicScout-Setup
+          path: dist/MusicScout-Setup-*.exe
+          if-no-files-found: error
+
+      - name: Attach it to a draft release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          draft: true
+          files: dist/MusicScout-Setup-*.exe
+          body: |
+            Download the **MusicScout-Setup** file below (under Assets) and run it. If Music Scout is already installed, this updates it; your settings, history and Spotify sign-in are kept.
+
+            Windows may say "Windows protected your PC" the first time, because Music Scout isn't code-signed. Click **More info**, then **Run anyway**.
+
+            ## What's new
+            - [Write what changed here before publishing]

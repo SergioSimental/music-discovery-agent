@@ -1,0 +1,2 @@
+# Only for building the Windows app and installer (packaging/build.ps1); running Music Scout doesn't need it.
+pyinstaller==6.22.3
