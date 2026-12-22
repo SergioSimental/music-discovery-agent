@@ -175,7 +175,7 @@ def migrate_from_project(project: Path, paths: Paths, log=print) -> str:
         log_file = staging / "data" / "scout_log.json"
         if log_file.exists():
             try:
-                json.loads(log_file.read_text(encoding="utf-8"))
+                json.loads(log_file.read_text(encoding="utf-8-sig"))
             except ValueError as e:
                 raise MoveFailed(f"the copied learning log doesn't read back ({e})") from None
         # Put each folder in place. The app-data folder had no learning log, so anything already there is

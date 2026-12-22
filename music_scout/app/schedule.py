@@ -176,13 +176,35 @@ def recheck_due(state: ScheduleState, version: int, now: dt.datetime) -> bool:
     return tried is None or not (dt.timedelta(0) <= now - tried < dt.timedelta(minutes=RECHECK_MINUTES))
 
 
-def recheck_text(state: ScheduleState) -> str:
+def recheck_text(state: ScheduleState, waiting: int | None = None) -> str:
+    """Settings › Schedule's line about the background re-check. `waiting`: how many of the artists that pass now
+    haven't been in a playlist yet (they go first in the next one); None when that isn't known."""
     if not state.recheck_checked:
         return ""
     done = "Re-checked" if state.recheck_version else "Re-checking"
-    return (f"{done} {state.recheck_checked} artists turned away before the human-made check improved: "
-            f"{state.recheck_passed} pass now" + (" and go first in your next playlists." if state.recheck_passed
-                                                    else "."))
+    head = (f"{done} {state.recheck_checked} artist{'s' if state.recheck_checked != 1 else ''} turned away before "
+            f"the human-made check improved: {state.recheck_passed} pass{'es' if state.recheck_passed == 1 else ''} now")
+    passed = state.recheck_passed
+    if not passed:
+        return head + "."
+    if waiting is None or waiting >= passed:
+        return head + (" and goes first in your next playlist." if passed == 1
+                       else " and go first in your next playlists.")
+    if waiting <= 0:
+        return head + (", and it has been in a playlist since." if passed == 1
+                       else ", and they've all been in your playlists since.")
+    return head + (f". {waiting} of them still go{'es' if waiting == 1 else ''} first in your next playlist; "
+                   "the others have been in one already.")
+
+
+def recheck_waiting(paths, today: dt.date) -> int:
+    """Rescued artists that haven't been recommended since they were rescued."""
+    from ..recheck import already_recommended, load_rescued
+    rescued = load_rescued(paths.cache, today)
+    if not rescued:
+        return 0
+    picked = already_recommended(paths.data / "scout_log.json")
+    return sum(1 for k in rescued if k not in picked)
 
 
 def plays_due(prefs, state: ScheduleState, now: dt.datetime) -> bool:
@@ -264,8 +286,10 @@ def texts(prefs, paths, state: ScheduleState, now: dt.datetime | None = None) ->
     """Everything the window and the tray say about the schedule."""
     now = now or dt.datetime.now()
     last = last_playlist_day(paths.data)
+    waiting = recheck_waiting(paths, now.date()) if state.recheck_passed else None
     return {"last": last_text(last, now), "next": next_text(prefs, last, state, now),
-            "plays": plays_text(prefs, state, now), "problem": state.last_problem, "recheck": recheck_text(state)}
+            "plays": plays_text(prefs, state, now), "problem": state.last_problem,
+            "recheck": recheck_text(state, waiting)}
 
 
 def plays_text(prefs, state: ScheduleState, now: dt.datetime) -> str:

@@ -90,7 +90,7 @@ class Spotify:
         self._searches: dict = {}
         if self._search_path and self._search_path.exists():
             try:
-                self._searches = json.loads(self._search_path.read_text(encoding="utf-8"))
+                self._searches = json.loads(self._search_path.read_text(encoding="utf-8-sig"))
             except (OSError, ValueError):
                 self._searches = {}
 

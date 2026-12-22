@@ -115,6 +115,19 @@ class _VerdictCell(QWidget):
         return size
 
 
+RESCUED_SHORT = "Back after a recheck"
+RESCUED_DETAIL = ("Back after a recheck: turned away before because its name couldn't be matched; "
+                  "the improved human-made check found it.")
+
+
+def _because_text(p) -> str:
+    """Today's "Because you like" cell. An artist the background re-check brought back has no seed artist of its
+    own, so the cell says that instead of staying blank."""
+    if p.because:
+        return p.because + (" (past hits)" if p.learned else "")
+    return RESCUED_SHORT if p.rescued else ""
+
+
 class TodayPage(Page):
     def __init__(self, win):
         super().__init__(win, "Today")
@@ -301,7 +314,7 @@ class TodayPage(Page):
             name = QTableWidgetItem(p.name + ("\n" + " · ".join(p.tracks) if p.tracks else ""))
             name.setToolTip(p.name)
             self.table.setItem(r, 0, name)
-            self.table.setItem(r, 1, QTableWidgetItem(p.because + (" (past hits)" if p.learned else "")))
+            self.table.setItem(r, 1, QTableWidgetItem(_because_text(p)))
             fans = QTableWidgetItem(_fans(p.audience))
             fans.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             self.table.setItem(r, 2, fans)
@@ -345,7 +358,8 @@ class TodayPage(Page):
         p = self._picks[rows[0].row()]
         self.d_name.setText(p.name)
         self.d_because.setText(("Found through " + p.because if p.because else "")
-                               + (" (past hits you liked)" if p.learned else ""))
+                               + (" (past hits you liked)" if p.learned else "")
+                               + (("\n" if p.because else "") + RESCUED_DETAIL if p.rescued else ""))
         checks = [c.strip() for c in p.checks.split(";") if c.strip()]
         self.d_checks.setText("\n".join(checks) if checks else "No details in the report.")
         self.d_tracks.setText("Tracks: " + "; ".join(p.tracks) if p.tracks else "")

@@ -80,6 +80,7 @@ class PickRow:
     url: str | None = None
     because: str = ""
     learned: bool = False         # found through past hits rather than your own top artists
+    rescued: bool = False         # turned away before; the improved human-made check passed it (recheck.py)
     audience: int | None = None
     audience_label: str = "fans"
     tracks: list[str] = field(default_factory=list)
@@ -159,6 +160,8 @@ def parse_report(text: str) -> ReportSummary:
                 rest = line[len("- Because you like: "):]
                 pick.learned = rest.endswith(" (learned from past hits)")
                 pick.because = unmd(rest.removesuffix(" (learned from past hits)"))
+            elif line.startswith("- Back after a recheck"):
+                pick.rescued = True
             elif line.startswith("- Tags: "):
                 pick.tags = unmd(line[len("- Tags: "):])
             elif line.startswith("- Tracks: "):

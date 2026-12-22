@@ -208,3 +208,18 @@ def test_redirect_check():
     for bad in ("http://localhost:8888/callback", "https://127.0.0.1:8888/callback", "http://127.0.0.1/callback",
                 "http://127.0.0.1:99999/callback", "not a url"):
         assert redirect_problem(bad), bad
+
+
+def test_settings_saved_by_notepad_or_powershell_still_load(tmp_path):
+    """Dec 21: an app.json saved by Windows PowerShell (Set-Content -Encoding utf8) starts with an invisible
+    byte-order mark. Music Scout couldn't read it and quietly used every default instead."""
+    import json
+    from music_scout import safeio
+    f = tmp_path / "app.json"
+    f.write_bytes(b"\xef\xbb\xbf" + json.dumps({"close_action": "tray", "setup_done": True}).encode("utf-8"))
+    assert safeio.read_json(f) == {"close_action": "tray", "setup_done": True}
+    from music_scout.app.prefs import AppPrefs
+    p = AppPrefs.load(f)
+    assert p.close_action == "tray" and p.setup_done is True
+    p.save(f)
+    assert not f.read_bytes().startswith(b"\xef\xbb\xbf")      # and it's written back without the mark

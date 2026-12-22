@@ -34,7 +34,7 @@ IMAGES = HERE / "wizard_images"
 
 
 def load_text(path: Path = TEXT_FILE) -> dict:
-    return json.loads(Path(path).read_text(encoding="utf-8"))
+    return json.loads(Path(path).read_text(encoding="utf-8-sig"))
 
 
 def client_id_message(text: dict, value: str) -> tuple[str, bool | None]:

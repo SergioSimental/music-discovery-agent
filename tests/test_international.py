@@ -398,6 +398,51 @@ def test_rescued_artists_go_first_in_the_next_playlist(tmp_path):
     assert "Back after a recheck" in text
 
 
+def test_report_reader_knows_a_rescued_pick():
+    from music_scout.appdata import parse_report
+    res = run(FakeSpotify(), FakeSource(), FakeMB(), Settings(n_artists=2, tracks_per_artist=1), {}, TODAY,
+              first=[{"name": "Kikagaku Moyo", "deezer_id": 5}], **QUIET)
+    from music_scout.report import write_report
+    import tempfile, pathlib
+    with tempfile.TemporaryDirectory() as d:
+        text = write_report(res, pathlib.Path(d) / "r.md", TODAY, None).read_text(encoding="utf-8")
+    picks = parse_report(text).picks
+    assert picks[0].name == "Kikagaku Moyo" and picks[0].rescued and picks[0].because == ""
+    assert not any(p.rescued for p in picks[1:])
+
+
+def test_the_recheck_line_says_who_is_still_waiting():
+    """Dec 21: Settings still said "3 pass now and go first in your next playlists" after all three had been in
+    playlists already."""
+    from music_scout.app.schedule import ScheduleState, recheck_text
+    st = ScheduleState(recheck_version=VERSION, recheck_checked=25, recheck_passed=3)
+    assert recheck_text(st, 3) == ("Re-checked 25 artists turned away before the human-made check improved: "
+                                   "3 pass now and go first in your next playlists.")
+    assert recheck_text(st, 0).endswith("3 pass now, and they've all been in your playlists since.")
+    assert recheck_text(st, 1).endswith(
+        "3 pass now. 1 of them still goes first in your next playlist; the others have been in one already.")
+    assert recheck_text(st, None).endswith("and go first in your next playlists.")   # not known: as before
+    one = ScheduleState(recheck_version=VERSION, recheck_checked=1, recheck_passed=1)
+    assert recheck_text(one, 1) == ("Re-checked 1 artist turned away before the human-made check improved: "
+                                    "1 passes now and goes first in your next playlist.")
+    assert recheck_text(one, 0).endswith("1 passes now, and it has been in a playlist since.")
+    assert recheck_text(ScheduleState(recheck_checked=4)) == (
+        "Re-checking 4 artists turned away before the human-made check improved: 0 pass now.")
+
+
+def test_waiting_counts_rescued_artists_not_yet_recommended(tmp_path):
+    from music_scout.app.schedule import recheck_waiting
+    from music_scout.paths import Paths
+    p = Paths(tmp_path / "home").ensure()
+    entry = lambda n: {"name": n, "deezer_id": 1, "date": TODAY.isoformat(), "reasons": []}
+    recheck.save_rescued(p.cache, {"hildegard": entry("Hildegard"), "yumimatsutoya": entry("Yumi Matsutoya")})
+    assert recheck_waiting(p, TODAY) == 2
+    store = FeedbackStore(p.data / "scout_log.json")
+    store.artist("hildegard", "Hildegard")["recommended"].append(TODAY.isoformat())
+    store.save()
+    assert recheck_waiting(p, TODAY) == 1
+
+
 pyside = pytest.importorskip("PySide6")
 
 
@@ -442,3 +487,27 @@ def test_a_name_that_matches_costs_no_extra_requests():
                     links={"https://www.deezer.com/artist/5": [OTHER_ID]})
     assert MusicBrainz(http).artist("Whirr", deezer_id=5, titles=["Pipe Dreams"])["found_by"] == "its name"
     assert len(http.calls) == 2 and not any(u.endswith("/url") for u, _ in http.calls)
+
+
+def test_today_says_why_a_rescued_artist_is_there(tmp_path):
+    import os
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+    from test_app import ctx_for, home
+    from test_schedule import FakeTray
+    from music_scout.app.window import MainWindow
+    from music_scout.report import write_report
+    app = QApplication.instance() or QApplication([])  # noqa: F841
+    paths = home(tmp_path, "h")
+    res = run(FakeSpotify(), FakeSource(), FakeMB(), Settings(n_artists=2, tracks_per_artist=1), {}, TODAY,
+              first=[{"name": "Kikagaku Moyo", "deezer_id": 5}], **QUIET)
+    write_report(res, paths.reports / f"scout-{dt.date.today():%Y-%m-%d}.md", dt.date.today(), None)
+    w = MainWindow(ctx_for(paths), make_tray=FakeTray)
+    w.go("today")
+    today = w.pages["today"]
+    assert today.table.item(0, 1).text() == "Back after a recheck"             # was blank
+    assert today.table.item(1, 1).text() != "Back after a recheck"
+    today.table.selectRow(0)
+    assert "turned away before because its name couldn't be matched" in today.d_because.text()
+    w._quitting = True
+    w.close()
