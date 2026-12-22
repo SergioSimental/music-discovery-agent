@@ -421,6 +421,13 @@ def test_icon_file_holds_every_size(tmp_path):
     assert committed.exists() and committed.read_bytes()[:4] == b"\x00\x00\x01\x00"
 
 
+def test_the_build_installs_what_it_runs():
+    """GitHub's computers start with nothing: the build must install pytest itself (it runs the tests first)."""
+    build_reqs = (PACKAGING / "requirements-build.txt").read_text(encoding="utf-8")
+    assert re.search(r"^pytest==", build_reqs, re.M) and re.search(r"^pyinstaller==", build_reqs, re.M)
+    assert "packaging\\requirements-build.txt" in (PACKAGING / "build.ps1").read_text(encoding="utf-8")
+
+
 def test_build_files_read_the_version_from_one_place():
     ps1 = (PACKAGING / "build.ps1").read_text(encoding="utf-8")
     assert "music_scout.version" in ps1 and "/DAppVersion=" in ps1
