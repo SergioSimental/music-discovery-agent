@@ -175,7 +175,12 @@ def _main() -> int:
     titled = feedback.backfill_track_details(ROOT / "reports", spotify._searches)
     if titled:
         print(f"Filled in the title of {titled} past Scout tracks (from your cached searches and reports).")
-    if filled or titled:
+    # A playlist whose picks are in the log but which itself isn't (an early run): put it back from its report.
+    adopted = feedback.adopt_missing_playlists(ROOT / "reports")
+    for day in adopted:
+        print(f"Added your {day:%b} {day.day} playlist to the learning log from its report: it was missing, so "
+              "its likes and removed tracks were never checked. From now on they are.")
+    if filled or titled or adopted:
         feedback.save()
 
     if args.log_plays:

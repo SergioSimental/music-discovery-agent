@@ -182,7 +182,7 @@ class Spotify:
             if (pl.get("owner") or {}).get("id") != me:
                 continue
             out.append({"id": pl["id"], "name": pl.get("name", ""), "snapshot": pl.get("snapshot_id"),
-                        "scout": (pl.get("name") or "").startswith("Scout: ")})
+                        "scout": (pl.get("name") or "").startswith(("Scout: ", "[TEST] Scout: "))})
         return out
 
     def playlist_uris(self, playlist_id: str) -> list[str]:

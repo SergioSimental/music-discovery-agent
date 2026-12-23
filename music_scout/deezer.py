@@ -172,22 +172,45 @@ class Deezer:
         isrc = (t or {}).get("isrc")
         return isrc if isinstance(isrc, str) and isrc else None
 
-    def release_dates(self, name: str, max_items: int = 300) -> list:
-        """Release dates of the artist's albums, EPs and singles, for the release-pace check."""
+    def name_for_id(self, artist_id) -> str | None:
+        """The name on this Deezer artist page (and remember the page for that name, so the checks use it)."""
+        if artist_id is None or not str(artist_id).isdigit():
+            return None
+        a = self._get(f"/artist/{artist_id}")
+        name = (a or {}).get("name")
+        if not isinstance(name, str) or not name.strip():
+            return None
+        self._ids[norm(name)] = int(artist_id)
+        return name
+
+    def artist_id(self, name: str) -> int | None:
+        """The Deezer artist id for this exact name (None if Deezer has no artist called that)."""
+        return self._id_for(name)
+
+    def _albums(self, name: str, max_items: int = 300) -> list[dict]:
         artist_id = self._id_for(name)
         if not artist_id:
             return []
-        dates, index = [], 0
+        albums, index = [], 0
         while index < max_items:
             res = self._get(f"/artist/{artist_id}/albums", valid=albums_readable, limit=100, index=index)
             items, ok = _items(res)
             if not ok or any(_bad_album(a) for a in items):
                 self._flag(name, "release dates")
-            dates += [d for d in (parse_release_date(a.get("release_date")) for a in items if not _bad_album(a)) if d]
+            albums += [a for a in items if not _bad_album(a)]
             if not items or not (res or {}).get("next"):
                 break
             index += len(items)
-        return dates
+        return albums
+
+    def release_dates(self, name: str, max_items: int = 300) -> list:
+        """Release dates of the artist's albums, EPs and singles, for the release-pace check."""
+        return [d for d in (parse_release_date(a.get("release_date")) for a in self._albums(name, max_items)) if d]
+
+    def release_titles(self, name: str, max_items: int = 300) -> list[str]:
+        """Titles of the artist's releases (the same answers as release_dates, so no extra requests). Used to
+        confirm a MusicBrainz match made on another spelling of the name."""
+        return [a["title"] for a in self._albums(name, max_items) if isinstance(a.get("title"), str) and a["title"]]
 
     def user_top_artists(self, user: str, limit: int = 500) -> list[str]:
         return []  # only supported with Last.fm

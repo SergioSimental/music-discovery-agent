@@ -50,7 +50,7 @@ class Library:
         loaded = {}
         if self.path.exists():
             try:
-                loaded = json.loads(self.path.read_text(encoding="utf-8"))
+                loaded = json.loads(self.path.read_text(encoding="utf-8-sig"))
             except (OSError, ValueError):
                 loaded = {}
         self.previous = loaded   # kept even for a full re-read: the fallback if Spotify fails on a part

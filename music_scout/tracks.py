@@ -98,16 +98,44 @@ class SongMemory:
         return isinstance(uri, str) and uri in self.uris
 
 
+class KnownSongs:
+    """Songs known to be by the artist being linked (their Deezer page's songs and releases), to tell them
+    apart from other Spotify artists with the same name."""
+
+    def __init__(self, artist_name: str, popularity=(), titles=()):
+        own = norm(artist_name)   # a release named after the artist proves nothing: every namesake may have one
+        names = [p.get("title") for p in popularity] + list(titles or ())
+        self.titles = {k for t in names if isinstance(t, str) for k in self._keys(t)} - {"", own}
+        self.isrcs = {p["isrc"].upper() for p in popularity if isinstance(p.get("isrc"), str) and p["isrc"]}
+
+    @staticmethod
+    def _keys(title: str) -> set[str]:
+        """The title as compared elsewhere, and without anything after a dash or in brackets: the two sites
+        don't always write those the same way ("Tequila" / "Tequila - A & B Present C")."""
+        main = re.sub(r"\s*[\(\[][^\)\]]*[\)\]]", "", re.split(r"\s[-–—]\s", title)[0])
+        return {split_title(title)[0], norm(main)}
+
+    def __bool__(self) -> bool:
+        return bool(self.titles or self.isrcs)
+
+    def has(self, track: dict) -> bool:
+        isrc = track.get("isrc")
+        return (isinstance(isrc, str) and isrc.upper() in self.isrcs) \
+            or bool(self._keys(track.get("name") or "") & self.titles)
+
+
 def choose_tracks(raw: list[dict], artist_name: str, n: int, popularity: list[dict] = (),
-                  artist_id: str | None = None, exclude=frozenset()) -> dict | None:
+                  artist_id: str | None = None, exclude=frozenset(), known: KnownSongs | None = None) -> dict | None:
     """raw: Spotify tracks [{uri, name, url, artists: [{id, name, url}]}].
     popularity: Deezer top tracks [{title, rank, own}].
     Returns {artist_id, artist_url, tracks: [{uri, name, url, role}], how, warning} or None if the artist
     isn't in these results. `exclude` is a SongMemory (or a plain set of URIs): songs already used in an earlier
     Scout playlist are skipped, and the next-best song is taken instead. When the artist matches but every song
-    found was already used, returns {..., tracks: [], all_used: True}."""
+    found was already used, returns {..., tracks: [], all_used: True}.
+    known: songs known to be theirs. For a match by name, the namesake with the most of them is chosen, and
+    "confirmed" says whether it has any (None: matched by id, or nothing to compare with)."""
     key = norm(artist_name)
-    how, warning = None, None
+    how, warning, confirmed = None, None, None
     if artist_id and any(a.get("id") == artist_id for t in raw for a in t.get("artists", [])):
         how = "id"
     else:
@@ -118,9 +146,13 @@ def choose_tracks(raw: list[dict], artist_name: str, n: int, popularity: list[di
                     counts[a["id"]] = counts.get(a["id"], 0) + 1
         if not counts:
             return None
-        artist_id = max(counts, key=counts.get)
+        shared = {i: sum(1 for t in raw if known.has(t) and any(a.get("id") == i for a in t.get("artists", [])))
+                  for i in counts} if known else {}
+        artist_id = max(counts, key=lambda i: (shared.get(i, 0), counts[i]))
         how = "name"
-        if len(counts) > 1:
+        if known:
+            confirmed = shared[artist_id] > 0
+        if len(counts) > 1 and not confirmed:
             warning = f"{len(counts)} different Spotify artists are called {artist_name}; picked the one with most tracks"
 
     top_rank = max((p.get("rank") or 0 for p in popularity), default=0) or 1
@@ -158,7 +190,7 @@ def choose_tracks(raw: list[dict], artist_name: str, n: int, popularity: list[di
     if not groups:
         if used:
             return {"artist_id": artist_id, "artist_url": artist_url, "tracks": [], "how": how, "warning": warning,
-                    "all_used": True}
+                    "confirmed": confirmed, "all_used": True}
         return None
     picks = []
     for base, entries in groups.items():
@@ -168,4 +200,5 @@ def choose_tracks(raw: list[dict], artist_name: str, n: int, popularity: list[di
         picks.append((best, rep))
     picks.sort(key=lambda x: -x[0])
     tracks = [{k: v for k, v in rep.items() if k not in ("score", "original")} for _, rep in picks[:n]]
-    return {"artist_id": artist_id, "artist_url": artist_url, "tracks": tracks, "how": how, "warning": warning}
+    return {"artist_id": artist_id, "artist_url": artist_url, "tracks": tracks, "how": how, "warning": warning,
+            "confirmed": confirmed}

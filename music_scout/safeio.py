@@ -70,9 +70,11 @@ def write_json(path: Path, data, backup: bool = False, backup_if=None, **dump_ar
 
 
 def read_json(path: Path, default=None):
-    """The file's JSON, or default if it's missing or can't be read (half-written, empty, garbled)."""
+    """The file's JSON, or default if it's missing or can't be read (half-written, empty, garbled).
+    utf-8-sig: a file saved by Notepad or Windows PowerShell may start with an invisible byte-order mark,
+    which plain utf-8 can't parse; without this, one hand edit would make every setting fall back to its default."""
     try:
-        return json.loads(Path(path).read_text(encoding="utf-8"))
+        return json.loads(Path(path).read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
         return default
 

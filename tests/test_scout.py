@@ -694,7 +694,9 @@ def test_pipeline_end_to_end(tmp_path):
     assert [c.name for c, _ in res.dropped] == ["Ambient AI Moods"]
     skipped = dict(res.skipped)
     assert "too mainstream" in skipped["Huge Band"] and "couldn't link" in skipped["Ghost Act"]
-    assert all(len(p.tracks) == 2 for p in res.picks) and res.picks[0].tracks[0]["name"] == "Song A"
+    # Fewer artists than the 10 asked for: each gets its 2 songs, then more of their songs fill toward 20.
+    assert all(len(p.tracks) >= 2 for p in res.picks) and res.picks[0].tracks[0]["name"] == "Song A"
+    assert res.song_count <= 20 and (res.extra_songs == 0 or res.fill_line)
     text = write_report(res, tmp_path / "r.md", TODAY, "https://open.spotify.com/playlist/x").read_text(encoding="utf-8")
     assert "Whirr" in text and "Filtered out" in text and "Balance:" in text
 
@@ -765,7 +767,10 @@ def store_with_hits(tmp_path, names):
 
 def test_sixty_forty_balance(tmp_path):
     fb, sp = store_with_hits(tmp_path, ["Nedaj", "Blksmiith", "DJ KURONEKO"])
-    res = run(sp, TwoWorlds(), FakeMB(), Settings(n_artists=20, tracks_per_artist=1, balance=0.6),
+    src = TwoWorlds()   # each past hit leads to artists of its own: at most 3 come through any one of them
+    src.SIM = {**TwoWorlds.SIM, **{h: [(f"Learned {h} {i}", 1.0 - i / 100) for i in range(12)]
+                                   for h in ("Nedaj", "Blksmiith", "DJ KURONEKO")}}
+    res = run(sp, src, FakeMB(), Settings(n_artists=20, tracks_per_artist=1, balance=0.6),
               {}, TODAY, feedback=fb, **QUIET)
     own = [p for p in res.picks if p.candidate.own_taste]
     learned = [p for p in res.picks if not p.candidate.own_taste]
@@ -773,12 +778,169 @@ def test_sixty_forty_balance(tmp_path):
 
 
 def test_balance_is_a_minimum_and_gaps_are_filled(tmp_path):
-    fb, sp = store_with_hits(tmp_path, ["Nedaj"])
+    fb, sp = store_with_hits(tmp_path, ["Nedaj", "Blksmiith"])
     src = TwoWorlds()
-    src.SIM = {**TwoWorlds.SIM, "Slowdive": [("Own 0", 0.5)], "Beach House": []}   # your taste finds only 1 artist
+    src.SIM = {**TwoWorlds.SIM, "Blksmiith": [(f"Other {i}", 0.9) for i in range(4)],
+               "Slowdive": [("Own 0", 0.5)], "Beach House": []}   # your taste finds only 1 artist
     res = run(sp, src, FakeMB(), Settings(n_artists=6, tracks_per_artist=1, balance=0.6),
               {}, TODAY, feedback=fb, **QUIET)
     assert len(res.picks) == 6 and sum(p.candidate.own_taste for p in res.picks) == 1
+
+
+HITS7 = [f"Hit {i}" for i in range(7)]
+
+
+def dec21(own_wide=(), wide_from="Lush Life"):
+    """Dec 21's playlist: your 20 top artists lead to only 3 new names, seven past hits to six each.
+    own_wide: what your next top artists (searched only when needed) lead to."""
+    src = TwoWorlds()
+    src.SIM = {"Slowdive": [("Own 0", 0.5), ("Own 1", 0.4), ("Own 2", 0.3)], "Beach House": [], "Cocteau Twins": [],
+               **{h: [(f"Via {h} {i}", 1.0 - n / 10 - i / 100) for i in range(6)]   # the first hits lead strongest
+                  for n, h in enumerate(HITS7)}}
+    for i, n in enumerate(own_wide):
+        src.SIM.setdefault(f"{wide_from} {i // 3}", []).append((n, 0.5 - i / 1000))
+    return src
+
+
+def run_dec21(tmp_path, monkeypatch, own_wide=(), **settings):
+    from music_scout import pipeline
+    fb, sp = store_with_hits(tmp_path, HITS7)
+    src = dec21(own_wide)
+    real = pipeline.build_taste
+
+    def taste(*a, **k):   # three top artists in use; the next ones wait for a wider search
+        known, seeds, view = real(*a, **k)
+        first = [(n, 1.0) for n in ("Slowdive", "Beach House", "Cocteau Twins")]
+        return known, first + [(f"Lush Life {i}", 0.5) for i in range(5)], view
+    monkeypatch.setattr(pipeline, "build_taste", taste)
+    asked = []
+    similar = src.similar_artists
+    src.similar_artists = lambda name, *a, **k: asked.append(name) or similar(name, *a, **k)
+    res = run(sp, src, FakeMB(), Settings(n_seeds=3, n_artists=20, tracks_per_artist=2, **settings), {}, TODAY,
+              feedback=fb, **QUIET)
+    own = sum(p.candidate.own_taste for p in res.picks)
+    return res, own, len(res.picks) - own, asked
+
+
+def per_hit(res):
+    from collections import Counter
+    return Counter(p.candidate.main_seed for p in res.picks if not p.candidate.own_taste)
+
+
+def test_your_own_artists_are_searched_wider_before_past_hits_take_their_places(tmp_path, monkeypatch):
+    res, own, learned, asked = run_dec21(tmp_path, monkeypatch, [f"Wide {i}" for i in range(12)])
+    assert (own, learned) == (12, 8) and res.own_searched == 5
+    assert max(per_hit(res).values()) <= 3 and res.fill_line is None
+    text = write_report(res, tmp_path / "r.md", TODAY, None).read_text(encoding="utf-8")
+    assert "Balance: 12 found" in text and "could be filled" not in text
+
+
+def test_a_wider_search_that_finds_some_leaves_the_rest_to_past_hits(tmp_path, monkeypatch):
+    res, own, learned, _ = run_dec21(tmp_path, monkeypatch, [f"Wide {i}" for i in range(5)])
+    assert (own, learned) == (8, 12) and max(per_hit(res).values()) <= 3
+    text = write_report(res, tmp_path / "r.md", TODAY, None).read_text(encoding="utf-8")
+    assert ("(at least 60% reserved for your own taste). Only 8 of the 12 places for your own taste could be filled, "
+            "even after searching 5 more of your top artists.") in text
+
+
+def test_past_hits_stay_spread_out_when_your_own_artists_have_nothing_new(tmp_path, monkeypatch):
+    res, own, learned, _ = run_dec21(tmp_path, monkeypatch)
+    assert (own, learned) == (3, 17) and max(per_hit(res).values()) == 3   # was up to 6 through one past hit
+
+
+def test_the_limit_wins_over_the_artist_count_and_songs_fill_the_gap(tmp_path, monkeypatch):
+    monkeypatch.setitem(globals(), "HITS7", HITS7[:4])          # 3 own + 4 past hits x 3 = 15
+    res, own, learned, _ = run_dec21(tmp_path, monkeypatch)
+    assert (own, learned) == (3, 12) and set(per_hit(res).values()) == {3} and res.hit_limited
+    assert res.fill_line.startswith("Short on artists: 15 of 20. Searched wider (none more). At most 3 artists come "
+                                    "through any one past hit, to keep the playlist varied.")
+    assert res.song_count > 30                                             # more songs each instead
+
+
+def test_no_wider_search_when_your_own_taste_fills_its_places(tmp_path, monkeypatch):
+    res, own, learned, asked = run_dec21(tmp_path, monkeypatch, [f"Wide {i}" for i in range(12)], balance=0.15)
+    assert own >= 3 and res.own_searched == 0 and not any(a.startswith("Lush Life") for a in asked)
+
+
+def test_a_past_hit_find_your_own_artists_also_lead_to_counts_as_your_taste(tmp_path, monkeypatch):
+    shared = [f"Via Hit {h} {i}" for h in range(7) for i in range(2, 6)]
+    res, own, learned, _ = run_dec21(tmp_path, monkeypatch, shared[:15])
+    assert own == 12 and len({p.candidate.key for p in res.picks}) == len(res.picks) == 20
+
+
+def test_one_favourite_artist_doesnt_take_over_while_others_have_new_names(tmp_path, monkeypatch):
+    """Dec 22's preview: 7 of the 12 own-taste picks came through one artist, and nothing wider was searched."""
+    from collections import Counter
+
+    def counts(own_wide, sub):
+        with monkeypatch.context() as m:
+            src = dec21(own_wide)
+            src.SIM["Slowdive"] = [(f"Close {i}", 0.9 - i / 100) for i in range(15)]
+            src.SIM["Beach House"] = [(f"Near {i}", 0.5) for i in range(3)]
+            m.setitem(globals(), "dec21", lambda *_: src)
+            (tmp_path / sub).mkdir()
+            res, own, learned, _ = run_dec21(tmp_path / sub, m)
+        return Counter(p.candidate.main_seed for p in res.picks if p.candidate.own_taste), own, learned
+
+    c, own, learned = counts([f"Wide {i}" for i in range(15)], "a")
+    assert (own, learned) == (12, 8) and max(c.values()) == 3
+    c, own, learned = counts([], "b")            # nothing new anywhere else: then it may go past 3
+    assert (own, learned) == (12, 8) and c == {"Slowdive": 9, "Beach House": 3}
+
+
+def test_going_past_three_is_shared_out_evenly(tmp_path, monkeypatch):
+    src = dec21()
+    src.SIM["Slowdive"] = [(f"Close {i}", 0.9) for i in range(9)]
+    src.SIM["Beach House"] = [(f"Near {i}", 0.3) for i in range(9)]
+    monkeypatch.setitem(globals(), "dec21", lambda *_: src)
+    res, own, _, _ = run_dec21(tmp_path, monkeypatch)
+    through = [p.candidate.main_seed for p in res.picks if p.candidate.own_taste]
+    assert own == 12 and through.count("Slowdive") == through.count("Beach House") == 6   # not 9 and 3
+
+
+# ---- another Spotify artist with the same name (Dec 22: Europa)
+def _named(i, title, *arts, isrc=None):
+    return {"uri": f"u:{i}", "name": title, "url": None, "isrc": isrc,
+            "artists": [{"id": a, "name": n, "url": f"https://open.spotify.com/artist/{a}"} for a, n in arts]}
+
+
+BIG_EUROPA = [_named(1, "All Day And Night", ("jj", "Jax Jones"), ("big", "Europa")),
+              _named(2, "Tequila - Jax Jones & Martin Solveig Present Europa", ("jj", "Jax Jones"), ("big", "Europa"))]
+SMALL_EUROPA = _named(9, "Small Song", ("small", "Europa"), isrc="XX1")
+
+
+def link_europa(results, by_isrc=None, deezer=(("Small Song", "XX1"),), releases=(), mb_ids=()):
+    from types import SimpleNamespace
+    from music_scout.pipeline import link_spotify
+    sp = SimpleNamespace(search_artist_raw=lambda name, offset=0: [] if offset else list(results),
+                         search_isrc=lambda i: by_isrc)
+    dz = SimpleNamespace(top_tracks_detail=lambda name: [{"title": t, "rank": 5, "isrc": i, "own": True, "id": 1}
+                                                         for t, i in deezer],
+                         release_titles=lambda name: list(releases), track_isrc=lambda i: None)
+    tracks, url, note = link_spotify(Candidate("Europa", "europa"), sp, dz, {"spotify_ids": list(mb_ids)}, None, 2)
+    return [t["name"] for t in tracks or []], url and url.rsplit("/", 1)[-1], note
+
+
+def test_a_famous_namesake_isnt_mistaken_for_the_artist():
+    assert link_europa(BIG_EUROPA, by_isrc=SMALL_EUROPA)[:2] == (["Small Song"], "small")    # by recording code
+    assert link_europa(BIG_EUROPA + [SMALL_EUROPA]) == (["Small Song"], "small", None)        # not "most tracks"
+    songs, page, why = link_europa(BIG_EUROPA)                                               # not on Spotify: left out
+    assert songs == [] and page is None and "seems to be someone else" in why
+
+
+def test_genuine_artists_still_link_by_name():
+    assert link_europa(BIG_EUROPA, deezer=[("Tequila", None)])[1] == "big"                   # a song in common
+    assert link_europa(BIG_EUROPA, deezer=[("Other", None)], releases=["All Day and Night"])[1] == "big"   # a release
+    assert link_europa([_named(3, "Renamed", ("big", "Europa"), isrc="xx1")])[1] == "big"     # a recording code
+    assert link_europa(BIG_EUROPA, deezer=())[1] == "big"                                    # nothing to compare with
+    assert link_europa(BIG_EUROPA, mb_ids=["big"])[1] == "big"                               # MusicBrainz says so
+    same = _named(4, "Written Differently", ("big", "Europa"))
+    songs, page, _ = link_europa(BIG_EUROPA, by_isrc=same)      # the code leads back to them: right after all
+    assert page == "big" and len(songs) == 2
+
+
+def test_a_release_named_after_the_artist_proves_nothing():
+    assert link_europa([_named(5, "Europa", ("big", "Europa"))], deezer=[("Small Song", None)], releases=["Europa"])[0] == []
 
 
 def test_no_more_than_three_picks_per_seed():
@@ -2586,7 +2748,8 @@ def _names(res, who):
 
 
 def test_same_song_not_picked_twice_in_one_playlist():
-    res = run(CollabSpotify(), FakeSource(), CollabMB(), Settings(n_artists=10), {}, TODAY, **QUIET)
+    # Settings ask for the five artists this world has, so nothing is filled (see test_fill_*).
+    res = run(CollabSpotify(), FakeSource(), CollabMB(), Settings(n_artists=5), {}, TODAY, **QUIET)
     titles = [split_title(t["name"])[0] for p in res.picks for t in p.tracks]
     assert titles.count("levelselect") == 1
     assert len(_names(res, "Whirr")) == 2 and len(_names(res, "Hatchie")) == 2   # the other got its next-best song
@@ -2597,7 +2760,7 @@ def test_same_song_from_an_earlier_playlist_is_not_picked_again(tmp_path):
     fb.record_playlist("old", "s", TODAY - dt.timedelta(days=7), [
         ("someone", "Someone", 1, [{"uri": "spotify:track:ls-original", "name": "Level Select",
                                     "artist_ids": ["someone", "whirr"]}])])
-    res = run(CollabSpotify(), FakeSource(), CollabMB(), Settings(n_artists=10), {}, TODAY, feedback=fb, **QUIET)
+    res = run(CollabSpotify(), FakeSource(), CollabMB(), Settings(n_artists=5), {}, TODAY, feedback=fb, **QUIET)
     # Both new copies credit Whirr, who is on the old one: neither is picked, both artists get other songs
     titles = [split_title(t["name"])[0] for p in res.picks for t in p.tracks]
     assert titles.count("levelselect") == 0
@@ -2609,7 +2772,7 @@ def test_same_title_by_unrelated_artists_is_still_allowed(tmp_path):
     fb.record_playlist("old", "s", TODAY - dt.timedelta(days=7), [
         ("someone", "Someone", 1, [{"uri": "spotify:track:ls-original", "name": "Level Select",
                                     "artist_ids": ["someone"]}])])
-    res = run(CollabSpotify(), FakeSource(), CollabMB(), Settings(n_artists=10), {}, TODAY, feedback=fb, **QUIET)
+    res = run(CollabSpotify(), FakeSource(), CollabMB(), Settings(n_artists=5), {}, TODAY, feedback=fb, **QUIET)
     titles = [split_title(t["name"])[0] for p in res.picks for t in p.tracks]
     assert titles.count("levelselect") == 1
 
@@ -2923,3 +3086,58 @@ def test_deezer_unreadable_parts_reach_the_evidence_notes():
     res = run(FakeSpotify(), Src(), FakeMB(), Settings(n_artists=10), {}, TODAY, **QUIET)
     whirr = next(p for p in res.picks if p.candidate.name == "Whirr")
     assert "(Deezer: release dates unreadable)" in whirr.vetting.reasons
+
+
+# ---- a playlist whose picks were logged but which itself wasn't (Dec 7 in the real log) ----------------------
+
+def _report(day_line_pl: str | None, picks) -> str:
+    out = "# Music Scout: December 07, 2026\n\n"
+    if day_line_pl:
+        out += f"Playlist: https://open.spotify.com/playlist/{day_line_pl}\n\n## New artists ({len(picks)})\n\n"
+    for name, aid, tracks in picks:
+        out += f"### [{name}](https://open.spotify.com/artist/{aid})\n- Because you like: X\n"
+        out += "- Tracks: " + "; ".join(f"[{t}](https://open.spotify.com/track/{tid})" for t, tid in tracks) + "\n\n"
+    return out
+
+
+def test_a_missing_playlist_is_put_back_from_its_report(tmp_path):
+    fb = FeedbackStore(tmp_path / "log.json")
+    for key, name, day in (("leomiddea", "Leo Middea", "2026-12-07"), ("ceu", "Céu", "2026-12-07"),
+                           ("wado", "Wado", "2026-12-08")):
+        fb.artist(key, name)["recommended"].append(day)
+    fb.record_playlist("PL8", "s8", dt.date(2026, 12, 8), [("wado", "Wado", 100, ["spotify:track:w1"])])
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    (reports / "scout-2026-12-07.md").write_text(_report("PL7", [
+        ("Leo Middea", "a1", [("Carnaval", "t1"), ("Borboleta \\[Efeito\\]", "t2")]),
+        ("Céu", "a2", [("Malemolencia", "t3")]),
+        ("Someone Else", "a3", [("Not logged", "t9")])]), encoding="utf-8")       # not recommended that day: skipped
+    (reports / "scout-2026-12-08.md").write_text(_report("PL8", [("Wado", "a4", [("x", "w1")])]), encoding="utf-8")
+    (reports / "scout-2026-12-09-preview.md").write_text(_report("PLP", [("Wado", "a4", [("x", "w2")])]),
+                                                       encoding="utf-8")         # previews make no playlist
+    (reports / "scout-2026-12-10.md").write_text(_report(None, [("Wado", "a4", [("x", "w3")])]),
+                                                 encoding="utf-8")               # a run stopped before its playlist
+    assert fb.adopt_missing_playlists(reports) == [dt.date(2026, 12, 7)]
+    assert [p["id"] for p in fb.data["playlists"]] == ["PL7", "PL8"]           # in date order
+    pl7 = fb.data["playlists"][0]
+    assert pl7["created"] == "2026-12-07" and pl7["snapshot"] is None and pl7["from_report"]
+    assert [(t["uri"], t["artist"], t["name"]) for t in pl7["tracks"]] == [
+        ("spotify:track:t1", "leomiddea", "Carnaval"), ("spotify:track:t2", "leomiddea", "Borboleta [Efeito]"),
+        ("spotify:track:t3", "ceu", "Malemolencia")]
+    assert fb.data["artists"]["leomiddea"]["recommended"] == ["2026-12-07"]    # not counted a second time
+    assert fb.adopt_missing_playlists(reports) == []                          # once only
+    fb.save()
+    again = FeedbackStore(tmp_path / "log.json")                              # the log still loads as valid
+    assert again.recovered is None and len(again.data["playlists"]) == 2
+    # the next run checks it like any other: a removed track is noticed
+    assert again.observe_playlist("PL7", "new-snap", ["spotify:track:t1", "spotify:track:t3"], dt.date(2026, 12, 15)) == 1
+    assert again.data["artists"]["leomiddea"]["removed"]
+
+
+def test_unrelated_reports_add_nothing(tmp_path):
+    fb = FeedbackStore(tmp_path / "log.json")
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    (reports / "scout-2026-12-07.md").write_text(_report("PL7", [("Nobody", "a1", [("t", "t1")])]), encoding="utf-8")
+    assert fb.adopt_missing_playlists(reports) == [] and fb.data["playlists"] == []
+    assert fb.adopt_missing_playlists(None) == [] and fb.adopt_missing_playlists(tmp_path / "missing") == []

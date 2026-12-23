@@ -5,7 +5,7 @@ import datetime as dt
 from pathlib import Path
 
 from . import safeio
-from .pipeline import Result
+from .pipeline import Result, balance_note
 
 # Line breaks (including Unicode ones) and other control characters all become spaces.
 _CONTROL = {c: " " for c in [*range(32), 0x7F, 0x85, 0x2028, 0x2029]}
@@ -30,7 +30,7 @@ def write_report(result: Result, path: Path, today: dt.date, playlist_url: str |
     lines = [f"# Music Scout: {today:%B %d, %Y}", ""]
     if playlist_url:
         lines += [f"Playlist: {playlist_url}", ""]
-    lines += [f"Seeded from your Spotify favourites: {mds(result.seeds)}", ""]
+    lines += [f"Seeded from your Spotify favorites: {mds(result.seeds)}", ""]
     if result.hit_seeds:
         lines += [f"Also seeded from past Scout discoveries you liked: {mds(result.hit_seeds)}", ""]
     if result.cutoff_line:
@@ -39,6 +39,8 @@ def write_report(result: Result, path: Path, today: dt.date, playlist_url: str |
         lines += [f"Mainstream cutoff learned from your hits: {result.max_listeners:,} fans", ""]
     if result.stopped_early:
         lines += [f"**Stopped early:** {result.stopped_early}.", ""]
+    if getattr(result, "fill_line", None):
+        lines += [f"**{md(result.fill_line)}**", ""]
     for notice in result.notices:
         lines += [f"**Note:** {notice}.", ""]
     odd = sum(1 for _, why in result.skipped if why.startswith("skipped: unexpected data"))
@@ -49,7 +51,8 @@ def write_report(result: Result, path: Path, today: dt.date, playlist_url: str |
     if result.picks:
         own = sum(1 for p in result.picks if p.candidate.own_taste)
         lines += [f"Balance: {own} found through your own top artists, {len(result.picks) - own} through past "
-                  f"Scout hits (at least {round(result.balance * 100)}% reserved for your own taste)", ""]
+                  f"Scout hits (at least {round(result.balance * 100)}% reserved for your own taste)"
+                  + (f". {note}" if (note := balance_note(result)) else ""), ""]
 
     if feedback is not None:
         stats = feedback.playlist_stats(today)
@@ -84,7 +87,13 @@ def write_report(result: Result, path: Path, today: dt.date, playlist_url: str |
         lines.append(head)
         if p.vetting.verdict != "verified":
             lines.append("**Unverified: could not confirm this is a human act.**")
-        lines.append(f"- Because you like: {because}" + ("" if c.own_taste else " (learned from past hits)"))
+        if getattr(p, "second_chance", None):
+            lines.append(f"- Second chance: {md(p.second_chance)}")
+        if c.because:
+            lines.append(f"- Because you like: {because}" + ("" if c.own_taste else " (learned from past hits)"))
+        if getattr(c, "rescued", False):
+            lines.append("- Back after a recheck: turned away before because its name couldn't be matched; "
+                         "the improved check found it")
         if c.near_hits or c.near_misses:
             parts = []
             if c.near_hits:

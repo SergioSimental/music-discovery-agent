@@ -33,6 +33,7 @@ REPORT_NAME = re.compile(r"^scout-(\d{4}-\d{2}-\d{2})(?:-\d+)?\.md$")
 # The name may contain escaped characters (\\[ \\] \\\\, see report.md), never a bare ] that would end it early.
 REPORT_PICK = re.compile(r"^### \[((?:[^\]\\\n]|\\.)+)\]\((https://open\.spotify\.com/artist/[^)\s]+)\)", re.M)
 # A track link in a report: [Level Select](https://open.spotify.com/track/<id>). Names are escaped by report.md().
+REPORT_PLAYLIST = re.compile(r"^Playlist: https://open\.spotify\.com/playlist/([A-Za-z0-9]+)", re.M)
 REPORT_TRACK = re.compile(r"\[((?:[^\]\\\n]|\\.)+)\]\(https://open\.spotify\.com/track/([A-Za-z0-9]+)\)")
 
 POINTS = {
@@ -49,6 +50,7 @@ SCOUT_FIRST_PLAY, SCOUT_REPLAY, SCOUT_PLAY_CAP = 0.25, 0.5, 2.0
 HALF_LIFE_DAYS = 90
 RECENT_CAP = 5
 NO_REACTION_DAYS = 28
+SECOND_CHANCE_MAX = 3   # an artist you never reacted to is picked at most this many times in all
 HIT = 2.0
 MISS = -0.5
 TRACK_PLAYLISTS_DAYS = 120   # stop checking Scout playlists for removals after this long
@@ -303,6 +305,50 @@ class FeedbackStore:
                 ids = t.get("artist_ids") or [i for i in [self.data["artists"].get(t["artist"], {}).get("spotify_id")] if i]
                 memory.add(t["uri"], t.get("name"), ids, t.get("isrc"))
         return memory
+
+    def adopt_missing_playlists(self, reports_dir: Path | None) -> list[dt.date]:
+        """Put back Scout playlists whose artists are in the log but whose playlist isn't (an early run that
+        recorded its picks but not its playlist). Each is rebuilt from that run's report: its link, its date,
+        and the tracks listed under each pick. A report only counts if its picks really were recommended on
+        that date, so nothing unrelated is ever added. Costs no requests; the next run then checks the playlist
+        like any other (removed tracks, or the whole playlist deleted). Returns the dates added."""
+        if reports_dir is None or not Path(reports_dir).is_dir():
+            return []
+        known = {p["id"] for p in self.data["playlists"]}
+        artists, added = self.data["artists"], []
+        for path in sorted(Path(reports_dir).glob("scout-*.md")):
+            m = REPORT_NAME.match(path.name)
+            if not m:
+                continue   # previews make no playlist
+            try:
+                text = path.read_text(encoding="utf-8")
+            except OSError:
+                continue
+            pm = REPORT_PLAYLIST.search(text)
+            if not pm or pm.group(1) in known:
+                continue
+            day = m.group(1)
+            tracks = []
+            heads = list(REPORT_PICK.finditer(text))
+            for i, h in enumerate(heads):
+                key = norm(re.sub(r"\\(.)", r"\1", h.group(1)))
+                a = artists.get(key)
+                if a is None or day not in a["recommended"]:
+                    continue
+                section = text[h.end(): heads[i + 1].start() if i + 1 < len(heads) else len(text)]
+                line = next((ln for ln in section.splitlines() if ln.startswith("- Tracks:")), "")
+                for name, track_id in REPORT_TRACK.findall(line):
+                    tracks.append({"uri": f"spotify:track:{track_id}", "artist": key,
+                                   "name": re.sub(r"\\(.)", r"\1", name)})
+            if not tracks:
+                continue
+            entry = {"id": pm.group(1), "snapshot": None, "created": day, "tracks": tracks, "from_report": True}
+            at = next((i for i, p in enumerate(self.data["playlists"]) if p["created"] > day),
+                      len(self.data["playlists"]))
+            self.data["playlists"].insert(at, entry)   # kept in date order, as runs add them
+            known.add(entry["id"])
+            added.append(dt.date.fromisoformat(day))
+        return added
 
     def backfill_track_details(self, reports_dir: Path | None = None, searches: dict | None = None) -> int:
         """Fill in the title and credited artists of past Scout tracks recorded before these were saved.
@@ -559,6 +605,40 @@ class FeedbackStore:
         rows = [(max(a["recommended"] or [""]), key, a["name"]) for key, a in self.data["artists"].items()
                 if self.affinity(key, today) <= MISS]
         return {key: name for _, key, name in sorted(rows, reverse=True)[:limit]}
+
+    def second_chances(self, today: dt.date, min_days: int = 7, max_times: int = SECOND_CHANCE_MAX) -> list[dict]:
+        """Earlier picks you never reacted to (no like, follow, save, replay, play elsewhere or removal), picked at
+        least `min_days` ago: they may come back when a playlist would otherwise be short. Each artist comes back
+        at most max_times - 1 times. You played their song (once, from a Scout playlist): a different song next
+        time. You never played it: the same song, since you haven't heard it yet.
+        Oldest first. [{key, name, played, tracks, spotify_id, why}]"""
+        out = []
+        for key, a in self.data["artists"].items():
+            rec = sorted(a["recommended"])
+            if not rec or len(rec) >= max_times:
+                continue
+            if a["removed"] or a["signals"] or a.get("ever_positive") or a.get("recent_days"):
+                continue
+            last = _d(rec[-1])
+            if (today - last).days < min_days:
+                continue
+            played = any(a.get("scout_plays", {}).values())
+            tracks = []
+            for p in self.data["playlists"]:
+                mine = [t for t in p["tracks"] if t["artist"] == key]
+                if mine and p["created"] == rec[-1]:
+                    tracks = mine
+            tracks = [{"uri": t["uri"], "name": t.get("name") or "", "role": "own",
+                       "url": f"https://open.spotify.com/track/{t['uri'].rsplit(':', 1)[-1]}",
+                       **({"artist_ids": t["artist_ids"]} if t.get("artist_ids") else {}),
+                       **({"isrc": t["isrc"]} if t.get("isrc") else {})} for t in tracks]
+            when = f"{last:%b} {last.day}"
+            why = (f"picked {when}; you played it but didn't react, so here's a different song" if played
+                   else f"picked {when}; you hadn't played it yet, so it's the same song again")
+            out.append({"key": key, "name": a["name"], "played": played, "tracks": [t for t in tracks if t["name"]]
+                        or tracks, "spotify_id": a.get("spotify_id"), "why": why, "last": rec[-1]})
+        out.sort(key=lambda x: x["last"])
+        return out
 
     def blocked(self) -> set[str]:
         """Artists you removed tracks of, or marked '-': never recommended again (unless marked '+')."""
