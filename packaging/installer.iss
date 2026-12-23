@@ -62,8 +62,8 @@ FinishedLabelNoIcons=Music Scout is installed.
 FinishedLabel=You'll find Music Scout in the Start menu.
 UninstallAppTitle=Uninstall Music Scout
 UninstallAppFullTitle=Uninstall %1
-ConfirmUninstall=Uninstall %1 from this computer?%n%nThis removes the app, its shortcuts in the Start menu and on the desktop, its place in your startup apps, and its saved Spotify sign-in.%n%nNext, you'll choose whether to keep your data: your listening history, what Music Scout has learned about your taste, your reports and your settings. Your playlists on Spotify stay either way.
-UninstalledAll=Music Scout was uninstalled. Its Spotify sign-in and its place in your startup apps were removed too.%n%nIf you kept your data, it's still in your AppData\Roaming\Music Scout folder.
+ConfirmUninstall=Uninstall %1 from this computer?%n%nThis removes the app, its shortcuts in the Start menu and on the desktop, its place in your startup apps, its saved Spotify sign-in and your Discogs token (if you added one).%n%nNext, you'll choose whether to keep your data: your listening history, what Music Scout has learned about your taste, your reports and your settings. Your playlists on Spotify stay either way.
+UninstalledAll=Music Scout was uninstalled. Its Spotify sign-in, your Discogs token (if you added one) and its place in your startup apps were removed too.%n%nIf you kept your data, it's still in your AppData\Roaming\Music Scout folder.
 
 [Tasks]
 Name: "desktopicon"; Description: "Add a shortcut to the desktop"; Flags: unchecked

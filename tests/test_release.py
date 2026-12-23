@@ -391,6 +391,9 @@ def test_installer_script_matches_the_app():
     assert "--uninstall-cleanup" in iss and "--delete-data" in iss and "'--quit'" in iss
     assert "MB_DEFBUTTON2" in iss and "IDNO) = IDYES" in iss                    # keep my data unless you say so
     assert "ConfirmUninstall=Uninstall %1 from this computer?%n%n" in iss and "UninstallAppFullTitle=Uninstall %1" in iss   # the boxes' title bar
+    for message in ("ConfirmUninstall=", "UninstalledAll="):                    # both saved sign-ins are removed: say so
+        line = next(l for l in iss.splitlines() if l.startswith(message))
+        assert "Spotify sign-in" in line and "Discogs token (if you added one)" in line
     assert "SelectTasksLabel2=Choose whether to also add a shortcut to the desktop, then click Install." in iss
     assert "(CurPageID = wpSelectTasks) then\n    WizardForm.NextButton.Caption := SetupMessage(msgButtonInstall)" in iss
     assert "AppPublisherURL={#Repo}" in iss and f'"https://github.com/{REPO}"' in iss
