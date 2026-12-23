@@ -27,8 +27,7 @@ Last.fm is an optional upgrade (see "Using Last.fm instead" below).
 ## What you need
 
 - **Spotify Premium** on the account that owns the developer app. Spotify has required this for
-  developer-mode apps since February 2026. You can also have only one developer-mode app, with up
-  to 5 users.
+  developer-mode apps since February 2026. Each app can have up to 5 users.
 - **Python 3.10+**
 - Nothing else is required. Deezer, MusicBrainz, Wikidata and Wikipedia need no account.
   A free Discogs token is recommended (see "How the AI filter works").
