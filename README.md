@@ -21,7 +21,7 @@ Spotify (your top artists + saved tracks)
    -> new Spotify playlist + reports/scout-DATE.md
 ```
 
-Deezer is used by default because its catalogue API is free and needs no account or key.
+Deezer is used by default because its catalog API is free and needs no account or key.
 Last.fm is an optional upgrade (see "Using Last.fm instead" below).
 
 ## What you need
@@ -222,7 +222,7 @@ Never delete the `data` folder: it holds the learning memory (see "What's saved 
 
 ### After changing the code
 
-1. Run the tests. When you change a behaviour on purpose (a points value, say), update the test
+1. Run the tests. When you change a behavior on purpose (a points value, say), update the test
    that checks the old value.
 2. Preview with a dry run and read the newest report in `reports`.
 3. Then do a real run.
@@ -335,9 +335,11 @@ playlist yourself, and plays from anywhere else, count for every artist credited
 - **The playlist stays balanced.** At least 60% of each playlist is reserved for artists found through
   your own top artists; the rest is open to the best candidates from anywhere, which in practice
   means picks learned from your past hits. Change it with `--balance` (e.g. `--balance 70`). If your
-  own taste can't fill its share, the rest is filled from the best remaining candidates.
-- **No more than 3 picks come mainly through any one starting point**, so one artist can't take
-  over the playlist.
+  own taste can't fill its share, the script first searches up to 40 more of your top artists. Only then
+  do other picks take those places, and the report's Balance line says how many were filled.
+- **At most 3 picks come mainly through any one starting point**, so one artist can't take over the
+  playlist. For a past hit, that limit is firm. One of your own top artists can go past 3, but only when
+  a wider search hasn't found enough.
 - **The mainstream cutoff tunes itself, slowly.** Once there are 10 or more hits you actually acted
   on (likes, saves, follows, playlist adds, `+`; plays don't count) from at least 2 different
   playlists, it moves toward 3× the fan count of your bigger hits, between 50,000 and 1,000,000.
@@ -359,6 +361,20 @@ request) fills that gap.
 **`data/feedback.txt`:** for artists you have an opinion about outside Spotify. One per line,
 `+ Artist` or `- Artist`. Delete a line to take it back. A `+` artist is never recommended to you
 (you already know them) but becomes a starting point.
+
+### When there aren't enough new artists
+
+- **Under 60% of the artists you asked for** (fewer than 12 of 20): the script searches wider, starting
+  from more of your top artists, today's picks and your past hits. If that's still not enough, it brings
+  back earlier picks you never reacted to.
+- **60% or more, or still not full after that:** it adds more songs from the artists it found, one each
+  in turn, until the playlist has its usual number of songs or there are no more to add.
+
+**Second chances:** an earlier pick can come back after a week, even within the 180 days, and is picked at
+most 3 times in all. If you never played it, you get the same song again. If you played it but didn't
+react, you get a different one.
+
+The report says when any of this happened.
 
 ### Reading "How your recent Scout playlists did"
 
@@ -391,7 +407,7 @@ once, automatically.
 
 The AI check's rejections are remembered for 14 days per artist page on Deezer, so a different act
 with the same name is checked on its own. (Rejections saved before this used the name only; they're
-honoured until they expire.)
+honored until they expire.)
 
 ### The same artist under another name
 
@@ -442,6 +458,11 @@ either file. A damaged cache file is simply fetched again.
 
 Each candidate is checked against several independent sources, mostly through the links MusicBrainz
 already holds for it, and gets points. Every point appears in the report.
+
+Artists are looked up by name first. If MusicBrainz has no match, the script tries the artist's Deezer
+page, then other spellings of the name, then Wikidata. That way, artists known by a name in another
+language or script are found too: Yumi Matsutoya is listed as 松任谷由実, for example. Another spelling
+only counts if the two also have a release in common.
 
 | Evidence | Points |
 |---|---|
@@ -529,9 +550,12 @@ title and artist.
 
 **Finding the artist on Spotify** tries, in order: the Spotify link on MusicBrainz, the artist's name,
 the Spotify link on Wikidata, then exact recording codes (ISRC, a code every commercial recording
-has) taken from Deezer. If none works, the artist is left out and the report says so. When two
-different Spotify artists share a name, the one with the most matching tracks is used and the report
-asks you to check it.
+has) taken from Deezer. If none works, the artist is left out and the report says so.
+
+A match by name only counts if that Spotify artist has a song or release that's also on the artist's
+Deezer page. This keeps a famous artist from being mistaken for a smaller one with the same name. If
+nobody matches, the artist is left out and the report says why. If Deezer has no songs to compare, the
+name is trusted, and the report asks you to check it when several artists share it.
 
 ## Using Last.fm instead
 
@@ -550,4 +574,4 @@ the AI filter, the library cache, learning from your reactions, and dropped conn
 
 - Have an LLM write a one-line "why you'd like this" for each artist, or judge borderline AI cases.
 - Add Bandcamp tags or a few music blogs as a second discovery source beyond Deezer.
-- An `--explain` option that prints the ranking maths for each pick.
+- An `--explain` option that prints the ranking math for each pick.
