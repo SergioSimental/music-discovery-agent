@@ -225,6 +225,16 @@ def test_stop_ends_a_waiting_sign_in(tmp_path):
     assert time.monotonic() - t0 < 5
 
 
+def test_sign_in_never_looks_up_the_computers_name(monkeypatch):
+    """On a Mac this lookup took 35 seconds, and the browser only opened after it."""
+    import socket
+    monkeypatch.setattr(socket, "getfqdn", lambda *a: pytest.fail("a slow lookup nothing needs"))
+    opened = []
+    with pytest.raises(SignInError, match="stopped before it finished"):
+        receive_code("http://127.0.0.1:8892/callback", "st", lambda: opened.append(1), timeout=30, should_stop=lambda: True)
+    assert opened == [1]
+
+
 def test_pipeline_stop_sets_cancelled():
     res = run(FakeSpotify(), FakeSource(), FakeMB(), Settings(n_artists=5), {}, TODAY, should_stop=lambda: True,
               **QUIET)

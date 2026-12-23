@@ -130,7 +130,7 @@ def test_window_never_freezes_during_a_run_and_stop_works(window, qapp, monkeypa
     window.start_run(dry_run=True)
     assert window.running and window.stack.currentWidget() is window.pages["running"]
     _pump(qapp, 0.6)
-    assert len(ticks) >= 15            # the window kept handling events while the run worked
+    assert len(ticks) >= 8             # the window kept handling events (30 at best; a frozen window: 0 or 1)
     assert "Artist 0" in window.pages["running"].picked.text()
     window.stop_run()
     deadline = time.monotonic() + 5

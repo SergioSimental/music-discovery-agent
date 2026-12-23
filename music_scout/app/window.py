@@ -108,6 +108,8 @@ def qt_palette(p, base: QPalette) -> QPalette:
 
 def keys(seq: str) -> str:
     """A shortcut as this system writes it ("Ctrl+R" on Windows, "⌘R" on a Mac)."""
+    if seq == "Esc":
+        return seq   # a Mac's own sign for it (⎋) isn't on its keyboards
     return QKeySequence(seq).toString(QKeySequence.SequenceFormat.NativeText)
 
 

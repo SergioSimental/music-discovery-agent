@@ -18,6 +18,7 @@ import sys
 import time
 import webbrowser
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from socketserver import TCPServer
 from urllib.parse import parse_qs, urlparse
 
 from spotipy.cache_handler import CacheHandler
@@ -46,6 +47,12 @@ def _redirect_hint(redirect_uri: str) -> str:
 class _Server(HTTPServer):
     # On Windows, address reuse would let another program bind the same port at the same time.
     allow_reuse_address = not sys.platform.startswith("win")
+
+    def server_bind(self):
+        """HTTPServer also looks up this computer's network name here, which nothing uses. On some Macs that takes
+        over half a minute, and the browser only opens after it."""
+        TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
 
 
 def receive_code(redirect_uri: str, state: str, open_url, timeout: float = SIGN_IN_TIMEOUT,
