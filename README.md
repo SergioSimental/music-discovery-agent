@@ -5,6 +5,10 @@ you haven't heard, checks that each one is a real human act rather than an AI co
 drops the results into a new private Spotify playlist. It learns from what you do with each
 playlist (follows, likes, saves, removals, plays) and writes a report explaining every pick.
 
+It comes as a Windows app with an installer, and it also runs from source with a window or from the
+command line. Only want the command line? The smaller
+[`cli` branch](https://github.com/SergioSimental/music-discovery-agent/tree/cli) has just that.
+
 ```
 Spotify (your top artists + saved tracks)
    -> learn from earlier Scout playlists: what you followed, liked, saved, played or removed
@@ -27,8 +31,7 @@ Last.fm is an optional upgrade (see "Using Last.fm instead" below).
 ## What you need
 
 - **Spotify Premium** on the account that owns the developer app. Spotify has required this for
-  developer-mode apps since February 2026. You can also have only one developer-mode app, with up
-  to 5 users.
+  developer-mode apps since February 2026. Each app can have up to 5 users.
 - **Python 3.10+**
 - Nothing else is required. Deezer, MusicBrainz, Wikidata and Wikipedia need no account.
   A free Discogs token is recommended (see "How the AI filter works").
@@ -48,7 +51,7 @@ Click **More info**, then **Run anyway**.
   in place, and your settings, history and Spotify sign-in are kept.
 - **Uninstalling:** Windows Settings › Apps › Installed apps › Music Scout › Uninstall. It asks whether to
   also delete your data (No unless you choose Yes). Either way your playlists on Spotify stay, and the saved
-  sign-in and start at login are removed.
+  Spotify sign-in, your Discogs token (if you added one) and start at login are removed.
 
 The rest of this page is for running Music Scout from the source code (any system, and the command line).
 
@@ -144,11 +147,34 @@ Everything below also works from a window instead of the terminal. Start it (in 
 - **Appearance**: colors (any color, or a preset), fonts, text size, row spacing, side menu position,
   table columns, high contrast and color-blind modes. Themes can be saved, exported and imported as
   `.mstheme` files, which hold only the look, never keys or listening data.
-- **Settings**: Client ID, redirect address, Discogs token, sign in or out, and the picking options.
+- **Settings**: Client ID, redirect address, Discogs token, sign in or out, the schedule, and the picking options.
 
 The window and `scout.py` share the same files and give the same picks. Only one run happens at a time:
 a second one (from the window or the terminal) is told to wait. The window's own options and look are
 kept in `app.json` in your Music Scout folder; `scout.py` keeps using its command-line options.
+
+### Schedule and tray
+
+The app can make playlists for you. In **Settings › Schedule**, choose every day, every 3 days or every
+week, and a time of day.
+
+- **It has to be running.** Closing the window can keep it in the tray, next to the clock; it asks the first
+  time. It can also start when you log in, straight into the tray.
+- **Missed times:** if your computer was off or asleep, the playlist is made as soon as it's back on. A
+  playlist you make yourself counts too, so the next one is counted from that day.
+- **If a run fails,** it tries again an hour later, or later still if Spotify asks it to wait: up to 4 times
+  a day, then the next day.
+- **Notifications** appear when a scheduled playlist is ready and when something needs you. A run or
+  preview you start yourself doesn't show one.
+- **Right-click the tray icon** to make a playlist, preview, pause the schedule or quit. After quitting,
+  nothing is scheduled until you open Music Scout again.
+
+While it's running, it also does two quiet jobs:
+
+- **Notes what you played, once a day** (one Spotify request), because Spotify only shows your last 50
+  plays. You can turn this off in Settings › Schedule.
+- **Re-checks artists it turned away**, when an update improves the human-made check. Those who pass now go
+  first in your next playlists, and the report marks them "Back after a recheck".
 
 ## Run it
 
@@ -283,7 +309,7 @@ On Linux the folder is `~/.local/share/music-scout`. Never delete the `data` fol
 
 ### After changing the code
 
-1. Run the tests. When you change a behaviour on purpose (a points value, say), update the test
+1. Run the tests. When you change a behavior on purpose (a points value, say), update the test
    that checks the old value.
 2. Preview with a dry run and read the newest report in your `reports` folder.
 3. Then do a real run.
@@ -343,6 +369,9 @@ start-up if git is tracking any of them.
   crafted artist name can't add fake headings or links.
 
 ## Make it run automatically
+
+**Using the app?** Set this up in Settings › Schedule instead (see "Schedule and tray"). The rest of this
+section is for running `scout.py` on its own.
 
 Run it once by hand first, so the Spotify login is saved: scheduled runs can't open a browser.
 The weekly run makes the playlist; the optional daily play log makes the learning much better
@@ -404,9 +433,11 @@ playlist yourself, and plays from anywhere else, count for every artist credited
 - **The playlist stays balanced.** At least 60% of each playlist is reserved for artists found through
   your own top artists; the rest is open to the best candidates from anywhere, which in practice
   means picks learned from your past hits. Change it with `--balance` (e.g. `--balance 70`). If your
-  own taste can't fill its share, the rest is filled from the best remaining candidates.
-- **No more than 3 picks come mainly through any one starting point**, so one artist can't take
-  over the playlist.
+  own taste can't fill its share, the script first searches up to 40 more of your top artists. Only then
+  do other picks take those places, and the report's Balance line says how many were filled.
+- **At most 3 picks come mainly through any one starting point**, so one artist can't take over the
+  playlist. For a past hit, that limit is firm. One of your own top artists can go past 3, but only when
+  a wider search hasn't found enough.
 - **The mainstream cutoff tunes itself, slowly.** Once there are 10 or more hits you actually acted
   on (likes, saves, follows, playlist adds, `+`; plays don't count) from at least 2 different
   playlists, it moves toward 3× the fan count of your bigger hits, between 50,000 and 1,000,000.
@@ -428,6 +459,20 @@ request) fills that gap.
 **`data/feedback.txt`:** for artists you have an opinion about outside Spotify. One per line,
 `+ Artist` or `- Artist`. Delete a line to take it back. A `+` artist is never recommended to you
 (you already know them) but becomes a starting point.
+
+### When there aren't enough new artists
+
+- **Under 60% of the artists you asked for** (fewer than 12 of 20): the script searches wider, starting
+  from more of your top artists, today's picks and your past hits. If that's still not enough, it brings
+  back earlier picks you never reacted to.
+- **60% or more, or still not full after that:** it adds more songs from the artists it found, one each
+  in turn, until the playlist has its usual number of songs or there are no more to add.
+
+**Second chances:** an earlier pick can come back after a week, even within the 180 days, and is picked at
+most 3 times in all. If you never played it, you get the same song again. If you played it but didn't
+react, you get a different one.
+
+The report says when any of this happened.
 
 ### Reading "How your recent Scout playlists did"
 
@@ -460,7 +505,7 @@ once, automatically.
 
 The AI check's rejections are remembered for 14 days per artist page on Deezer, so a different act
 with the same name is checked on its own. (Rejections saved before this used the name only; they're
-honoured until they expire.)
+honored until they expire.)
 
 ### The same artist under another name
 
@@ -499,8 +544,8 @@ Everything Scout keeps is in one Music Scout folder for your user account, outsi
 | Linux | `~/.local/share/music-scout` |
 
 `python scout.py --where` prints it. To keep it somewhere else, set `MUSIC_SCOUT_HOME` to a folder
-path (in `.env` or your environment). The upcoming desktop app uses the same folder, so it picks up what
-Scout has already learned.
+path (in `.env` or your environment). The app and `scout.py` use the same folder, so they share what
+Scout has learned.
 
 Inside it: `data` (learning memory and your own lists), `reports`, `cache`, and `settings.json` (your
 Spotify Client ID and redirect address, plus your Last.fm username and user agent if set; never a secret).
@@ -527,7 +572,9 @@ Paths are inside your Music Scout folder.
 | `data/scout_log.json` | Every recommendation and your reactions: the learning memory | **No**: it forgets what it learned |
 | `data/scout_log.json.bak` | The previous version of the learning memory, used if the main file is damaged | Only together with `scout_log.json` |
 | `data/feedback.txt`, `data/known_artists.txt` | Your own lists | Only if you want to clear them |
+| `cache/rescued.json` | Artists who passed a re-check and go first in the next playlists | Yes |
 | `app.json` | The app window's options, look and saved themes | Yes: back to the defaults |
+| `schedule.json`, `updates.json` | When scheduled runs, the play check and the update check last happened | Yes |
 | `run.lock` | Present only while a run is going | Only if no run is going (one older than 3 hours is ignored) |
 
 Every file is saved safely: written to a temporary file first, then swapped in, so stopping a run
@@ -539,6 +586,11 @@ either file. A damaged cache file is simply fetched again.
 
 Each candidate is checked against several independent sources, mostly through the links MusicBrainz
 already holds for it, and gets points. Every point appears in the report.
+
+Artists are looked up by name first. If MusicBrainz has no match, the script tries the artist's Deezer
+page, then other spellings of the name, then Wikidata. That way, artists known by a name in another
+language or script are found too: Yumi Matsutoya is listed as 松任谷由実, for example. Another spelling
+only counts if the two also have a release in common.
 
 | Evidence | Points |
 |---|---|
@@ -627,9 +679,12 @@ title and artist.
 
 **Finding the artist on Spotify** tries, in order: the Spotify link on MusicBrainz, the artist's name,
 the Spotify link on Wikidata, then exact recording codes (ISRC, a code every commercial recording
-has) taken from Deezer. If none works, the artist is left out and the report says so. When two
-different Spotify artists share a name, the one with the most matching tracks is used and the report
-asks you to check it.
+has) taken from Deezer. If none works, the artist is left out and the report says so.
+
+A match by name only counts if that Spotify artist has a song or release that's also on the artist's
+Deezer page. This keeps a famous artist from being mistaken for a smaller one with the same name. If
+nobody matches, the artist is left out and the report says why. If Deezer has no songs to compare, the
+name is trusted, and the report asks you to check it when several artists share it.
 
 ## Using Last.fm instead
 
@@ -649,4 +704,4 @@ half-written files, and that the window keeps responding during a run. See "Main
 
 - Have an LLM write a one-line "why you'd like this" for each artist, or judge borderline AI cases.
 - Add Bandcamp tags or a few music blogs as a second discovery source beyond Deezer.
-- An `--explain` option that prints the ranking maths for each pick.
+- An `--explain` option that prints the ranking math for each pick.
