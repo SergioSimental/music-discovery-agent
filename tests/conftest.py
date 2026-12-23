@@ -29,3 +29,14 @@ def _delete_windows():
         w.hide()
         w.deleteLater()
     QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
+
+@pytest.fixture(autouse=True)
+def _not_a_mac(monkeypatch):
+    """The same words and behavior everywhere, so the suite gives the same answers on a Mac. The Mac's own
+    (test_mac.py) switches this on where it needs it."""
+    try:
+        from music_scout.app import mac
+    except ImportError:   # no PySide6: the window's tests are skipped
+        return
+    monkeypatch.setattr(mac, "MAC", False)

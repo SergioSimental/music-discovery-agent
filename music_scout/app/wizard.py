@@ -24,7 +24,7 @@ from ..settings import DEFAULT_REDIRECT, client_id_problem
 from .job import (AppContext, publish_job, run_job, save_discogs_token, save_settings, wizard_sign_in)
 from .qtbits import (ResponsiveGrid, Worker, body_for_mode, button, button_row, check_with_note, frame, label,
                      open_link, open_path)
-from . import titlebar
+from . import mac, titlebar
 from .theme import is_dark
 from .window import KeyboardFocusRing, look_for, style_app
 
@@ -201,7 +201,7 @@ class SetupWizard(QMainWindow):
         lay.setContentsMargins(0, 6, 0, 0)
         lay.setSpacing(14)
         lay.addWidget(label(st["heading"], "h1"))
-        lay.addWidget(label(st["intro"]))
+        lay.addWidget(label(mac.words(st["intro"])))
         return w, lay
 
     def _image(self, lay, name: str | None) -> None:

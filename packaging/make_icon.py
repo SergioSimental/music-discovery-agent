@@ -1,10 +1,10 @@
-"""Write packaging/music-scout.ico from the icon the app draws (music_scout/app/tray.py), so the installed
+"""Write packaging/music-scout.ico (on a Mac, music-scout.icns) from the icon the app draws (music_scout/app/tray.py), so the installed
 app, its shortcuts and the installer all show the same picture as the tray.
 
     python packaging/make_icon.py
 
-The build runs this every time, so the .ico never falls behind the drawing. Each size is stored as PNG inside
-the .ico, which Windows has read since Vista.
+The build runs this every time, so the file never falls behind the drawing. Each size is stored as PNG inside
+the .ico, which Windows has read since Vista; .icns files hold PNGs too.
 """
 from __future__ import annotations
 
@@ -15,7 +15,12 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 OUT = HERE / "music-scout.ico"
+OUT_MAC = HERE / "music-scout.icns"
 SIZES = (16, 20, 24, 32, 40, 48, 64, 128, 256)
+# Which size goes under which name in an .icns: 128, 256, 512 and 1024 pixels, then the doubled ("@2x") 16, 32,
+# 128 and 256 for sharp screens.
+ICNS = ((b"ic07", 128), (b"ic08", 256), (b"ic09", 512), (b"ic10", 1024),
+        (b"ic11", 32), (b"ic12", 64), (b"ic13", 256), (b"ic14", 512))
 
 
 def ico_bytes(pngs: list[tuple[int, bytes]]) -> bytes:
@@ -29,6 +34,12 @@ def ico_bytes(pngs: list[tuple[int, bytes]]) -> bytes:
         blobs += png
         offset += len(png)
     return head + entries + blobs
+
+
+def icns_bytes(pngs: dict[int, bytes]) -> bytes:
+    """An .icns file from {size: PNG data}."""
+    body = b"".join(kind + struct.pack(">I", 8 + len(pngs[size])) + pngs[size] for kind, size in ICNS)
+    return b"icns" + struct.pack(">I", 8 + len(body)) + body
 
 
 def render(sizes=SIZES) -> list[tuple[int, bytes]]:
@@ -50,8 +61,13 @@ def render(sizes=SIZES) -> list[tuple[int, bytes]]:
 
 
 def main() -> int:
-    OUT.write_bytes(ico_bytes(render()))
-    print(f"Wrote {OUT}")
+    if sys.platform == "darwin":
+        out = OUT_MAC
+        out.write_bytes(icns_bytes(dict(render(sorted({size for _, size in ICNS})))))
+    else:
+        out = OUT
+        out.write_bytes(ico_bytes(render()))
+    print(f"Wrote {out}")
     return 0
 
 

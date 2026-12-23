@@ -1,9 +1,11 @@
-# PyInstaller build of the Music Scout app: a folder holding "Music Scout.exe" and what it needs.
+# PyInstaller build of the Music Scout app: a folder holding "Music Scout.exe" and what it needs, or on a Mac
+# "Music Scout.app".
 #
 #     pyinstaller --noconfirm --clean packaging/music_scout.spec
 #
-# packaging/build.ps1 runs this (and the tests, and the installer); you don't normally run it by hand.
+# packaging/build.ps1 (Windows) and packaging/build-mac.sh run this; you don't normally run it by hand.
 # Folder mode rather than one .exe: it starts faster and antivirus programs flag it far less often.
+import os
 import sys
 from pathlib import Path
 
@@ -12,8 +14,10 @@ sys.path.insert(0, str(ROOT))
 from music_scout.version import VERSION        # noqa: E402
 
 APP = ROOT / "music_scout" / "app"
-ICON = Path(SPECPATH) / "music-scout.ico"       # noqa: F821
 WINDOWS = sys.platform == "win32"
+MAC = sys.platform == "darwin"
+ICON = Path(SPECPATH) / ("music-scout.icns" if MAC else "music-scout.ico")   # noqa: F821
+MAC_ARCH = os.environ.get("MUSIC_SCOUT_MAC_ARCH") or None    # "universal2": Apple and Intel Macs in one app
 
 # Files the app reads at run time, kept at the same place inside the bundle as in the source.
 datas = [(str(APP / "wizard_text.json"), "music_scout/app")]
@@ -69,6 +73,7 @@ exe = EXE(                                      # noqa: F821
     icon=str(ICON) if ICON.exists() else None,
     version=version_resource(),
     upx=False,                                  # compressed .exe files are flagged by antivirus more often
+    target_arch=MAC_ARCH if MAC else None,
 )
 coll = COLLECT(                                 # noqa: F821
     exe,
@@ -77,3 +82,17 @@ coll = COLLECT(                                 # noqa: F821
     upx=False,
     name="Music Scout",
 )
+if MAC:
+    app = BUNDLE(                               # noqa: F821
+        coll,
+        name="Music Scout.app",
+        icon=str(ICON) if ICON.exists() else None,
+        bundle_identifier="com.musicscout.app",   # never change: notifications and permissions go by it
+        version=VERSION,
+        info_plist={
+            "CFBundleDisplayName": "Music Scout",
+            "LSApplicationCategoryType": "public.app-category.music",
+            "LSMinimumSystemVersion": "14.0",     # what PySide6 needs
+            "NSHighResolutionCapable": True,
+        },
+    )

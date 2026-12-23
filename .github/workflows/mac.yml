@@ -1,0 +1,74 @@
+# Builds the Mac app on GitHub's own Macs. Run it by hand: Actions > Mac app > Run workflow.
+#
+# At the bottom of the finished run, under Artifacts:
+#   MusicScout-...-mac.dmg   the app, to send to someone with a Mac
+#   mac-check                what the tests said, and pictures of the app's pages as a Mac draws them
+#
+# It makes no release and changes nothing in the repository. Once the Mac app has been tried on a real Mac, it can be
+# attached to releases next to the Windows installer.
+name: Mac app
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  mac:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+
+      - name: Packages
+        run: python3 -m pip install --quiet --disable-pip-version-check -r requirements.txt -r packaging/requirements-build.txt
+
+      # A failing test doesn't stop the build here: one run then shows everything there is to fix. The last
+      # step still marks the run as failed.
+      - name: Tests
+        id: tests
+        continue-on-error: true
+        shell: bash
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          mkdir -p mac-check
+          sw_vers | tee mac-check/tests.txt
+          python3 -m pytest -q 2>&1 | tee -a mac-check/tests.txt
+
+      - name: Pictures of the app
+        continue-on-error: true
+        shell: bash
+        run: python3 packaging/screenshots.py mac-check 2>&1 | tee mac-check/pictures.txt
+
+      - name: Build
+        shell: bash
+        run: |
+          mkdir -p mac-check
+          bash packaging/build-mac.sh --skip-tests 2>&1 | tee mac-check/build.txt
+
+      - name: Keep the app with this run
+        uses: actions/upload-artifact@v7
+        with:
+          path: dist/MusicScout-*.dmg
+          archive: false          # the .dmg itself, not a .zip with it inside
+          if-no-files-found: error
+
+      - name: Keep the checks with this run
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: mac-check
+          path: mac-check
+          if-no-files-found: ignore
+
+      - name: Did the tests pass?
+        if: always() && steps.tests.outcome == 'failure'
+        run: |
+          echo "Some tests failed on the Mac: see mac-check/tests.txt or the Tests step above."
+          exit 1

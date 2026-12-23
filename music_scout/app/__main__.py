@@ -78,8 +78,9 @@ def self_check() -> int:
     try:
         import keyring  # noqa: F401
         from ..vault import _keyring
-        if sys.platform == "win32" and _keyring() is None:
-            problems.append("Windows Credential Manager couldn't be reached through keyring")
+        if sys.platform in ("win32", "darwin") and _keyring() is None:
+            store = "Windows Credential Manager" if sys.platform == "win32" else "The Mac's Keychain"
+            problems.append(f"{store} couldn't be reached through keyring")
     except Exception as e:  # noqa: BLE001
         problems.append(f"keyring: {type(e).__name__}: {e}")
     for p in problems:
@@ -116,7 +117,8 @@ def main(argv=None) -> int:
     set_app_id(test)
     to_tray = "--tray" in args
     qt_args = [a for a in (sys.argv if argv is None else argv) if a not in ("--test", "--tray")]
-    app = QApplication.instance() or QApplication(qt_args)
+    from . import mac
+    app = QApplication.instance() or mac.ScoutApp(qt_args)
     from .instance import SingleInstance, server_name, tell_running
     name = server_name(test)
     if tell_running(name, b"tray" if to_tray else b"show"):
@@ -158,6 +160,9 @@ def main(argv=None) -> int:
     if tray_available():
         app.setQuitOnLastWindowClosed(False)   # closing the window can leave Music Scout in the tray
     problem = autostart.sync(ctx.prefs.start_at_login, test=test)   # follows this copy if it moved
+    here = mac.bundle()
+    if problem is None and here is not None and mac.temporary_place(here):
+        problem = mac.MOVE_FIRST
     if problem:
         notes.append(problem)
 
@@ -188,13 +193,26 @@ def main(argv=None) -> int:
             windows["wizard"].activateWindow()
 
     instance.asked.connect(asked)
+    leaving = []   # Cmd+Q in the setup wizard: closing it mustn't open the main window
+
+    def on_quit() -> bool:
+        if "main" in windows:
+            return mac.may_quit(windows["main"])
+        leaving.append(True)
+        return True
+
+    if mac.MAC:
+        app.on_quit = on_quit
+        app.applicationStateChanged.connect(
+            mac.DockClicks(lambda: windows.get("main"), started_hidden=to_tray and not needs_setup(ctx)))
 
     if needs_setup(ctx):
         # First launch: the setup wizard. Closing it (finished or not) opens the main window; setup can be
         # run again from Settings.
         def wizard_closed(finished: bool) -> None:
             windows.pop("wizard", None)
-            open_main(finished)
+            if not leaving:
+                open_main(finished)
         wiz = SetupWizard(ctx, on_close=wizard_closed)
         windows["wizard"] = wiz
         wiz.show()

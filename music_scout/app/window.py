@@ -20,7 +20,7 @@ from .background import Background
 from .schedule import in_sentence
 from .tray import Tray, available as tray_available
 from .qtbits import ICON_SIZE, Worker, body_for_mode, font_installed, font_ok, icon, label
-from . import titlebar
+from . import mac, titlebar
 from .theme import Appearance, arrow_svg, is_dark, palette, stylesheet
 
 _ARROW_DIR: Path | None = None
@@ -345,6 +345,8 @@ class MainWindow(QMainWindow):
         add("stop", self.SHORTCUTS["stop"], self._esc)
         for i, (key, _) in enumerate(NAV, 1):
             add(key, f"Ctrl+{i}", lambda k=key: self.go(k))
+        if mac.MAC:
+            add("close", "Ctrl+W", self.close)   # Cmd+W, as in every Mac app
         today, running = self.pages["today"], self.pages["running"]
         today.run_btn.setToolTip(f"Make today's playlist ({keys('Ctrl+R')})")
         today.preview_btn.setToolTip("Find and check artists and write a report, without making a playlist "
@@ -659,10 +661,10 @@ class MainWindow(QMainWindow):
         box.setTextFormat(Qt.TextFormat.RichText)
         box.setText("<b style='font-size: 115%'>Keep Music Scout running?</b>")
         nxt = self.background.texts()["next"] if self.background is not None else ""
-        text = ("Music Scout can keep running in the tray, next to the clock, so it can make your playlists on "
-                "schedule. If you quit, scheduled playlists wait until you open it again.")
+        text = mac.words("Music Scout can keep running in the tray, next to the clock, so it can make your playlists "
+                         "on schedule. If you quit, scheduled playlists wait until you open it again.")
         box.setInformativeText(text + (f"<br><br>Next playlist: {nxt}" if nxt else ""))
-        keep = QPushButton("Keep running in the tray")
+        keep = QPushButton(mac.words("Keep running in the tray"))
         keep.setObjectName("primary")   # named before it's shown, so the style picks it up
         box.addButton(keep, QMessageBox.ButtonRole.AcceptRole)
         leave = box.addButton("Quit Music Scout", QMessageBox.ButtonRole.DestructiveRole)
@@ -685,7 +687,8 @@ class MainWindow(QMainWindow):
             when = in_sentence(self.background.texts()["next"]) if self.background is not None else ""
             self.tray.notify("Music Scout is still running",
                              (f"It'll make your next playlist {when}. " if when else "")
-                             + "To close it completely, right-click its icon in the tray and choose Quit Music Scout.")
+                             + mac.words("To close it completely, right-click its icon in the tray and choose Quit "
+                                         "Music Scout."))
         try:
             self.ctx.prefs.save(self.ctx.paths.app_prefs)
         except OSError:
@@ -738,6 +741,51 @@ class MainWindow(QMainWindow):
             if app is not None and self._quitting and self.ends_app:
                 QTimer.singleShot(0, app.quit)   # with a tray, closing the last window doesn't end the app by itself
         event.accept()
+
+    # ---- removing it from a Mac -----------------------------------------------------------------------------
+    def remove_from_mac(self) -> None:
+        """Settings › Remove Music Scout: what the Windows uninstaller does, for an app that was simply dragged into
+        Applications. The sign-ins and start at login go, the data only if you say so, then the app itself."""
+        from ..uninstall import cleanup
+        app_path = mac.bundle()
+        if app_path is None or self.ctx.test or self._test_busy():
+            return
+        delete_data = self._ask_remove()
+        if delete_data is None:
+            return
+        if self.background is not None:
+            self.background.stop()   # nothing may write to the folder while it's being removed
+        self.updater.stop()
+        problems = cleanup(delete_data)
+        text = "Music Scout's sign-ins and start at login were removed."
+        if delete_data and not any(p.startswith("couldn't delete") for p in problems):
+            text += " Your data was deleted."
+        elif delete_data:
+            text += f"\n\nSome of your data couldn't be deleted. It's in {self.ctx.paths.home}."
+        else:
+            text += f"\n\nYour data is still in {self.ctx.paths.home}."
+        text += ("\n\nMusic Scout is now in the Trash." if mac.trash(app_path)
+                 else f"\n\nTo finish, drag Music Scout to the Trash. It's in {app_path.parent}.")
+        QMessageBox.information(self, "Remove Music Scout", text)
+        self._restarting = self._quitting = True   # save nothing on the way out: the folder may be gone
+        self.close()
+
+    def _ask_remove(self) -> bool | None:
+        """True: delete my data too. False: keep it. None: Cancel."""
+        box = QMessageBox(self)
+        box.setWindowTitle("Remove Music Scout")
+        box.setText("Remove Music Scout from this Mac?")
+        box.setInformativeText(
+            "This removes the app, its place in your startup apps, its saved Spotify sign-in and your Discogs token "
+            "(if you added one).\n\nYou can keep your data: your listening history, what Music Scout has learned about "
+            "your taste, your reports and your settings. Your playlists on Spotify stay either way.")
+        keep = box.addButton("Remove, keep my data", QMessageBox.ButtonRole.AcceptRole)
+        everything = box.addButton("Remove everything", QMessageBox.ButtonRole.DestructiveRole)
+        cancel = box.addButton(QMessageBox.StandardButton.Cancel)
+        box.setDefaultButton(cancel)
+        box.setEscapeButton(cancel)
+        box.exec()
+        return {keep: False, everything: True}.get(box.clickedButton())
 
     # ---- Test mode -----------------------------------------------------------------------------------------
     def _test_busy(self) -> bool:

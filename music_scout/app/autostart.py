@@ -120,6 +120,10 @@ def sync(want: bool, *, test: bool = False, cmd: list[str] | None = None, platfo
         return None   # the test suite: never change this computer's login items
     try:
         if want:
+            if platform == "darwin":
+                from .mac import MOVE_FIRST, temporary_place
+                if temporary_place((cmd or command())[0]):
+                    return MOVE_FIRST   # it won't be there after a restart
             wanted = wanted_text(cmd or command(), platform)
             if current(platform, home, registry) != wanted:
                 enable(cmd or command(), platform, home, registry)

@@ -1,3 +1,3 @@
-# Only for building the Windows app and installer (packaging/build.ps1); running Music Scout doesn't need these.
+# Only for building the app and installer (packaging/build.ps1, packaging/build-mac.sh); running Music Scout doesn't need these.
 pyinstaller==6.22.3
 pytest==9.2.0   # the build runs the tests first (GitHub's computers start without it)

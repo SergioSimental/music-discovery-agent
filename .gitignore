@@ -8,3 +8,4 @@ __pycache__/
 # What packaging/build.ps1 makes: never committed (the installer goes on a GitHub release instead)
 dist/
 build/
+packaging/music-scout.icns

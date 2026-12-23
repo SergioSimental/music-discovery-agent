@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QBoxLayout, QComboBox, QFrame,
 from .. import appdata
 from ..runner import DISCOGS_KEY
 from ..settings import client_id_problem, redirect_problem
+from . import mac
 from .qtbits import Elided, ResponsiveGrid, Segmented, button, button_row, card, check_with_note, frame, label, open_link, open_path
 
 
@@ -1017,6 +1018,15 @@ class SettingsPage(Page):
         dtl.addLayout(b)
         right.addWidget(dt_)
         right.addWidget(self._about_panel(win))
+        self.remove_btn = None
+        if mac.bundle() is not None and not win.ctx.test:
+            rm, rml = frame("panel", spacing=8)
+            rml.addWidget(label("Remove Music Scout", "h2"))
+            rml.addWidget(label("Dragging the app to the Trash leaves your saved sign-ins behind. This removes them "
+                                "too, and asks whether to keep your data.", "small"))
+            self.remove_btn = button("Remove from this Mac\u2026", "danger", win.remove_from_mac)
+            rml.addWidget(button_row(self.remove_btn))
+            right.addWidget(rm)
         self.test_reset_btn = self.test_copy_btn = None
         if win.ctx.test:
             tm, tml = frame("panel", spacing=8)
@@ -1106,14 +1116,14 @@ class SettingsPage(Page):
         login_box, self.login = check_with_note(
             "Start Music Scout when I log in to this computer",
             "Not in Test mode: only your real (Live) Music Scout starts when you log in." if win.ctx.test
-            else "It opens straight into the tray, without a window.")
+            else mac.words("It opens straight into the tray, without a window."))
         self.login.setEnabled(not win.ctx.test)
         scl.addWidget(login_box)
         scl.addWidget(label("When I close the window", "small"))
         self.close_action = QComboBox()
         self.close_action.setAccessibleName("When I close the window")
         for value, text in (("ask", "Ask me"), ("tray", "Keep running in the tray"), ("quit", "Quit Music Scout")):
-            self.close_action.addItem(text, value)
+            self.close_action.addItem(mac.words(text), value)
         scl.addWidget(self.close_action)
         scl.addWidget(label("Scheduled playlists are only made while Music Scout is running.", "small"))
         plays_box, self.play_check = check_with_note(
@@ -1146,10 +1156,9 @@ class SettingsPage(Page):
         self.recheck_line = label("", "small")
         self.recheck_line.setWordWrap(True)
         scl.addWidget(self.recheck_line)
-        scl.addWidget(label("Notifications appear when a playlist is ready and when something needs your attention. "
-                            "You can turn them off in Windows Settings › Notifications." if sys.platform == "win32"
-                            else "Notifications appear when a playlist is ready and when something needs your "
-                                 "attention.", "small"))
+        where = "System Settings" if mac.MAC else "Windows Settings" if sys.platform == "win32" else ""
+        scl.addWidget(label("Notifications appear when a playlist is ready and when something needs your attention."
+                            + (f" You can turn them off in {where} › Notifications." if where else ""), "small"))
         return sc
 
     def refresh_schedule(self) -> None:
@@ -1187,6 +1196,8 @@ class SettingsPage(Page):
         for b in (self.test_copy_btn, self.test_reset_btn):
             if b is not None:
                 b.setEnabled(not self.win.running)
+        if self.remove_btn is not None:
+            self.remove_btn.setEnabled(not self.win.running)
         dc = ctx.discogs_connected()
         self.dc_state.setText("Connected" if dc else "Not connected")
         self.dc_state.setObjectName("ok" if dc else "muted")

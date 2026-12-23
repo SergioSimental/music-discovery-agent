@@ -1,7 +1,7 @@
 """The tray icon (next to the clock on Windows, the menu bar on a Mac): its picture, tooltip, menu and
 notifications. What the menu does is up to the main window; this file only shows things.
 
-Left-click opens Music Scout; right-click opens the menu. On a system without a tray (some Linux desktops)
+Left-click opens Music Scout; right-click opens the menu (on a Mac, any click opens the menu). On a system without a tray (some Linux desktops)
 available() is False and Music Scout simply quits when its window is closed.
 """
 from __future__ import annotations
@@ -9,6 +9,8 @@ from __future__ import annotations
 from PySide6.QtCore import QObject, QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import QMenu, QSystemTrayIcon
+
+from . import mac
 
 GREEN, PAUSED, TEST, BADGE, INK = "#1DB97E", "#7D8A84", "#FFD24A", "#FF8A00", "#0B2A1E"
 
@@ -96,6 +98,8 @@ class Tray(QObject):
         self.icon.hide()
 
     def _activated(self, reason) -> None:
+        if mac.MAC:
+            return   # a click opens the menu there; opening the window as well would get in its way
         if reason in (QSystemTrayIcon.ActivationReason.Trigger, QSystemTrayIcon.ActivationReason.DoubleClick):
             self.win.open_window()
 
