@@ -5,7 +5,7 @@ import datetime as dt
 from pathlib import Path
 
 from . import safeio
-from .pipeline import Result
+from .pipeline import Result, balance_note
 
 # Line breaks (including Unicode ones) and other control characters all become spaces.
 _CONTROL = {c: " " for c in [*range(32), 0x7F, 0x85, 0x2028, 0x2029]}
@@ -51,7 +51,8 @@ def write_report(result: Result, path: Path, today: dt.date, playlist_url: str |
     if result.picks:
         own = sum(1 for p in result.picks if p.candidate.own_taste)
         lines += [f"Balance: {own} found through your own top artists, {len(result.picks) - own} through past "
-                  f"Scout hits (at least {round(result.balance * 100)}% reserved for your own taste)", ""]
+                  f"Scout hits (at least {round(result.balance * 100)}% reserved for your own taste)"
+                  + (f". {note}" if (note := balance_note(result)) else ""), ""]
 
     if feedback is not None:
         stats = feedback.playlist_stats(today)

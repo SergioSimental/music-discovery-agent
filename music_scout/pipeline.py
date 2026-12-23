@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 from .auth import SignInError
 from .http import ServiceUnavailable
 from .spotify import SpotifyError, SpotifyQuotaExceeded, SpotifyRateLimited
-from .tracks import SongMemory, choose_tracks
+from .tracks import KnownSongs, SongMemory, choose_tracks
 from .util import norm, spotify_artist_id
 from .vetting import VERSION as VETTING_VERSION, Evidence, Vetting, vet
 
@@ -134,6 +134,9 @@ class Result:
     target_artists: int = 0             # what the settings ask for
     target_songs: int = 0
     widened: int = 0                    # new artists found by searching wider (0: not needed)
+    own_target: int = 0                 # places meant for your own taste
+    own_searched: int = 0               # how many more of your top artists were searched to fill them
+    hit_limited: bool = False           # some past-hit finds were left out: MAX_PER_SEED through one past hit
     extra_songs: int = 0                # songs added from picked artists to reach the song count
     fill_line: str | None = None        # plain explanation when the playlist had to be filled
 
@@ -424,6 +427,9 @@ def gather_evidence(c: Candidate, source, dates, mb, extra, today: dt.date, guar
 def link_spotify(c: Candidate, spotify, dates, mb_artist, wd, n: int, used: set[str] = frozenset(), spare: int = 0):
     """Find the artist on Spotify and choose their tracks. Tries, in order: MusicBrainz's Spotify link,
     the name, Wikidata's Spotify link, then exact recording codes (ISRC) from Deezer.
+    A match by name alone only counts when that Spotify artist has a song that's also on the artist's Deezer
+    page; otherwise it may be someone else with the same name ("Europa"), so the other ways are tried and,
+    failing those, the artist is left out. With no Deezer songs to compare, the name is trusted as before.
     Songs already put in an earlier Scout playlist (`used`, a SongMemory) aren't picked again, even when
     released twice under different track ids.
     spare: also return up to this many more songs after the first n (no extra requests), for filling a
@@ -437,6 +443,14 @@ def link_spotify(c: Candidate, spotify, dates, mb_artist, wd, n: int, used: set[
     mb_ids = list((mb_artist or {}).get("spotify_ids", []))
     wd_ids = [i for i in (wd or {}).get("spotify_ids", []) if i not in mb_ids]
 
+    titles = []
+    if hasattr(dates, "release_titles"):
+        try:
+            titles = dates.release_titles(c.name)   # already fetched for the human-made check
+        except ServiceUnavailable:
+            pass
+    known = KnownSongs(c.name, popularity, titles)
+
     raw = spotify.search_artist_raw(c.name)
     used_url = None   # the artist's page when it was found but every song of theirs was already used
 
@@ -445,12 +459,18 @@ def link_spotify(c: Candidate, spotify, dates, mb_artist, wd, n: int, used: set[
         if r and r.get("all_used"):
             used_url = used_url or r.get("artist_url") or "found"
 
-    r = choose_tracks(raw, c.name, want, popularity, mb_ids[0] if mb_ids else None, exclude=used)
-    note_used(r)
-    if r and len([t for t in r["tracks"] if t["role"] == "own"]) < n and len(raw) >= 10:
+    def find():
+        return choose_tracks(raw, c.name, want, popularity, mb_ids[0] if mb_ids else None, exclude=used, known=known)
+
+    r = find()
+    if r and len(raw) >= 10 and (r["confirmed"] is False
+                                 or len([t for t in r["tracks"] if t["role"] == "own"]) < n):
         raw = raw + spotify.search_artist_raw(c.name, offset=10)     # not enough of their own songs yet
-        r = choose_tracks(raw, c.name, want, popularity, r["artist_id"], exclude=used) or r
-        note_used(r)
+        r = find() or r
+    namesake = None   # found by name, but shares no song with the artist we mean
+    if r and r["confirmed"] is False:
+        namesake, r = r, None
+    note_used(r)
     note = None
     c.link_solid = bool(r and r["how"] == "id" and mb_ids and not r.get("warning"))
     if r and r["how"] == "name" and mb_ids:
@@ -488,7 +508,9 @@ def link_spotify(c: Candidate, spotify, dates, mb_artist, wd, n: int, used: set[
                 for a in t["artists"]:
                     counts[a["id"]] = counts.get(a["id"], 0) + 1
             best = max(counts, key=counts.get)
-            r = choose_tracks(found, c.name, want, popularity, best, exclude=used)
+            if namesake and namesake["artist_id"] in counts:   # it was the right artist after all
+                best = namesake["artist_id"]
+            r = choose_tracks(found + raw, c.name, want, popularity, best, exclude=used)
             note_used(r)
             if r and r["tracks"]:
                 note = "linked by exact recording codes (ISRC)"
@@ -498,6 +520,9 @@ def link_spotify(c: Candidate, spotify, dates, mb_artist, wd, n: int, used: set[
         if used_url:   # the artist was found, so return its page: it may be another name of an artist already picked
             return (None, used_url if used_url != "found" else None,
                     "every song found for them is already in a Scout playlist")
+        if namesake:
+            return None, None, ("the only Spotify artist found with this name seems to be someone else: none of their "
+                                "songs are on this artist's Deezer page")
         return None, None, "couldn't link to Spotify (tried MusicBrainz link, name, Wikidata link, recording codes)"
     return r["tracks"], r["artist_url"], note
 
@@ -808,22 +833,74 @@ def run(spotify, source, mb, settings: Settings, history: dict[str, str], today:
             continue
         if guarded_pick(c) is None:
             return result
-    # Pass 2: if the playlist isn't full, use the best of what was set aside: first anything needed to
-    # reach your own-taste share (even past the per-seed cap), then the best of the rest.
-    own_quota = total - learned_slots
+    # Pass 2: if the playlist isn't full, fill your own-taste share first: search wider among your own top
+    # artists, and only if that isn't enough go past the per-seed cap, one more per starting artist at a time.
+    # Then the best of the rest. Never more than MAX_PER_SEED through any one past hit.
+    own_quota = result.own_target = total - learned_slots
+    hit_names = set(result.hit_seeds)
     tried = set()
-    for c in [c for c in waiting if c.own_taste]:
+
+    def own_short() -> int:
         own_now = sum(1 for p in result.picks if p.candidate.own_taste)
-        if own_now >= own_quota or len(result.picks) >= total or state["checks"] >= max_checks:
+        return max(0, min(own_quota - own_now, total - len(result.picks)))
+
+    wide: list[Candidate] = []    # what the search below finds
+    wider_own: set[str] = set()   # keys it checked
+    short = own_short()
+    if short:
+        seen = {norm(s) for s, _ in seeds}
+        more_own = [(n, w) for n, w in all_seeds[settings.n_seeds: settings.n_seeds + WIDEN_SEEDS]
+                    if norm(n) not in seen]
+        if more_own:
+            if stopped():
+                return result
+            log(f"{short} places for your own taste are still empty: searching {len(more_own)} more of your "
+                "top artists...")
+            result.own_searched = len(more_own)
+            # Artists set aside above can come up again: through another of your artists, they're within the cap,
+            # and a past-hit find counts as your own taste.
+            aside = {c.key for c in waiting}
+            checked = {c.key for c in cands} - aside
+            wide = gather_candidates(source, more_own, known | recent | blocked | set(hits) | same_as | checked, log)
+            if hits or misses:
+                mark_neighbours(wide, source, hits, misses)
+            wide.sort(key=lambda c: c.rank_score, reverse=True)
+            log(f"  {len(wide)} more new-to-you candidates")
+            before, checks_before = len(result.picks), state["checks"]
+            budget = checks_before + short * WIDEN_CHECKS
+            for c in wide:
+                if not own_short() or state["checks"] >= budget:
+                    break
+                if per_seed[c.main_seed] >= MAX_PER_SEED:
+                    continue
+                wider_own.add(c.key)
+                if guarded_pick(c) is None:
+                    return result
+            result.widened = len(result.picks) - before
+            max_checks += state["checks"] - checks_before   # the rest keeps its own allowance
+            tried |= wider_own
+    # Still short: past the cap, but evenly (everyone's 4th before anyone's 5th).
+    over = [c for c in waiting if c.own_taste] + wide
+    over.sort(key=lambda c: c.rank_score, reverse=True)
+    for cap in range(MAX_PER_SEED + 1, total + 1):
+        if not own_short() or state["checks"] >= max_checks or all(c.key in tried for c in over):
             break
-        tried.add(c.key)
-        if guarded_pick(c) is None:
-            return result
+        for c in over:
+            if not own_short() or state["checks"] >= max_checks:
+                break
+            if c.key in tried or per_seed[c.main_seed] >= cap:
+                continue
+            tried.add(c.key)
+            if guarded_pick(c) is None:
+                return result
     for c in waiting:
         if c.key in tried:
             continue
         if len(result.picks) >= total or state["checks"] >= max_checks:
             break
+        if c.main_seed in hit_names and per_seed[c.main_seed] >= MAX_PER_SEED:
+            result.hit_limited = True
+            continue
         if guarded_pick(c) is None:
             return result
 
@@ -833,7 +910,7 @@ def run(spotify, source, mb, settings: Settings, history: dict[str, str], today:
     if found_first < need:
         # 1. Search wider for new artists: more of your top artists, and the neighbours of today's picks and of
         #    your past hits. Same checks, same standards.
-        considered = {c.key for c in cands} | {p.candidate.key for p in result.picks}
+        considered = {c.key for c in cands} | {p.candidate.key for p in result.picks} | tried
         more_seeds, seen = [], {norm(s) for s, _ in seeds}
         for name, w in (all_seeds[settings.n_seeds: settings.n_seeds + WIDEN_SEEDS]
                         + [(p.candidate.name, 1.0) for p in result.picks]
@@ -853,11 +930,12 @@ def run(spotify, source, mb, settings: Settings, history: dict[str, str], today:
             for c in wide:
                 if len(result.picks) >= total or state["checks"] >= budget:
                     break
-                if per_seed[c.main_seed] >= MAX_PER_SEED * 2:
+                if per_seed[c.main_seed] >= (MAX_PER_SEED if c.main_seed in hit_names else MAX_PER_SEED * 2):
+                    result.hit_limited = result.hit_limited or c.main_seed in hit_names
                     continue
                 if guarded_pick(c) is None:
                     return result
-            result.widened = len(result.picks) - found_first
+            result.widened += len(result.picks) - found_first
         # 2. Still short: bring back earlier picks you didn't react to (at least a week ago).
         if len(result.picks) < need and feedback is not None and hasattr(feedback, "second_chances"):
             picked_keys = {p.candidate.key for p in result.picks}
@@ -911,13 +989,15 @@ def fill_explanation(result: Result, found_first: int) -> str | None:
     again = sum(1 for p in result.picks if p.second_chance)
     out = [f"Short on artists: {n} of {result.target_artists}."]
     did = []
-    if result.widened or found_first < math.ceil(result.target_artists * FILL_SHARE):
+    if result.widened or result.own_searched or found_first < math.ceil(result.target_artists * FILL_SHARE):
         did.append(f"searched wider ({result.widened} more)" if result.widened else "searched wider (none more)")
     if again:
         did.append(f"brought back {again} earlier pick{'s' if again != 1 else ''} you hadn't reacted to")
     if did:
         text = " and ".join(did)
         out.append(text[0].upper() + text[1:] + ".")
+    if result.hit_limited:
+        out.append(f"At most {MAX_PER_SEED} artists come through any one past hit, to keep the playlist varied.")
     if result.extra_songs:
         out.append(f"Added {result.extra_songs} more song{'s' if result.extra_songs != 1 else ''} from these "
                    f"artists: {result.song_count} of {result.target_songs} songs.")
@@ -925,3 +1005,14 @@ def fill_explanation(result: Result, found_first: int) -> str | None:
         out.append("No more of their songs were found" + (" to reach the full length." if result.extra_songs
                                                            else ", so the playlist is shorter than usual."))
     return " ".join(out)
+
+
+def balance_note(result: Result) -> str:
+    """For the report's Balance line: says so when the places meant for your own taste couldn't all be filled.
+    '' when they were, or when the run stopped early (that has its own note)."""
+    own = sum(1 for p in result.picks if p.candidate.own_taste)
+    if result.stopped_early or not result.picks or own >= result.own_target:
+        return ""
+    searched = (f", even after searching {result.own_searched} more of your top artists"
+                if result.own_searched else "")
+    return f"Only {own} of the {result.own_target} places for your own taste could be filled{searched}."
