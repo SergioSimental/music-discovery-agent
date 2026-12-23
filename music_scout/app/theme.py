@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import re
+import sys
 from dataclasses import asdict, dataclass, field, fields, replace
 
 HEX = re.compile(r"#[0-9a-fA-F]{6}")
@@ -274,6 +275,15 @@ def arrow_svg(direction: str, colour: str) -> str:
             f'stroke-linecap="round" stroke-linejoin="round"/></svg>')
 
 
+def normal_pt(platform: str = sys.platform) -> int:
+    """The normal body text. A point is 1.33 pixels on Windows and Linux but exactly 1 on a Mac, so the same number
+    would look a quarter smaller there. 13 is what a Mac's own apps use."""
+    return 13 if platform == "darwin" else 10
+
+
+NORMAL_PT = normal_pt()
+
+
 def stylesheet(a: Appearance, p: Palette, arrows: dict[str, str] | None = None) -> str:
     """arrows: optional {"up", "down", "up_off", "down_off", "tick", "tick_off"} -> image file paths
     (from arrow_svg)."""
@@ -292,7 +302,7 @@ def stylesheet(a: Appearance, p: Palette, arrows: dict[str, str] | None = None) 
             f'QCheckBox::indicator:checked:disabled {{ image: url("{u["tick_off"]}"); }}\n')
     pad = DENSITIES[a.density]
     r = a.radius
-    pt = round(10 * a.size / 100, 1)        # Qt point sizes; 10pt is the normal body text
+    pt = round(NORMAL_PT * a.size / 100, 1)   # Qt point sizes
     hc_border = "2px solid #FFFFFF" if p.hc else f"1px solid {p.border}"
     control = "2px solid #FFFFFF" if p.hc else f"1px solid {p.edge or p.border}"   # fields and buttons (A5)
     body = _font(a.font, "Segoe UI")

@@ -74,6 +74,12 @@ def test_every_page_uses_the_macs_words(win, tmp_path, monkeypatch):
     wiz.close()
 
 
+def test_text_is_the_same_height_on_both():
+    from music_scout.app.theme import normal_pt
+    windows, on_a_mac = normal_pt("win32") * 96 / 72, normal_pt("darwin")   # in pixels
+    assert abs(windows - on_a_mac) < 0.5
+
+
 # ---- quitting, the Dock icon, the menu bar ------------------------------------------------------------------------
 
 def test_cmd_q_quits_even_when_closing_keeps_it_running(win):
