@@ -35,7 +35,8 @@ from .util import year_of
 
 # Generative music tools went mainstream in 2023-24, so a career that started before 2023 is evidence.
 PRE_AI_YEAR = 2022
-VERSION = 4   # bump when the rules change, so cached verdicts are re-checked (4: artists found by Deezer page and other spellings)
+VERSION = 5   # bump when the rules change, so cached verdicts are re-checked (4: artists found by Deezer page and other
+              # spellings; 5: a MusicBrainz page of someone else with the same name no longer counts)
 
 # Release-pace check: content farms upload dozens of releases a year under one name, but so do many
 # real artists in fast-moving scenes. What separates them is everything else: a farm has almost no
@@ -80,6 +81,7 @@ class Evidence:
     discogs: dict | None = None
     release_dates: list[dt.date] = field(default_factory=list)   # from Deezer
     discogs_linked: bool = False                           # MusicBrainz or Wikidata links to a Discogs page
+    mb_namesake: bool = False   # MusicBrainz only has someone else with this name
     wikidata_found_by: str | None = None                   # Wikidata found directly (no MusicBrainz page): how
     notes: list[str] = field(default_factory=list)         # e.g. a source that couldn't be reached
 
@@ -144,7 +146,9 @@ def vet(ev: Evidence) -> Vetting:
     if mb:
         add(1, "listed in MusicBrainz" + (f" (found through {how})" if how and how != "its name" else ""))
     else:
-        reasons.append("+0 not found in MusicBrainz")
+        reasons.append("+0 not found in MusicBrainz" + (
+            " (the artist listed there with this name is someone else: no release in common with this one's Deezer page)"
+            if ev.mb_namesake else ""))
     if wd:
         add(1, "on Wikidata" + (f" (found through {ev.wikidata_found_by})" if ev.wikidata_found_by else ""))
         if wd.get("wikipedias"):

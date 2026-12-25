@@ -21,6 +21,7 @@ BASE = "https://musicbrainz.org/ws/2/"
 SPOTIFY_ARTIST_RE = re.compile(r"open\.spotify\.com/artist/([A-Za-z0-9]+)")
 WIKIDATA_RE = re.compile(r"wikidata\.org/wiki/(Q\d+)")
 DISCOGS_RE = re.compile(r"discogs\.com/artist/(\d+)")
+DEEZER_RE = re.compile(r"deezer\.com/(?:[a-z]{2}/)?artist/(\d+)")
 
 
 def _text_or_none(v) -> bool:
@@ -84,9 +85,42 @@ def artist_fully_readable(a) -> bool:
     return whole_answer_ok(a) and not unreadable_parts(a)
 
 
+# Titles many artists use: sharing one says nothing about who made it.
+COMMON_TITLES = {"demo", "demos", "live", "remix", "remixes", "ep", "single", "singles", "untitled", "greatesthits",
+                 "bestof", "thebestof", "album", "instrumentals", "covers", "bsides"}
+ENOUGH_TITLES = 3       # fewer releases than this on Deezer is too little to say "someone else"...
+ENOUGH_ON_PAGE = 4      # ...or fewer than this on the MusicBrainz page: a short list there is often incomplete
+LOOKUP_GROUPS = 25      # an artist lookup lists at most this many releases
+SAME_NAME_LOOKUPS = 4   # how many other artists with the same name are looked at
+
+
+def _short_title(t: str) -> str:
+    short = re.sub(r"\s*[(\[].*?[)\]]", " ", t)
+    short = re.sub(r"\s+-\s+.*$", "", short)
+    return norm(re.sub(r"\s+(?:ep|lp|single)\s*$", "", short.strip(), flags=re.IGNORECASE))
+
+
+def count_titles(titles, artist: str = "") -> int:
+    """How many different releases that is ("Curandero" and "Curandero EP" are one), without the ones title_keys
+    leaves out."""
+    return len({_short_title(t) for t in titles or [] if isinstance(t, str)} - {"", norm(artist)} - COMMON_TITLES)
+
+
+def title_keys(titles, artist: str = "") -> set[str]:
+    """Release titles made comparable: with and without '(Deluxe)', ' - EP' and the like. A release named after
+    the artist, or with a title everyone uses, is left out: two artists with one name share those too."""
+    out = set()
+    for t in titles or []:
+        if not isinstance(t, str):
+            continue
+        out.update({norm(t), _short_title(t)})
+    return {k for k in out if k} - COMMON_TITLES - {norm(artist)}
+
+
 class MusicBrainz:
     def __init__(self, http: CachedClient):
         self.http = http
+        self.namesakes: set[str] = set()   # names whose only MusicBrainz page belongs to someone else (this run)
 
     def _lookup(self, mbid: str) -> dict | None:
         url = f"{BASE}artist/{mbid}"
@@ -125,11 +159,40 @@ class MusicBrainz:
         data = self._lookup(ids[0])
         return summarize(data, "its Deezer page") if data else None
 
+    def _same_artist(self, data: dict, name: str, deezer_id, on_deezer) -> bool | None:
+        """Is this page, found by name, the artist on that Deezer page? True: it links there, or they share a
+        release. False: both list several releases and share none. None: too little to compare."""
+        wanted = title_keys(on_deezer, name)
+        rels = data.get("relations") if isinstance(data.get("relations"), list) else []
+        for r in rels:
+            page = r.get("url") if isinstance(r, dict) else None
+            m = DEEZER_RE.search(page["resource"]) if isinstance(page, dict) and isinstance(page.get("resource"), str) \
+                else None
+            if m and deezer_id is not None and m.group(1) == str(deezer_id):
+                return True
+
+        def titles(groups) -> list:
+            return [g.get("title") for g in groups if isinstance(g, dict)] if isinstance(groups, list) else []
+        groups = data.get("release-groups")
+        listed = titles(groups)
+        if title_keys(listed, name) & wanted:
+            return True
+        if len(listed) >= LOOKUP_GROUPS and wanted:   # there may be more than the lookup lists
+            url = f"{BASE}release-group"
+            more = self.http.get_json(url, params={"artist": data["id"], "limit": 100, "fmt": "json"})
+            listed += titles(more.get("release-groups")) if isinstance(more, dict) else []
+            if title_keys(listed, name) & wanted:
+                return True
+        enough = count_titles(listed, name) >= ENOUGH_ON_PAGE and count_titles(on_deezer, name) >= ENOUGH_TITLES
+        return False if enough else None
+
     def artist(self, name: str, mbid: str | None = None, deezer_id=None, titles=None) -> dict | None:
         """Return a summary of the artist, or None if MusicBrainz has no confident match. Tried in order:
           1. an id from Last.fm (when its name, or another spelling of it, matches)
-          2. a search for the exact name (the usual case: two requests, as always)
-          3. only when that finds nothing: the MusicBrainz page that links to the artist's Deezer page (exact,
+          2. a search for the exact name (the usual case: two requests, as always). The page must fit the artist's
+             Deezer page: when both list releases and share none, it's someone else with the same name, so others
+             called that are looked at too. If none fits, the name goes in self.namesakes and doesn't count.
+          3. only when that finds nobody: the MusicBrainz page that links to the artist's Deezer page (exact,
              whatever language the name is in), then other spellings MusicBrainz knows from the same search
              ("Yumi Matsutoya" for 松任谷由実). A match on another spelling only counts when one of its releases
              has the same title as one on Deezer (`titles`): two artists can share a spelling, rarely a release too.
@@ -151,14 +214,33 @@ class MusicBrainz:
                    and (_score(a.get("score")) or 0) >= 90]
         search_bad = not search_fully_readable(res) if res is not None else False
         key = norm(name)
-        match = next((a for a in entries if norm(a["name"]) == key), None)
-        if match:
-            data = self._lookup(match["id"])
-            return summarize(data, "its name") if data else None
+        same_name = [a for a in entries if norm(a["name"]) == key]
+        known = title_keys(titles, name)
+        unsure = None        # the best-ranked page there's too little to judge by: trusted, as before
+        someone_else = False
+        for i, a in enumerate(same_name[:1 + SAME_NAME_LOOKUPS] if known else same_name[:1]):
+            data = self._lookup(a["id"])
+            if not data:
+                if i == 0 and len(same_name) == 1:
+                    return None
+                continue
+            fits = self._same_artist(data, name, deezer_id, titles)
+            if fits:
+                return summarize(data, "its name")
+            if fits is None:
+                unsure = unsure or data
+            else:
+                someone_else = True
+        if unsure and not someone_else:
+            return summarize(unsure, "its name")
         if deezer_id is not None and str(deezer_id).isdigit():
             found = self.by_link(f"https://www.deezer.com/artist/{deezer_id}", name)
             if found:
                 return found
+        if unsure:
+            return summarize(unsure, "its name")
+        if someone_else:
+            self.namesakes.add(key)
         wanted = {norm(t) for t in titles or [] if isinstance(t, str) and norm(t)}
         for a in entries:
             if key not in _names(a) or not wanted:
