@@ -135,8 +135,8 @@ class MusicBrainz:
         data = self._lookup(mbid) if isinstance(mbid, str) and MBID_RE.fullmatch(mbid) else None
         return summarize(data, found_by) if data else None
 
-    def by_link(self, page_url: str, name: str) -> dict | None:
-        """The artist whose MusicBrainz page links to this page (their Deezer page, say). Names and languages
+    def by_link(self, page_url: str, name: str, found_by: str = "its Deezer page") -> dict | None:
+        """The artist whose MusicBrainz page links to this page (their Deezer or Spotify page). Names and languages
         don't matter: it's the same page. When several artists link to it (a duo's shared page), only the one
         called `name` (or with it as another spelling) counts."""
         url = f"{BASE}url"
@@ -154,10 +154,10 @@ class MusicBrainz:
             for mbid in ids:
                 data = self._lookup(mbid)
                 if data and _names(data) & {norm(name)}:
-                    return summarize(data, "its Deezer page")
+                    return summarize(data, found_by)
             return None
         data = self._lookup(ids[0])
-        return summarize(data, "its Deezer page") if data else None
+        return summarize(data, found_by) if data else None
 
     def _same_artist(self, data: dict, name: str, deezer_id, on_deezer) -> bool | None:
         """Is this page, found by name, the artist on that Deezer page? True: it links there, or they share a

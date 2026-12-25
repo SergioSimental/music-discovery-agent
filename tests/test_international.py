@@ -570,6 +570,106 @@ def test_the_check_doesnt_use_someone_elses_evidence():
     assert any("someone else" in r for r in vet(ev).reasons)
 
 
+# ---- Deezer mixes two artists on one page: the Spotify link decides (Nu, Umoja, Tremor: Dec 25) ----------------
+
+METAL, GERMAN = "5f5f5f5f-0000-4000-8000-000000000005", "6a6a6a6a-0000-4000-8000-000000000006"
+SPOTIFY = "https://open.spotify.com/artist/"
+METAL_PAGE = dict(mb_artist(METAL, "Whirr", groups=["Fuego", "Song Zero", "Himnos", "Cuatro"], links=[SPOTIFY + "metalband"]),
+                  **{"life-span": {"begin": "1974"}, "type": "Group"})
+GERMAN_PAGE = mb_artist(GERMAN, "Whirr", groups=["No Wake"], links=[SPOTIFY + "whirr", "https://whirr.bandcamp.com/"])
+
+
+class MixedDeezer(FakeSource):
+    """One artist to suggest, whose Deezer page also has a release by a metal band with the same name."""
+    SIM = {"Slowdive": [("Whirr", 0.9)]}
+
+    def __init__(self, farm=False):
+        self.farm = farm
+
+    def artist_id(self, name): return 8
+    def release_titles(self, name): return ["Fuego", "Song A", "Song B", "No Wake"]
+    def artist_info(self, name): return {"listeners": 40 if self.farm else 3000, "tags": [], "bio": ""}
+    def release_dates(self, name):
+        return [TODAY - dt.timedelta(days=7 * i) for i in range(30)] if self.farm else [dt.date(2012, 1, 1)]
+
+
+def run_mixed(pages, links=None, farm=False, extra=None, verdicts=None):
+    http = FakeHttp(artists=pages, search=[hit(METAL, "Whirr")], links=links)
+    sp = FakeSpotify()
+    res = run(sp, MixedDeezer(farm), MusicBrainz(http), Settings(n_artists=1), {}, TODAY, extra=extra,
+              verdicts=verdicts if verdicts is not None else {}, **QUIET)
+    return res, http, sp
+
+
+def test_the_page_that_links_to_the_right_spotify_artist_is_used():
+    res, http, sp = run_mixed([METAL_PAGE, GERMAN_PAGE], {SPOTIFY + "whirr": [GERMAN]})
+    pick, = res.picks
+    assert pick.spotify_id == "whirr" and "used the one that links to this Spotify artist" in pick.link_note
+    reasons = " ".join(pick.vetting.reasons)
+    assert "found through its Spotify page" in reasons and "1974" not in reasons
+    assert pick.candidate.link_solid and sp.searches == 1   # no extra Spotify request
+
+
+def test_no_page_is_used_when_none_links_to_that_spotify_artist():
+    res, _, _ = run_mixed([METAL_PAGE])
+    shown = res.picks[0].vetting.reasons if res.picks else res.dropped[0][1].reasons
+    assert any("their page links to another Spotify artist" in r for r in shown) and not any("1974" in r for r in shown)
+
+
+def test_an_ai_act_cant_pass_on_a_real_bands_page():
+    famous = dict(METAL_PAGE, relations=METAL_PAGE["relations"] + [
+        {"type": t, "target-type": "url", "url": {"resource": f"https://www.{t}.com/whirr"}}
+        for t in ("bandcamp", "allmusic", "songkick", "setlistfm")] + [
+        {"type": "wikidata", "target-type": "url", "url": {"resource": "https://www.wikidata.org/wiki/Q1"}}])
+
+    class Extra:
+        wikipedia = discogs = None
+
+        class wikidata:
+            by_deezer = staticmethod(lambda i: "Q1")
+            artist = staticmethod(lambda q: {"spotify_ids": ["metalband"], "mbid": METAL,
+                                             "wikipedias": ["es", "en", "de"]})
+    verdicts = {}
+    res, _, _ = run_mixed([famous], farm=True, extra=Extra(), verdicts=verdicts)
+    assert not res.picks and [c.name for c, _ in res.dropped] == ["Whirr"]
+    assert [v["verdict"] for v in verdicts.values()] == [res.dropped[0][1].verdict]   # remembered: not asked again
+
+
+def test_a_page_with_the_right_link_or_none_costs_nothing_extra():
+    for links in ([SPOTIFY + "whirr"], [SPOTIFY + "old", SPOTIFY + "whirr"], []):
+        page = mb_artist(METAL, "Whirr", groups=["Song A"], links=links + ["https://whirr.bandcamp.com/"])
+        res, http, _ = run_mixed([page])
+        assert res.picks and not res.picks[0].candidate.mb_someone_else, links
+        assert not any(url.endswith("/url") for url, _ in http.calls)
+
+
+def test_musicbrainz_failing_on_the_second_look_skips_the_artist():
+    from music_scout.http import ServiceUnavailable
+
+    class Down(FakeHttp):
+        def get_json(self, url, params=None, **kw):
+            if url.endswith("/url"):
+                raise ServiceUnavailable(url, "503")
+            return super().get_json(url, params, **kw)
+    m = MusicBrainz(Down(artists=[METAL_PAGE], search=[hit(METAL, "Whirr")]))
+    verdicts = {}
+    res = run(FakeSpotify(), MixedDeezer(), m, Settings(n_artists=1), {}, TODAY, verdicts=verdicts, **QUIET)
+    assert not res.picks and not verdicts and "couldn't be checked" in dict(res.skipped)["Whirr"]
+
+
+def test_wikidatas_page_for_the_other_artist_doesnt_count_either():
+    class Extra:
+        wikipedia = discogs = None
+
+        class wikidata:
+            by_deezer = staticmethod(lambda i: "Q1")
+            artist = staticmethod(lambda q: {"spotify_ids": ["metalband"], "wikipedias": ["es", "en"], "mbid": METAL})
+    m = MusicBrainz(FakeHttp(artists=[METAL_PAGE]))
+    c = Candidate("Whirr", "whirr", source_id=8)
+    _, ev, page, wd = gather_evidence(c, MixedDeezer(), MixedDeezer(), m, Extra(), TODAY, spotify_id="whirr")
+    assert page is None and wd is None and ev.wikidata is None and ev.mb_other_spotify
+
+
 def test_today_says_why_a_rescued_artist_is_there(tmp_path):
     import os
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")

@@ -82,6 +82,7 @@ class Candidate:
     near_hits: list[str] = field(default_factory=list)
     near_misses: list[str] = field(default_factory=list)
     link_solid: bool = False   # linked to Spotify through an id or recording codes, not just a name
+    mb_someone_else: bool = False   # MusicBrainz's page links to another Spotify artist than the one with their songs
     rescued: bool = False      # turned away before, passes the improved check now (see recheck.py)
 
     @property
@@ -361,17 +362,29 @@ def deezer_id_for(c: Candidate, source, dates):
     return dates.artist_id(c.name) if hasattr(dates, "artist_id") else None
 
 
-def gather_evidence(c: Candidate, source, dates, mb, extra, today: dt.date, guard: ExtraSourceGuard | None = None):
+def _other_spotify(page: dict | None, spotify_id: str) -> bool:
+    """Does this MusicBrainz or Wikidata page link to Spotify, but not to this artist?"""
+    ids = (page or {}).get("spotify_ids") or []
+    return bool(ids) and spotify_id not in ids
+
+
+def gather_evidence(c: Candidate, source, dates, mb, extra, today: dt.date, guard: ExtraSourceGuard | None = None,
+                    spotify_id: str | None = None):
     """Collect everything the AI check looks at. Core sources (Deezer/Last.fm, MusicBrainz) must answer,
     or ServiceUnavailable is raised. Extra sources (Wikidata, Wikipedia, Discogs) are best effort.
     MusicBrainz is found by name, by the artist's Deezer page or by another spelling of the name; when it has
     no page, Wikidata is asked which item holds the Deezer page, so artists known under a name in another
-    language or script are found as reliably as any other."""
+    language or script are found as reliably as any other.
+    spotify_id: the artist's Spotify id, for a second look once the page found by name turned out to be someone
+    else's (see try_pick). Only the MusicBrainz page that links to it counts then, not one with the same name."""
     guard = guard or ExtraSourceGuard(log=lambda *_: None)
     info = source.artist_info(c.name) or {}
     release_dates = dates.release_dates(c.name)
     deezer_id = deezer_id_for(c, source, dates)
-    if _supports(mb.artist, "deezer_id", "titles"):
+    if spotify_id:
+        mb_artist = (mb.by_link(f"https://open.spotify.com/artist/{spotify_id}", c.name, "its Spotify page")
+                     if hasattr(mb, "by_link") else None)
+    elif _supports(mb.artist, "deezer_id", "titles"):
         titles = dates.release_titles(c.name) if hasattr(dates, "release_titles") else None
         mb_artist = mb.artist(c.name, c.mbid or info.get("mbid"), deezer_id=deezer_id, titles=titles)
     else:
@@ -384,10 +397,14 @@ def gather_evidence(c: Candidate, source, dates, mb, extra, today: dt.date, guar
         qid = guard.call("Wikidata", lambda: extra.wikidata.by_deezer(deezer_id), early_notes)
         if qid:
             wd = guard.call("Wikidata", lambda: extra.wikidata.artist(qid), early_notes)
+            if spotify_id and _other_spotify(wd, spotify_id):
+                wd = None   # Deezer mixes two artists on that page, and this is the other one
             if wd:
                 wd_found_by = "its Deezer page"
                 if wd.get("mbid") and hasattr(mb, "by_id"):
                     mb_artist = mb.by_id(wd["mbid"], "Wikidata, through its Deezer page")
+                    if spotify_id and _other_spotify(mb_artist, spotify_id):
+                        mb_artist = wd = wd_found_by = None
     else:
         early_notes = []
     bio = info.get("bio", "")
@@ -421,6 +438,7 @@ def gather_evidence(c: Candidate, source, dates, mb, extra, today: dt.date, guar
                        and getattr(extra, "discogs", None) is not None and "Discogs" not in getattr(guard, "off", {}),
         wikidata_found_by=wd_found_by,
         mb_namesake=not mb_artist and norm(c.name) in getattr(mb, "namesakes", ()),
+        mb_other_spotify=not mb_artist and bool(spotify_id),
     )
     return info, ev, mb_artist, wd
 
@@ -435,6 +453,8 @@ def link_spotify(c: Candidate, spotify, dates, mb_artist, wd, n: int, used: set[
     released twice under different track ids.
     spare: also return up to this many more songs after the first n (no extra requests), for filling a
     playlist that's short on artists.
+    Sets c.mb_someone_else when MusicBrainz links to another Spotify artist than the one found, and that one is
+    certain: they have a song from the artist's Deezer page, or its recording codes.
     Returns (tracks, artist url, note) or (None, None, reason)."""
     want = n + max(0, spare)
     try:
@@ -474,6 +494,8 @@ def link_spotify(c: Candidate, spotify, dates, mb_artist, wd, n: int, used: set[
     note_used(r)
     note = None
     c.link_solid = bool(r and r["how"] == "id" and mb_ids and not r.get("warning"))
+    c.mb_someone_else = bool(r and r["tracks"] and mb_ids and r["how"] == "name" and r["confirmed"]
+                             and r["artist_id"] not in mb_ids)
     if r and r["how"] == "name" and mb_ids:
         note = "MusicBrainz's Spotify link didn't match; matched by name"
     if r and r.get("warning"):
@@ -516,6 +538,7 @@ def link_spotify(c: Candidate, spotify, dates, mb_artist, wd, n: int, used: set[
             if r and r["tracks"]:
                 note = "linked by exact recording codes (ISRC)"
                 c.link_solid = True
+                c.mb_someone_else = bool(mb_ids and r["artist_id"] not in mb_ids)
 
     if not r or not r["tracks"]:
         if used_url:   # the artist was found, so return its page: it may be another name of an artist already picked
@@ -697,10 +720,9 @@ def run(spotify, source, mb, settings: Settings, history: dict[str, str], today:
                                               cached["reasons"] + [f"(checked {cached['date']})"])))
             return False
         state["checks"] += 1
-        try:
-            info, ev, mb_artist, wd = gather_evidence(c, source, dates, mb, extra, today, guard)
-        except ServiceUnavailable as e:
-            # Never vet on partial evidence: skip this artist rather than guess.
+
+        def unanswered(e: ServiceUnavailable) -> bool | None:
+            """Never vet on partial evidence: skip this artist rather than guess."""
             state["outage_streak"] += 1
             result.skipped.append((c.name, f"couldn't be checked ({e})"))
             log(f"  ? {c.name}: skipped, {e}")
@@ -711,19 +733,29 @@ def run(spotify, source, mb, settings: Settings, history: dict[str, str], today:
                 log(f"  ! {result.stopped_early}; keeping what was found so far")
                 return None
             return False
-        state["outage_streak"] = 0
-        listeners = info.get("listeners")
-        if result.max_listeners and listeners and listeners > result.max_listeners:
-            result.skipped.append((c.name, f"too mainstream ({listeners:,} {source.audience_label})"))
-            return False
-        v = vet(ev)
-        if not (v.keep or (settings.include_unverified and v.verdict == "unverified")):
+
+        def rejected(v: Vetting, ev: Evidence) -> bool:
+            if v.keep or (settings.include_unverified and v.verdict == "unverified"):
+                return False
             result.dropped.append((c, v))
             if not ev.notes and not guard.off:
                 # Only remember verdicts made on complete evidence: if a source failed, check again next time.
                 verdicts[vkey] = {"date": today.isoformat(), "version": VETTING_VERSION, "sources": sources_used,
                                    "verdict": v.verdict, "score": v.score, "reasons": v.reasons}
             log(f"  x {c.name}: {v.verdict}")
+            return True
+
+        try:
+            info, ev, mb_artist, wd = gather_evidence(c, source, dates, mb, extra, today, guard)
+        except ServiceUnavailable as e:
+            return unanswered(e)
+        state["outage_streak"] = 0
+        listeners = info.get("listeners")
+        if result.max_listeners and listeners and listeners > result.max_listeners:
+            result.skipped.append((c.name, f"too mainstream ({listeners:,} {source.audience_label})"))
+            return False
+        v = vet(ev)
+        if rejected(v, ev):
             return False
         if v.keep:
             # Passes now: an older rejection of this artist is out of date. Without this the background
@@ -785,6 +817,20 @@ def run(spotify, source, mb, settings: Settings, history: dict[str, str], today:
         if not tracks:
             result.skipped.append((c.name, note))
             return False
+        if c.mb_someone_else and sid:
+            # They passed on the MusicBrainz page of someone else with the same name (Nu, a German producer, on a
+            # Spanish metal band's: Deezer has both on one page, so sharing a release proves nothing). Check again
+            # with the page that links to this Spotify artist, or without one.
+            try:
+                info, ev, mb_artist, wd = gather_evidence(c, source, dates, mb, extra, today, guard, spotify_id=sid)
+            except ServiceUnavailable as e:
+                return unanswered(e)
+            v = vet(ev)
+            if rejected(v, ev):
+                return False
+            c.link_solid = c.link_solid or bool(mb_artist)
+            note = ("MusicBrainz's page for this name is someone else's; "
+                    + ("used the one that links to this Spotify artist" if mb_artist else "checked without it"))
         if sid:
             picked_ids[sid] = c.name
         for t in tracks:   # no song twice in this playlist either
