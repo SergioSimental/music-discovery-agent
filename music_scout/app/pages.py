@@ -490,7 +490,7 @@ class PlaylistsPage(Page):
                          "How each playlist did. A hit is an artist you liked, saved, followed or kept playing; "
                          "removed means you took a track out.")
         c1, self.c1v, self.c1s = card("Playlists made", "–")
-        c2, self.c2v, self.c2s = card("Artists recommended", "–", "Never the same one twice")
+        c2, self.c2v, self.c2s = card("Artists recommended", "–", "Each artist counted once")
         c3, self.c3v, self.c3s = card("Best recent playlist", "–")
         self.cards = ResponsiveGrid([c1, c2, c3], 22, max_cols=3, spacing=6)   # stacks when narrow
         self.body.addWidget(self.cards)
