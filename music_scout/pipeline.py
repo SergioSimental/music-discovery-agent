@@ -420,6 +420,7 @@ def gather_evidence(c: Candidate, source, dates, mb, extra, today: dt.date, guar
         discogs_linked=bool((mb_artist or {}).get("discogs") or (wd or {}).get("discogs")) and extra is not None
                        and getattr(extra, "discogs", None) is not None and "Discogs" not in getattr(guard, "off", {}),
         wikidata_found_by=wd_found_by,
+        mb_namesake=not mb_artist and norm(c.name) in getattr(mb, "namesakes", ()),
     )
     return info, ev, mb_artist, wd
 

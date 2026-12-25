@@ -527,10 +527,6 @@ class PlaylistsPage(Page):
         self.reflow(row, 100, lambda narrow: self.side.setMaximumWidth(16777215 if narrow else 360))
         self.msg = label("", "muted")
         self.body.addWidget(self.msg)
-        later, ll = frame("dashed")
-        ll.addWidget(label("Hits over time (coming in a later version)", "h2"))
-        ll.addWidget(label("A chart of hits and removals per playlist will go here.", "muted"))
-        self.body.addWidget(later)
         self._rows, self._sel = [], None
 
     def refresh(self) -> None:

@@ -489,6 +489,87 @@ def test_a_name_that_matches_costs_no_extra_requests():
     assert len(http.calls) == 2 and not any(u.endswith("/url") for u, _ in http.calls)
 
 
+# ---- someone else with the same name (Captain Planet, Nu, Tremor: Dec 24) -------------------------------------
+
+PUNK, CUMBIA = "3d3d3d3d-0000-4000-8000-000000000003", "4e4e4e4e-0000-4000-8000-000000000004"
+ON_DEEZER = ["Ghost Dance", "Mirage (Remixes)", "Moqueca", "No Visa"]
+PUNK_PAGE = mb_artist(PUNK, "Captain Planet", groups=["Captain Planet", "Wasser kommt", "Inselwissen", "Treibeis", "Ein Ende"],
+                      links=["https://open.spotify.com/artist/punk"])
+
+
+def hit(mbid, name="Captain Planet"):
+    return {"id": mbid, "name": name, "score": 100}
+
+
+def test_a_page_of_someone_else_with_the_same_name_doesnt_count():
+    m = MusicBrainz(FakeHttp(artists=[PUNK_PAGE], search=[hit(PUNK)]))
+    assert m.artist("Captain Planet", deezer_id=8, titles=ON_DEEZER) is None
+    assert "captainplanet" in m.namesakes
+
+
+def test_the_right_one_of_two_with_the_same_name_is_found():
+    right = mb_artist(CUMBIA, "Captain Planet", groups=["Mirage"])
+    m = MusicBrainz(FakeHttp(artists=[PUNK_PAGE, right], search=[hit(PUNK), hit(CUMBIA)]))
+    found = m.artist("Captain Planet", deezer_id=8, titles=ON_DEEZER)
+    assert found["id"] == CUMBIA and found["found_by"] == "its name" and not m.namesakes
+    # Not in the search at all, but its page links to the Deezer page.
+    m = MusicBrainz(FakeHttp(artists=[PUNK_PAGE, mb_artist(CUMBIA, "Captain Planet")], search=[hit(PUNK)],
+                             links={"https://www.deezer.com/artist/8": [CUMBIA]}))
+    assert m.artist("Captain Planet", deezer_id=8, titles=ON_DEEZER)["id"] == CUMBIA and not m.namesakes
+
+
+def test_a_deezer_link_on_the_page_settles_it():
+    page = mb_artist(PUNK, "Act", groups=["A one", "B two", "C three", "D four"], links=["https://www.deezer.com/en/artist/8"])
+    http = FakeHttp(artists=[page], search=[hit(PUNK, "Act")])
+    assert MusicBrainz(http).artist("Act", deezer_id=8, titles=["X one", "Y two", "Z three"])["id"] == PUNK
+    assert len(http.calls) == 2
+
+
+@pytest.mark.parametrize("groups, titles", [
+    ([], ON_DEEZER), (["Other", "Another"], ON_DEEZER), (["Other", "Another", "Third", "Fourth"], ["Mirage"]),
+    (["Other", "Another", "Third", "Fourth"], []), (["Other", "Another", "Third", "Fourth"], None),
+    (["Other", "Another", "Third", "Fourth"], ["Mirage", "Mirage EP", "Mirage (Deluxe)"]),
+    # Rafael Aragon, Dec 24: his own page, with only three of his releases on it.
+    (["Tropikal Masala Remixes", "Curandero EP", "Cumbia Piu-Più EP"], ON_DEEZER)])
+def test_too_little_to_compare_trusts_the_name_as_before(groups, titles):
+    http = FakeHttp(artists=[mb_artist(PUNK, "Captain Planet", groups=groups)], search=[hit(PUNK)])
+    assert MusicBrainz(http).artist("Captain Planet", deezer_id=8, titles=titles)["id"] == PUNK
+    assert len(http.calls) == 2   # and costs nothing extra
+
+
+def test_an_artist_with_many_releases_gets_the_full_list_before_being_ruled_out():
+    page = mb_artist(PUNK, "Tom", groups=[f"Early {i}" for i in range(25)])
+
+    class Http(FakeHttp):
+        def get_json(self, url, params=None, **kw):
+            if url.endswith("/release-group"):
+                self.calls.append((url, params))
+                return {"release-groups": [{"title": "Moqueca"}]}
+            return super().get_json(url, params, **kw)
+    http = Http(artists=[page], search=[hit(PUNK, "Tom")])
+    assert MusicBrainz(http).artist("Tom", deezer_id=8, titles=ON_DEEZER)["id"] == PUNK and len(http.calls) == 3
+
+
+def test_titles_are_compared_the_way_people_write_them():
+    from music_scout.musicbrainz import title_keys
+    assert title_keys(["Mirage (Deluxe Edition)"]) & title_keys(["Mirage"])
+    assert title_keys(["No Visa EP"]) & title_keys(["No Visa - Single"])
+    assert not title_keys(["Live", "Remixes", "Captain Planet", None, 7], "Captain Planet")
+
+
+def test_the_check_doesnt_use_someone_elses_evidence():
+    from music_scout.vetting import vet
+
+    class Source(FakeSource):
+        def artist_id(self, name): return 8
+        def release_titles(self, name): return ON_DEEZER
+    c = Candidate("Captain Planet", "captainplanet", source_id=8)
+    m = MusicBrainz(FakeHttp(artists=[PUNK_PAGE], search=[hit(PUNK)]))
+    _, ev, page, _ = gather_evidence(c, Source(), Source(), m, None, TODAY)
+    assert page is None and ev.mb is None and ev.mb_namesake and not ev.notes   # so a rejection is remembered
+    assert any("someone else" in r for r in vet(ev).reasons)
+
+
 def test_today_says_why_a_rescued_artist_is_there(tmp_path):
     import os
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
