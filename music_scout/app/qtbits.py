@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (QButtonGroup, QFrame, QGridLayout, QHBoxLayout, Q
 ICONS = {
     "today": '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
     "playlists": '<path d="M4 6h16M4 12h16M4 18h10"/>',
+    "insights": '<path d="M5 20v-8M12 20V4M19 20v-11"/>',
     "reports": '<path d="M6 3h9l4 4v14H6z"/><path d="M14 3v5h5"/>',
     "likes": '<path d="M7 11v9H4v-9zM7 11l4-8a2 2 0 0 1 2 2v4h6l-2 11H7"/>',
     "appearance": '<path d="M12 3a9 9 0 1 0 0 18c1.1 0 1.6-.9 1.2-1.8-.5-1-.1-2.2 1.2-2.2H17a4 4 0 0 0 4-4c0-5.5-4-10-9-10z"/>'
@@ -226,6 +227,42 @@ def button(text: str, kind: str | None = None, slot=None, tip: str | None = None
     b.setCursor(Qt.CursorShape.PointingHandCursor)
     b.setFocusPolicy(Qt.FocusPolicy.TabFocus)   # the focus ring follows the keyboard, not the mouse
     return b
+
+
+class FitButton(QPushButton):
+    """A button with shorter wordings for when there's no room: it shows the longest one that fits. A plain
+    button never gets narrower than its text, and a long name in it would push the page wider than the window."""
+
+    def __init__(self, texts: list[str], slot=None):
+        super().__init__(texts[0])
+        self.texts = texts
+        if slot:
+            self.clicked.connect(slot)
+        # A button's usual policy (Minimum) makes a layout use the full text's width, not minimumSizeHint.
+        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        self.setAccessibleName(texts[0])
+        self.setToolTip(texts[0])
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+
+    def _around(self) -> int:
+        """The padding and border the theme puts around the text."""
+        return super().sizeHint().width() - self.fontMetrics().horizontalAdvance(self.text())
+
+    def sizeHint(self):
+        hint = super().sizeHint()
+        return QSize(self._around() + self.fontMetrics().horizontalAdvance(self.texts[0]), hint.height())
+
+    def minimumSizeHint(self):
+        return QSize(80, super().minimumSizeHint().height())
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        fm, room = self.fontMetrics(), self.width() - self._around()
+        fits = next((t for t in self.texts if fm.horizontalAdvance(t) <= room), None)
+        text = fits or fm.elidedText(self.texts[-1], Qt.TextElideMode.ElideRight, max(room, 20))
+        if text != self.text():
+            self.setText(text)
 
 
 class Segmented(QWidget):

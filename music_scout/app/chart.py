@@ -1,4 +1,5 @@
-"""The "Hits over time" chart on Past playlists: one bar per playlist, split into what became of its artists.
+"""The charts: "Hits over time" on Past playlists (one bar per playlist, split into what became of its artists)
+and the ones on Insights.
 
 Drawn by hand, so it needs no charting library and follows your theme, text size and color-blind setting."""
 from __future__ import annotations
@@ -268,18 +269,7 @@ class HitsChart(QWidget):
             for k in shown:
                 tall = PLOT * n[k] / most
                 seg = QRectF(x, y - tall, width, max(tall - (GAP if k != shown[0] else 0), 1))
-                shape = QPainterPath()
-                if k == shown[-1]:      # only the top of the bar is rounded
-                    c = min(4.0, seg.height())
-                    shape.moveTo(seg.bottomLeft())
-                    shape.lineTo(seg.left(), seg.top() + c)
-                    shape.quadTo(seg.topLeft(), QPointF(seg.left() + c, seg.top()))
-                    shape.lineTo(seg.right() - c, seg.top())
-                    shape.quadTo(seg.topRight(), QPointF(seg.right(), seg.top() + c))
-                    shape.lineTo(seg.bottomRight())
-                    shape.closeSubpath()
-                else:
-                    shape.addRect(seg)
+                shape = rounded(seg, "top" if k == shown[-1] else "")
                 self._fill(q, shape, *colours[k], p.surface)
                 y -= tall
             q.setFont(bold)
@@ -289,4 +279,197 @@ class HitsChart(QWidget):
             q.setPen(QColor(p.text if chosen else p.muted))
             q.drawText(QRectF(col.left(), base + 6, col.width(), h), Qt.AlignmentFlag.AlignCenter,
                        self.date_text(r.created))
+        q.end()
+
+
+# ---- Insights -----------------------------------------------------------------------------------------------
+
+def rounded(r: QRectF, side: str = "", c: float = 4.0) -> QPainterPath:
+    """A rectangle with one end rounded: "right" (a bar lying down), "top" (one standing up) or neither."""
+    shape = QPainterPath()
+    if not side:
+        shape.addRect(r)
+        return shape
+    c = min(c, r.width(), r.height())
+    shape.setFillRule(Qt.FillRule.WindingFill)
+    shape.addRoundedRect(r, c, c)
+    shape.addRect(r.adjusted(0, 0, -c, 0) if side == "right" else r.adjusted(0, c, 0, 0))
+    return shape.simplified()
+
+
+class Legend(QWidget):
+    """Colored squares with their names, on as many lines as they need."""
+
+    def __init__(self, win, items: list[tuple[str, str]]):
+        super().__init__()
+        self.win, self.items = win, items       # [(part, name)], parts as in part_colours
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self._fit()
+
+    def _places(self) -> list[tuple[str, str, float, int]]:
+        fm, x, line, out = self.fontMetrics(), 0.0, 0, []
+        for k, name in self.items:
+            w = 16 + fm.horizontalAdvance(name)
+            if x and x + w > self.width():
+                x, line = 0.0, line + 1
+            out.append((k, name, x, line))
+            x += w + 18
+        return out
+
+    def _fit(self) -> None:
+        h = (self._places()[-1][3] + 1) * (self.fontMetrics().height() + 4)
+        if self.minimumHeight() != h or self.maximumHeight() != h:
+            self.setFixedHeight(h)
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self._fit()
+
+    def changeEvent(self, e):
+        super().changeEvent(e)
+        if e.type() in (QEvent.Type.FontChange, QEvent.Type.StyleChange):
+            self._fit()
+            self.update()
+
+    def paintEvent(self, _):
+        p, q, fm = self.win.palette, QPainter(self), self.fontMetrics()
+        q.setRenderHint(QPainter.RenderHint.Antialiasing)
+        q.setFont(self.font())
+        colours, h = part_colours(p), fm.height()
+        for k, name, x, line in self._places():
+            y = line * (h + 4)
+            box = QPainterPath()
+            box.addRoundedRect(QRectF(x, y + (h - 10) / 2, 10, 10), 2, 2)
+            HitsChart._fill(q, box, *colours[k], p.surface)
+            q.setPen(QColor(p.text2))
+            q.drawText(QPointF(x + 16, y + fm.ascent()), name)
+        q.end()
+
+
+class SplitBar(QWidget):
+    """One bar lying down, split into parts. most: the count that fills the whole width."""
+
+    def __init__(self, win, parts: list[tuple[str, int]], most: int, height: int = 16, text: str = ""):
+        super().__init__()
+        self.win, self.parts, self.most = win, [(k, n) for k, n in parts if n], max(most, 1)
+        self.setFixedHeight(height)
+        self.setMinimumWidth(60)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setAccessibleName(text)
+        self.setToolTip(text)
+
+    def paintEvent(self, _):
+        p, q = self.win.palette, QPainter(self)
+        q.setRenderHint(QPainter.RenderHint.Antialiasing)
+        colours, x = part_colours(p), 0.0
+        for i, (k, n) in enumerate(self.parts):
+            w, last = self.width() * n / self.most, i == len(self.parts) - 1
+            r = QRectF(x, 0, max(w - (0 if last else GAP), 1), self.height())
+            HitsChart._fill(q, rounded(r, "right" if last else ""), *colours[k], p.surface)
+            x += w
+        q.end()
+
+
+class FansChart(QWidget):
+    """How well known the artists were: a bar for each range of fans, hits at the bottom, and the cutoff."""
+    PLOT = 150
+
+    def __init__(self, win):
+        super().__init__()
+        self.win = win
+        self.names, self.bars, self.edges = [], [], ()       # bars: [(hits, everyone)]
+        self.cutoff, self.note = None, ("", "")
+        self.setMouseTracking(True)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setAccessibleName("How well known your hits are")
+        self._fit()
+
+    def set_data(self, names, bars, edges, cutoff: int | None, note: tuple[str, str]) -> None:
+        self.names, self.bars, self.edges, self.cutoff, self.note = names, bars, edges, cutoff, note
+        self.setAccessibleDescription(". ".join([*map(self.describe, range(len(bars))), " ".join(note).strip()]))
+        self._fit()
+        self.update()
+
+    def describe(self, i: int) -> str:
+        hits, n = self.bars[i]
+        return f"{self.names[i]} fans: {hits} hit{'s' if hits != 1 else ''} of {n} artist{'s' if n != 1 else ''}"
+
+    def cutoff_at(self) -> float | None:
+        """Where the cutoff falls, in columns from the left (4.5: halfway through the fifth)."""
+        if not self.cutoff or not self.edges:
+            return None
+        i = sum(self.cutoff >= e for e in self.edges)
+        low = self.edges[i - 1] if i else 100
+        high = self.edges[i] if i < len(self.edges) else 1_000_000
+        part = (math.log(max(self.cutoff, low)) - math.log(low)) / (math.log(high) - math.log(low))
+        return i + min(max(part, 0.0), 0.9)
+
+    def _top(self) -> int:
+        h = self.fontMetrics().height()      # the cutoff's two lines, then a bar's number
+        return (2 * h if self.cutoff else 0) + h + 8
+
+    def _fit(self) -> None:
+        h = self._top() + self.PLOT + 2 * self.fontMetrics().height() + 10
+        if self.minimumHeight() != h or self.maximumHeight() != h:
+            self.setFixedHeight(h)
+
+    def changeEvent(self, e):
+        super().changeEvent(e)
+        if e.type() in (QEvent.Type.FontChange, QEvent.Type.StyleChange):
+            self._fit()
+            self.update()
+
+    def event(self, e):
+        if e.type() == QEvent.Type.ToolTip:
+            i = int(e.pos().x() // (self.width() / max(len(self.bars), 1)))
+            if 0 <= i < len(self.bars):
+                QToolTip.showText(e.globalPos(), self.describe(i), self)
+            return True
+        return super().event(e)
+
+    def paintEvent(self, _):
+        if not self.bars:
+            return
+        p, q, fm = self.win.palette, QPainter(self), self.fontMetrics()
+        q.setRenderHint(QPainter.RenderHint.Antialiasing)
+        colours, h, base = part_colours(p), fm.height(), self._top() + self.PLOT
+        col, most = self.width() / len(self.bars), max((n for _, n in self.bars), default=0) or 1
+        bold = QFont(self.font())
+        bold.setWeight(QFont.Weight.DemiBold)
+        centre = Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop
+        for i, (hits, n) in enumerate(self.bars):
+            width = min(col * 0.5, 40)
+            x, y = (i + 0.5) * col - width / 2, float(base)
+            shown = [(k, c) for k, c in (("hits", hits), ("waiting", n - hits)) if c]
+            for j, (k, c) in enumerate(shown):
+                tall = self.PLOT * c / most
+                seg = QRectF(x, y - tall, width, max(tall - (GAP if j else 0), 1))
+                HitsChart._fill(q, rounded(seg, "top" if j == len(shown) - 1 else ""), *colours[k], p.surface)
+                y -= tall
+            q.setFont(bold if n else self.font())
+            q.setPen(QColor(p.text if n else p.muted))
+            q.drawText(QRectF(i * col, y - h - 3, col, h), Qt.AlignmentFlag.AlignCenter, str(hits) if n else "none")
+            q.setFont(self.font())
+            q.setPen(QColor(p.muted))
+            # "100k–250k" goes on two lines where a column is too narrow for it.
+            name = self.names[i]
+            if fm.horizontalAdvance(name) > col - 4:
+                name = name.replace("–", "–\n").replace(" ", "\n")
+            q.drawText(QRectF(i * col, base + 6, col, 2 * h + 2), centre, name)
+        q.setPen(QPen(QColor(p.edge or p.border), 1))
+        q.drawLine(QPointF(0, base + .5), QPointF(self.width(), base + .5))
+        at = self.cutoff_at()
+        if at is not None:
+            x = min(at * col, self.width() - 1.0)
+            q.setPen(QPen(QColor(p.text), 2, Qt.PenStyle.DashLine))
+            q.drawLine(QPointF(x, 2), QPointF(x, base))
+            left = x > self.width() / 2
+            box = QRectF(0, 0, x - 8, 2 * h) if left else QRectF(x + 8, 0, self.width() - x - 8, 2 * h)
+            side = Qt.AlignmentFlag.AlignRight if left else Qt.AlignmentFlag.AlignLeft
+            q.setFont(bold)
+            q.setPen(QColor(p.text))
+            q.drawText(box, side | Qt.AlignmentFlag.AlignTop, self.note[0])
+            q.setFont(self.font())
+            q.setPen(QColor(p.muted))
+            q.drawText(box, side | Qt.AlignmentFlag.AlignBottom, self.note[1])
         q.end()

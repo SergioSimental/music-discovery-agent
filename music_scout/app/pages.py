@@ -59,18 +59,20 @@ class Page(QScrollArea):
     def add_action(self, w) -> None:
         self.actions.addWidget(w)
 
-    def reflow(self, layout: QBoxLayout, chars: int, on_change=None) -> None:
+    def reflow(self, layout: QBoxLayout, chars: int, on_change=None, need=None) -> None:
         """Lay this row out side by side when the page is at least `chars` average characters wide, else one
-        under the other. Counting in characters means a bigger text size switches earlier."""
-        self._reflows.append((layout, chars, on_change))
+        under the other. Counting in characters means a bigger text size switches earlier.
+        need() -> px: the room it takes side by side, for a row whose parts change size when it switches (asking
+        the parts themselves would then give the other layout's answer, and it would switch back and forth)."""
+        self._reflows.append((layout, chars, on_change, need))
 
     def apply_reflow(self) -> None:
         width = self.viewport().width() - 56
         cw = max(self.fontMetrics().averageCharWidth(), 1)
-        for layout, chars, on_change in self._reflows:
+        for layout, chars, on_change, need in self._reflows:
             # Side by side needs the room each part asks for; fonts differ between computers, so this is
             # checked as well as the width in characters.
-            side_by_side = sum(layout.itemAt(i).minimumSize().width() for i in range(layout.count())) \
+            side_by_side = need() if need else sum(layout.itemAt(i).minimumSize().width() for i in range(layout.count())) \
                 + layout.spacing() * max(layout.count() - 1, 0)
             narrow = width < max(chars * cw, side_by_side)
             want = QBoxLayout.Direction.TopToBottom if narrow else QBoxLayout.Direction.LeftToRight

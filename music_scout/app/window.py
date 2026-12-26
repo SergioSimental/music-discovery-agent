@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (QApplication, QFrame, QHBoxLayout, QLabel, QMainW
 from .. import testmode
 from ..runner import RunOutcome
 from .appearance_page import AppearancePage
+from .insights_page import InsightsPage
 from .job import AppContext, run_job, setup_problem, sign_in_job
 from .pages import LikesPage, PlaylistsPage, ReportsPage, RunPage, SettingsPage, TodayPage
 from .background import Background
@@ -113,8 +114,8 @@ def keys(seq: str) -> str:
     return QKeySequence(seq).toString(QKeySequence.SequenceFormat.NativeText)
 
 
-NAV = [("today", "Today"), ("playlists", "Past playlists"), ("reports", "Reports"), ("likes", "Likes and dislikes"),
-       ("appearance", "Appearance"), ("settings", "Settings")]
+NAV = [("today", "Today"), ("playlists", "Past playlists"), ("insights", "Insights"), ("reports", "Reports"),
+       ("likes", "Likes and dislikes"), ("appearance", "Appearance"), ("settings", "Settings")]
 
 
 KEYBOARD_REASONS = (Qt.FocusReason.TabFocusReason, Qt.FocusReason.BacktabFocusReason,
@@ -216,7 +217,7 @@ class MainWindow(QMainWindow):
 
         self.stack = QStackedWidget()
         self.pages = {"today": TodayPage(self), "running": RunPage(self), "playlists": PlaylistsPage(self),
-                      "reports": ReportsPage(self), "likes": LikesPage(self), "appearance": AppearancePage(self),
+                      "insights": InsightsPage(self), "reports": ReportsPage(self), "likes": LikesPage(self), "appearance": AppearancePage(self),
                       "settings": SettingsPage(self)}
         for p in self.pages.values():
             self.stack.addWidget(p)
@@ -332,7 +333,7 @@ class MainWindow(QMainWindow):
     SHORTCUTS = {"run": "Ctrl+R", "preview": "Ctrl+P", "stop": "Esc"}
 
     def _add_shortcuts(self) -> None:
-        """Ctrl+R Run now, Ctrl+P Preview, Esc stops a run, Ctrl+1 to Ctrl+6 open the pages in menu order.
+        """Ctrl+R Run now, Ctrl+P Preview, Esc stops a run, Ctrl+1 to Ctrl+7 open the pages in menu order.
         On a Mac, Qt turns Ctrl into Cmd. Each shows in its button's tooltip."""
         self.shortcuts: dict[str, QShortcut] = {}
 

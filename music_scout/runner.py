@@ -42,6 +42,11 @@ KNOWN_TEMPLATE = (
     "# Artists Music Scout should never recommend, one per line.\n"
     "# Use it for artists you already know but haven't saved on Spotify.\n"
 )
+STOP_SIMILAR_FILE = "stop_similar.txt"
+STOP_SIMILAR_TEMPLATE = (
+    "# Artists Music Scout shouldn't start from, one per line: it won't look for artists similar to them.\n"
+    "# You can still like and play them. The Insights page adds names here; delete a line to undo it.\n"
+)
 FEEDBACK_TEMPLATE = (
     "# Tell Music Scout what you think of artists, one per line:\n"
     "#   + Artist Name    you like them: they become a starting point for finding more\n"
@@ -224,6 +229,11 @@ def execute(paths: Paths, opts: RunOptions, spotify, services: Services, *, toda
         line.strip() for line in read_text_file(DATA / "known_artists.txt", KNOWN_TEMPLATE).splitlines()
         if line.strip() and not line.lstrip().startswith("#")
     )
+    stop_file = DATA / STOP_SIMILAR_FILE      # only there once you've turned an artist off
+    stop_similar = tuple(
+        line.strip() for line in (stop_file.read_text(encoding="utf-8").splitlines() if stop_file.exists() else ())
+        if line.strip() and not line.lstrip().startswith("#")
+    )
     plus, minus = parse_feedback_file(read_text_file(DATA / "feedback.txt", FEEDBACK_TEMPLATE))
     settings = Settings(
         n_seeds=opts.seeds,
@@ -235,6 +245,7 @@ def execute(paths: Paths, opts: RunOptions, spotify, services: Services, *, toda
         repeat_after_days=opts.repeat_after_days,
         lastfm_user=opts.lastfm_user if source.name == "Last.fm" else None,
         extra_known=extra_known,
+        stop_similar=stop_similar,
         preview=opts.dry_run,
         manual_plus=plus,
         manual_minus=minus,

@@ -65,6 +65,7 @@ class Settings:
     lastfm_user: str | None = None
     preview: bool = False               # dry run: don't save long-term changes like the learned cutoff
     extra_known: tuple[str, ...] = ()   # names from data/known_artists.txt
+    stop_similar: tuple[str, ...] = ()  # names from data/stop_similar.txt: never a starting point
     manual_plus: dict = field(default_factory=dict)    # from data/feedback.txt: {key: name}
     manual_minus: dict = field(default_factory=dict)
 
@@ -600,6 +601,12 @@ def run(spotify, source, mb, settings: Settings, history: dict[str, str], today:
                                      **({"retry_wait": retry_wait} if retry_wait is not None else {}))
     if hasattr(library, "save"):
         library.save()
+    stop_keys = {norm(s) for s in settings.stop_similar} - {""}
+    if stop_keys:
+        off = [s for s, _ in seeds if norm(s) in stop_keys]
+        seeds = [(s, w) for s, w in seeds if norm(s) not in stop_keys]
+        if off:
+            log(f"  not starting from {', '.join(off[:8])}: you turned off finding artists like them")
     all_seeds = list(seeds)          # the rest are used only when a playlist comes up short
     seeds = seeds[: settings.n_seeds]
     own_seeds = {s for s, _ in seeds}
@@ -624,12 +631,15 @@ def run(spotify, source, mb, settings: Settings, history: dict[str, str], today:
 
     # ---- learn from earlier Scout playlists ----------------------------------
     hits, misses, blocked = {}, {}, set()
+    start_hits = {}      # the hits that may lead to others: all but the ones you turned off
     result.max_listeners = settings.max_listeners
     progress("learning", 0, 0)
     if feedback is not None:
         result.new_removals = learn_from_feedback(feedback, spotify, library, view, settings, today, log)
         all_hits = feedback.hits(today)
         hits = {k: v[0] for k, v in all_hits.items()}
+        all_hits = {k: v for k, v in all_hits.items() if k not in stop_keys}
+        start_hits = {k: v[0] for k, v in all_hits.items()}
         misses = feedback.misses(today)
         blocked = feedback.blocked()
         seed_keys = {norm(s) for s, _ in seeds}
@@ -671,7 +681,7 @@ def run(spotify, source, mb, settings: Settings, history: dict[str, str], today:
     log(f"Looking for nearby artists on {source.name}...")
     cands = gather_candidates(source, seeds, known | recent | blocked | set(hits) | same_as, log, own_seeds)
     if hits or misses:
-        mark_neighbours(cands, source, hits, misses)
+        mark_neighbours(cands, source, start_hits, misses)
     cands.sort(key=lambda c: c.rank_score, reverse=True)
     # Artists the improved check let through on a re-check go first: they were found near your taste before.
     if first:
@@ -910,7 +920,7 @@ def run(spotify, source, mb, settings: Settings, history: dict[str, str], today:
             checked = {c.key for c in cands} - aside
             wide = gather_candidates(source, more_own, known | recent | blocked | set(hits) | same_as | checked, log)
             if hits or misses:
-                mark_neighbours(wide, source, hits, misses)
+                mark_neighbours(wide, source, start_hits, misses)
             wide.sort(key=lambda c: c.rank_score, reverse=True)
             log(f"  {len(wide)} more new-to-you candidates")
             before, checks_before = len(result.picks), state["checks"]
@@ -961,7 +971,7 @@ def run(spotify, source, mb, settings: Settings, history: dict[str, str], today:
         more_seeds, seen = [], {norm(s) for s, _ in seeds}
         for name, w in (all_seeds[settings.n_seeds: settings.n_seeds + WIDEN_SEEDS]
                         + [(p.candidate.name, 1.0) for p in result.picks]
-                        + [(name, 1.0) for name in list(hits.values())[:MAX_HIT_SEEDS]]):
+                        + [(name, 1.0) for name in list(start_hits.values())[:MAX_HIT_SEEDS]]):
             if norm(name) not in seen:
                 seen.add(norm(name))
                 more_seeds.append((name, w))
@@ -970,7 +980,7 @@ def run(spotify, source, mb, settings: Settings, history: dict[str, str], today:
             wide = gather_candidates(source, more_seeds, known | recent | blocked | set(hits) | same_as | considered,
                                      log, own_seeds | {s for s, _ in all_seeds})
             if hits or misses:
-                mark_neighbours(wide, source, hits, misses)
+                mark_neighbours(wide, source, start_hits, misses)
             wide.sort(key=lambda c: c.rank_score, reverse=True)
             log(f"  {len(wide)} more new-to-you candidates")
             budget = state["checks"] + total * WIDEN_CHECKS

@@ -6,8 +6,9 @@
     likes(paths, feedback, today)        liked, removed and blocked artists
     Opinions(paths.data)                 the "+ Artist" / "- Artist" lines in feedback.txt
     NeverList(paths.data)                known_artists.txt: artists never to recommend
+    StopSimilar(paths.data)              stop_similar.txt: artists not to look for similar artists to
 
-The app only changes feedback.txt and known_artists.txt, the same plain files you can edit by hand; the
+The app only changes feedback.txt, known_artists.txt and stop_similar.txt, plain files you can edit by hand; the
 learning log itself is only ever written by a run.
 """
 from __future__ import annotations
@@ -19,7 +20,7 @@ from pathlib import Path
 
 from . import safeio
 from .feedback import HIT, FeedbackStore, parse_feedback_file
-from .runner import FEEDBACK_TEMPLATE, KNOWN_TEMPLATE
+from .runner import FEEDBACK_TEMPLATE, KNOWN_TEMPLATE, STOP_SIMILAR_FILE, STOP_SIMILAR_TEMPLATE
 from .util import norm
 
 REPORT_RE = re.compile(r"^scout-(\d{4}-\d{2}-\d{2})(-preview)?(?:-(\d+))?\.md$")
@@ -294,14 +295,16 @@ class Opinions:
 class NeverList:
     """data/known_artists.txt: artists never to recommend, one per line."""
 
+    FILE, TEMPLATE = "known_artists.txt", KNOWN_TEMPLATE
+
     def __init__(self, data_dir: Path):
-        self.path = Path(data_dir) / "known_artists.txt"
+        self.path = Path(data_dir) / self.FILE
 
     def _lines(self) -> list[str]:
         try:
             return self.path.read_text(encoding="utf-8").splitlines()
         except FileNotFoundError:
-            return KNOWN_TEMPLATE.splitlines()
+            return self.TEMPLATE.splitlines()
 
     def read(self) -> list[str]:
         return [ln.strip() for ln in self._lines() if ln.strip() and not ln.lstrip().startswith("#")]
@@ -323,6 +326,12 @@ class NeverList:
     def _write(self, lines: list[str]) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         safeio.write_text(self.path, "\n".join(lines) + "\n")
+
+
+class StopSimilar(NeverList):
+    """data/stop_similar.txt: artists Music Scout doesn't start from (Insights: "Stop finding artists like...")."""
+
+    FILE, TEMPLATE = STOP_SIMILAR_FILE, STOP_SIMILAR_TEMPLATE
 
 
 def clean_name(name: str) -> str:

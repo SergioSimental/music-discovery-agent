@@ -68,7 +68,7 @@ def _pump(qapp, seconds=0.0):
 
 
 def test_every_page_opens(window, qapp):
-    for key in ["today", "playlists", "reports", "likes", "appearance", "settings"]:
+    for key in ["today", "playlists", "insights", "reports", "likes", "appearance", "settings"]:
         window.go(key)
         _pump(qapp)
         assert window.stack.currentWidget() is window.pages[key]
@@ -202,7 +202,7 @@ def test_pages_fit_a_small_window_at_large_text(window, qapp):            # U1
     from music_scout.app.theme import Appearance, PRESETS
     window.preview_appearance(Appearance(colours=PRESETS["Light"], size=150, side="icons"), now=True)
     window.resize(900, 600)
-    for key in ["today", "playlists", "reports", "likes", "appearance", "settings"]:
+    for key in ["today", "playlists", "insights", "reports", "likes", "appearance", "settings"]:
         window.go(key)
         _pump(qapp)
         page = window.pages[key]
@@ -595,7 +595,7 @@ def test_keyboard_shortcuts(window, qapp, monkeypatch):                  # A6
     sc["stop"].activated.emit()
     window.worker = None
     assert calls[-1] == "stop"
-    for i, key in enumerate(["today", "playlists", "reports", "likes", "appearance", "settings"], 1):
+    for i, key in enumerate(["today", "playlists", "insights", "reports", "likes", "appearance", "settings"], 1):
         assert sc[key].key() == QKeySequence(f"Ctrl+{i}")
         sc[key].activated.emit()
         assert window.stack.currentWidget() is window.pages[key]
@@ -763,3 +763,134 @@ def test_every_part_of_a_bar_looks_different_in_every_theme():
                 if cb == "greyscale":
                     assert len({stripes for _, stripes in parts.values()}) == 3
     assert [scale_top([_playlist(0, h, 0, 0, 0)]) for h in (1, 6, 12, 20, 25, 100, 130)] == [4, 8, 12, 20, 30, 100, 150]
+
+
+# ---- Insights (v1.1.0) --------------------------------------------------------------------------------------
+
+@pytest.fixture
+def insights_page(window, qapp, monkeypatch):
+    from test_insights import Past
+    from music_scout import insights
+    from music_scout.app import insights_page as mod
+    home = window.ctx.paths.home / "past"
+    past = Past(home)
+    past.add("Good Act", 20, "hits").add("Bad Act", 9, "removed").add("Bad Act", 2, "hits")
+    past.look()
+    monkeypatch.setattr(appdata, "open_feedback", lambda paths: (past.fb, None))
+    real = insights.gather
+
+    def gather(paths, *a, **kw):
+        past.paths.data = paths.data        # turning an artist off writes to the window's own folder
+        return real(past.paths, *a, **kw)
+    monkeypatch.setattr(mod.insights, "gather", gather)
+    window.go("insights")
+    _pump(qapp)
+    return window.pages["insights"]
+
+
+def _buttons(page):
+    from PySide6.QtWidgets import QPushButton
+    return {getattr(b, "texts", [b.text()])[0]: b for b in page.charts.findChildren(QPushButton) if b.isVisible()}
+
+
+def test_insights_shows_the_numbers_and_the_takeaway(insights_page):
+    page = insights_page
+    assert page.c1v.text() == "22 of 31" and page.c2v.text() == "Good Act"
+    assert page.t_starts.title.text() == "9 of your 9 removals came through Bad Act"
+    assert "<b>Try:</b>" in page.t_starts.text.text() and page.t_starts.box.objectName() == "okBox"
+    assert page.t_balance.box.objectName() == "inner"      # not enough to go on: no green box
+    assert list(_buttons(page)) == ["Stop finding artists like Bad Act…"]
+
+
+def test_stopping_asks_first_and_can_be_undone(insights_page, monkeypatch, qapp):
+    from PySide6.QtWidgets import QMessageBox
+    page, stop = insights_page, appdata.StopSimilar(insights_page.ctx.paths.data)
+    seen = {}
+
+    def press(which):
+        def go(box):
+            seen["text"] = box.text() + box.informativeText()
+            next(b for b in box.buttons() if which in b.text()).click()
+            return 0
+        monkeypatch.setattr(QMessageBox, "exec", go)
+    press("Cancel")
+    _buttons(page)["Stop finding artists like Bad Act…"].click()
+    assert stop.read() == [] and "What changes:" in seen["text"] and "What stays the same:" in seen["text"]
+    press("Stop finding them")
+    _buttons(page)["Stop finding artists like Bad Act…"].click()
+    _pump(qapp)
+    assert stop.read() == ["Bad Act"] and list(_buttons(page)) == ["Undo"]
+    _buttons(page)["Undo"].click()
+    _pump(qapp)
+    assert stop.read() == [] and list(_buttons(page)) == ["Stop finding artists like Bad Act…"]
+
+
+def test_insights_fits_a_small_window_at_large_text(insights_page, window, qapp):
+    from music_scout.app.theme import PRESETS, Appearance
+    for size, look in (((900, 600), Appearance(colours=PRESETS["Light"], size=150)), ((1400, 900), Appearance())):
+        window.preview_appearance(look, now=True)
+        window.resize(*size)
+        insights_page.refresh()
+        _pump(qapp)
+        assert insights_page.widget().minimumSizeHint().width() <= insights_page.viewport().width()
+        assert not insights_page.grab().isNull()
+    n = len(insights_page._reflows)
+    insights_page.refresh()
+    assert len(insights_page._reflows) == n                # refreshing doesn't pile up
+
+
+def test_insights_without_playlists_says_so(window, qapp):
+    window.go("insights")
+    page = window.pages["insights"]
+    assert page.charts.isHidden() and page.cards.isHidden() and "after your first run" in page.msg.text()
+
+
+def test_the_cutoff_line_sits_where_it_should(window):
+    from music_scout.app.chart import FansChart
+    from music_scout.insights import FAN_EDGES, FAN_NAMES
+    c = FansChart(window)
+    where = {}
+    for cut in (250_000, 100_000, 500_000, 160_000, 5_000_000, None):
+        c.set_data(list(FAN_NAMES), [(1, 2)] * 6, FAN_EDGES, cut, ("", ""))
+        where[cut] = c.cutoff_at()
+    assert where[250_000] == 5 and where[100_000] == 4 and 4 < where[160_000] < 5 < where[500_000] < 6
+    assert where[5_000_000] == 5.9 and where[None] is None
+
+
+def test_insights_rows_dont_flip_back_to_a_layout_that_doesnt_fit(insights_page, window, qapp):
+    """Dec 26: a stacked row's name is narrower, so asking the row again said side by side would fit after all.
+    Which window widths show it depends on the font, so go through them all."""
+    from music_scout.app.theme import Appearance
+    page = insights_page
+    for size in (100, 150):
+        window.preview_appearance(Appearance(size=size), now=True)
+        page.refresh()
+        # Only the real sizes decide here, not the count of characters, which hides it with some fonts.
+        page._reflows[page._always:] = [(lay, 1, *rest) for lay, _, *rest in page._reflows[page._always:]]
+        for width in range(900, 1500, 20):
+            window.resize(width, 600)
+            _pump(qapp)
+            ways = []
+            for _ in range(3):
+                page.apply_reflow()
+                ways.append([lay.direction() for lay, *_ in page._reflows])
+            assert ways[0] == ways[1] == ways[2], (size, width)
+            _pump(qapp)
+            assert page.widget().minimumSizeHint().width() <= page.viewport().width(), (size, width)
+
+
+def test_a_button_with_a_long_name_never_widens_the_page(window, qapp):
+    from music_scout.app.qtbits import FitButton
+    b = FitButton(["Stop finding artists like The Longest Named Band Ever…", "Stop finding similar artists…", "Stop…"])
+    b.setParent(window)
+    b.show()
+    seen = []
+    for width in (b.sizeHint().width(), 0, 90):
+        fm = b.fontMetrics()
+        width = width or b._around() + fm.horizontalAdvance(b.texts[1]) + 2
+        b.resize(width, 40)
+        _pump(qapp)
+        seen.append(b.text())
+        assert fm.horizontalAdvance(b.text()) <= max(width - b._around(), 20) or width == 90
+    assert seen[:2] == b.texts[:2] and len(seen[2]) <= len("Stop…")
+    assert b.minimumSizeHint().width() == 80 and b.accessibleName() == b.toolTip() == b.texts[0]
