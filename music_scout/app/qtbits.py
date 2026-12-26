@@ -213,6 +213,7 @@ def card(title: str, value: str, sub: str = "") -> tuple[QFrame, QLabel, QLabel]
     s = label(sub, "small")
     lay.addWidget(v)
     lay.addWidget(s)
+    lay.addStretch(1)     # next to a taller card, the spare room goes below: the headings stay in line
     return f, v, s
 
 

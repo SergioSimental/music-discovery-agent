@@ -647,7 +647,7 @@ def test_side_menu_labels_fit_or_say_they_are_shortened(window, qapp):   # R2-U1
             b = window.nav[key]
             assert b.text() == full or (b.text().endswith("…") and full.startswith(b.text()[:-1])), b.text()
             assert full in b.toolTip() and b.accessibleName() == full
-    assert widths[900] == window.MENU_WIDTH                     # a small window keeps its room for the page
+    assert window.MENU_WIDTH <= widths[900] <= window.MENU_SMALL_MAX   # a small window keeps its room for the page
     assert window.MENU_WIDTH <= widths[1500] <= window.MENU_MAX # a wide one grows to fit, up to a limit
     fits = all(window.nav[k].text() == t for k, t in NAV)
     assert fits or widths[1500] == window.MENU_MAX              # shortened only when even the limit is too narrow
@@ -894,3 +894,32 @@ def test_a_button_with_a_long_name_never_widens_the_page(window, qapp):
         assert fm.horizontalAdvance(b.text()) <= max(width - b._around(), 20) or width == 90
     assert seen[:2] == b.texts[:2] and len(seen[2]) <= len("Stop…")
     assert b.minimumSizeHint().width() == 80 and b.accessibleName() == b.toolTip() == b.texts[0]
+
+
+def test_card_headings_line_up_when_one_card_is_taller(insights_page, window, qapp):
+    from PySide6.QtWidgets import QLabel
+    page = insights_page
+    window.resize(1000, 700)
+    page.c1s.setText("A much longer line under the number, which has to wrap onto several more lines here " * 2)
+    page.c2s.setText("Short")
+    _pump(qapp)
+    row = [v.parentWidget() for v in (page.c1v, page.c2v)]
+    tops = [[w.mapTo(page.cards, w.rect().topLeft()).y() for w in c.findChildren(QLabel)[:2]] for c in row]
+    assert page.c1s.height() >= 2 * page.c1s.fontMetrics().height()      # it did wrap, so there's room to spare
+    assert row[0].height() == row[1].height() and tops[0] == tops[1]
+
+
+def test_every_page_fits_a_small_window_at_large_text(window, qapp):
+    """The side menu may take a little more room at large text: no page may end up wider than what's left."""
+    from music_scout.app.theme import Appearance
+    window.preview_appearance(Appearance(size=150), now=True)
+    window.resize(900, 600)
+    fm = window.fontMetrics()
+    fonts = fm.horizontalAdvance("i") != fm.horizontalAdvance("W")
+    for key in window.pages:
+        if key == "appearance" and not fonts:
+            continue      # no fonts at all (Windows, in tests): every letter is a wide box, and its long rows too
+        window.stack.setCurrentWidget(window.pages[key]) if key == "running" else window.go(key)
+        _pump(qapp)
+        page = window.pages[key]
+        assert page.widget().minimumSizeHint().width() <= page.viewport().width(), key

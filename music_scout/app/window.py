@@ -289,11 +289,12 @@ class MainWindow(QMainWindow):
         self._fit_menu()
         QTimer.singleShot(0, self, self._fit_menu)   # again once the new text size has reached the buttons
 
-    MENU_WIDTH, MENU_MAX, WIDE_WINDOW = 220, 300, 1100
+    MENU_WIDTH, MENU_SMALL_MAX, MENU_MAX, WIDE_WINDOW = 220, 240, 300, 1100
 
     def _fit_menu(self) -> None:
         """The side menu fits its longest label (R2-U1). In a wide window it grows up to MENU_MAX; in a smaller
-        one it stays at MENU_WIDTH so the page keeps its room, and a label that doesn't fit ends in "…"
+        one it only grows a little (MENU_SMALL_MAX: enough for "Likes and dislikes" at 150% text) so the page
+        keeps its room, and a label that still doesn't fit ends in "…"
         (the full name is in its tooltip and is what a screen reader says)."""
         if self.appearance.side == "icons":
             self.sidebar.setFixedWidth(64)
@@ -307,7 +308,8 @@ class MainWindow(QMainWindow):
             fm = b.fontMetrics()
             chrome[key] = b.sizeHint().width() - fm.horizontalAdvance(b.text())   # icon, padding, border
             need = max(need, chrome[key] + fm.horizontalAdvance(text) + side_pad + 4)   # + rounding slack
-        width = min(max(need, self.MENU_WIDTH), self.MENU_MAX) if self.width() >= self.WIDE_WINDOW else self.MENU_WIDTH
+        most = self.MENU_MAX if self.width() >= self.WIDE_WINDOW else self.MENU_SMALL_MAX
+        width = min(max(need, self.MENU_WIDTH), most)
         self.sidebar.setFixedWidth(width)
         for key, text in NAV:
             b = self.nav[key]
