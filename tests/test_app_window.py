@@ -668,3 +668,98 @@ def test_wizard_text_and_reports_use_american_spelling(tmp_path):
     res = run(FakeSpotify(), FakeSource(), FakeMB(), Settings(n_artists=2, tracks_per_artist=1), {}, TODAY, **QUIET)
     text = write_report(res, tmp_path / "r.md", TODAY, None).read_text(encoding="utf-8").lower()
     assert "spotify favorites" in text and not [b for b in BRITISH if b in text]
+
+
+# ---- Hits over time (v1.1.0) ------------------------------------------------------------------------------
+
+def _playlist(days_ago, hits=11, some=1, removed=2, waiting=6, no_interest=0):
+    return appdata.PlaylistRow(f"p{days_ago}", dt.date(2026, 12, 22) - dt.timedelta(days=days_ago),
+                               hits + some + removed + waiting + no_interest, [f"A{i}" for i in range(hits)],
+                               some, removed, waiting, no_interest)
+
+
+@pytest.fixture
+def playlists(window, qapp, monkeypatch):
+    """The Past playlists page, holding whatever rows the test asks for."""
+    class Log:
+        data = {"playlists": [], "artists": {}}
+    monkeypatch.setattr(appdata, "open_feedback", lambda paths: (Log, None))
+
+    def show(rows, size=(1280, 900)):
+        monkeypatch.setattr(appdata, "playlist_rows", lambda fb, today: rows)
+        window.resize(*size)
+        window.go("playlists")
+        window.pages["playlists"].refresh()
+        _pump(qapp)
+        return window.pages["playlists"]
+    return show
+
+
+def _click(chart, i):
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+    QTest.mouseClick(chart, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+                     chart.column(chart.visible_rows().index(i)).center().toPoint())
+
+
+def test_chart_and_table_choose_the_same_playlist(playlists, qapp):
+    page = playlists([_playlist(i) for i in range(6)])
+    assert page.chart.visible_rows() == [5, 4, 3, 2, 1, 0] and page.chart.selected == 0   # oldest on the left
+    _click(page.chart, 4)
+    assert page._sel.playlist_id == "p4" and page.chart.selected == 4
+    page.table.selectRow(2)
+    assert page.chart.selected == 2 and "11 hits" in page.chart.accessibleDescription()
+    assert page.older.isHidden() and page.newer.isHidden()   # everything fits
+
+
+def test_older_and_newer_move_through_a_long_history(playlists, qapp):
+    page = playlists([_playlist(3 * i) for i in range(40)])
+    c = page.chart
+    n = c.per_page()
+    assert 5 <= n <= 15 and not page.older.isHidden() and page.older.isEnabled() and not page.newer.isEnabled()
+    page.older.click()
+    assert c.visible_rows() == list(range(2 * n - 1, n - 1, -1)) and page.newer.isEnabled()
+    page.window().resize(1270, 900)
+    _pump(qapp)
+    assert c.first == n                       # a resize doesn't jump back to the chosen one
+    page.table.selectRow(39)                  # chosen in the table: the chart goes there
+    assert 39 in c.visible_rows() and not page.older.isEnabled()
+
+
+def test_the_chart_works_from_the_keyboard(playlists, qapp):
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+    page = playlists([_playlist(i) for i in range(30)])
+    for key, want in ((Qt.Key.Key_Left, 1), (Qt.Key.Key_Left, 2), (Qt.Key.Key_Right, 1), (Qt.Key.Key_Home, 29),
+                      (Qt.Key.Key_Left, 29), (Qt.Key.Key_End, 0), (Qt.Key.Key_Right, 0)):
+        QTest.keyClick(page.chart, key)
+        assert page.chart.selected == want and page._sel is page._rows[want]
+        assert want in page.chart.visible_rows()
+
+
+def test_no_playlists_no_chart_and_odd_ones_draw(playlists, qapp):
+    page = playlists([])
+    assert page.chart_panel.isHidden()
+    page = playlists([_playlist(0, 0, 0, 0, 0), _playlist(1, 0, 0, 0, 1), _playlist(2, 60, 0, 1, 0, 30)])
+    assert not page.chart_panel.isHidden() and not page.chart.grab().isNull()
+
+
+def test_no_interest_is_in_the_legend_only_once_there_is_some(playlists, qapp):
+    page = playlists([_playlist(0)])
+    assert "no_interest" not in [k for k, *_ in page.chart._legend()]
+    page = playlists([_playlist(0), _playlist(40, waiting=0, no_interest=6)])
+    assert "no_interest" in [k for k, *_ in page.chart._legend()]
+    assert "6 no interest" in page.chart.describe(1) and "waiting" not in page.chart.describe(1)
+
+
+def test_every_part_of_a_bar_looks_different_in_every_theme():
+    from music_scout.app.chart import part_colours, scale_top
+    from music_scout.app.theme import COLOUR_BLIND, PRESETS, Appearance, palette
+    for c in PRESETS.values():
+        for cb in COLOUR_BLIND:
+            for hc in (False, True):
+                parts = part_colours(palette(Appearance(colours=c, colour_blind=cb, high_contrast=hc)))
+                assert len(set(parts.values())) == 5, (c, cb, hc)
+                if cb == "greyscale":
+                    assert len({stripes for _, stripes in parts.values()}) == 3
+    assert [scale_top([_playlist(0, h, 0, 0, 0)]) for h in (1, 6, 12, 20, 25, 100, 130)] == [4, 8, 12, 20, 30, 100, 150]

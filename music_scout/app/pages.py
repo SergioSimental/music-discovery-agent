@@ -16,6 +16,7 @@ from .. import appdata
 from ..runner import DISCOGS_KEY
 from ..settings import client_id_problem, redirect_problem
 from . import mac
+from .chart import HitsChart
 from .qtbits import Elided, ResponsiveGrid, Segmented, button, button_row, card, check_with_note, frame, label, open_link, open_path
 
 
@@ -494,6 +495,31 @@ class PlaylistsPage(Page):
         c3, self.c3v, self.c3s = card("Best recent playlist", "–")
         self.cards = ResponsiveGrid([c1, c2, c3], 22, max_cols=3, spacing=6)   # stacks when narrow
         self.body.addWidget(self.cards)
+        self.chart_panel, cl = frame("panel")
+        head = QBoxLayout(QBoxLayout.Direction.LeftToRight)
+        head.setSpacing(8)
+        titles = QVBoxLayout()
+        titles.setSpacing(2)
+        titles.addWidget(label("Hits over time", "h2"))
+        titles.addWidget(label("Artists in each playlist. The number on top is how many were hits. "
+                               "Click a playlist to select it.", "small"))
+        head.addLayout(titles, 1)
+        self.older = button("‹ Older", slot=lambda: self.chart.older())
+        self.newer = button("Newer ›", slot=lambda: self.chart.newer())
+        pager = QHBoxLayout()
+        pager.setSpacing(8)
+        for b in (self.older, self.newer):
+            pager.addWidget(b)
+        pager.addStretch(1)
+        head.addLayout(pager)
+        head.setAlignment(pager, Qt.AlignmentFlag.AlignTop)
+        cl.addLayout(head)
+        self.reflow(head, 60)
+        self.chart = HitsChart(win, _date)
+        self.chart.picked.connect(lambda i: self.table.selectRow(i))
+        self.chart.paged.connect(self._paged)
+        cl.addWidget(self.chart)
+        self.body.addWidget(self.chart_panel)
         row = QBoxLayout(QBoxLayout.Direction.LeftToRight)
         row.setSpacing(16)
         self.table = QTableWidget(0, 6)
@@ -529,10 +555,19 @@ class PlaylistsPage(Page):
         self.body.addWidget(self.msg)
         self._rows, self._sel = [], None
 
+    def _paged(self) -> None:
+        """Older and Newer only show when the chart can't hold every playlist."""
+        more = self.chart.can_older or self.chart.can_newer
+        for b, on in ((self.older, self.chart.can_older), (self.newer, self.chart.can_newer)):
+            b.setVisible(more)
+            b.setEnabled(on)
+
     def refresh(self) -> None:
         fb, why = appdata.open_feedback(self.ctx.paths)
         today = dt.date.today()
         self._rows = appdata.playlist_rows(fb, today) if fb else []
+        self.chart_panel.setVisible(bool(self._rows))
+        self.chart.set_rows(self._rows)
         self.msg.setText(why or "")
         self.msg.setVisible(bool(why))
         self.cards.setVisible(self.win.appearance.show_cards)
@@ -555,6 +590,7 @@ class PlaylistsPage(Page):
                 self.table.setItem(i, j, it)
         if self._rows:
             self.table.selectRow(0)
+            self._show()   # the first row may be chosen already, and then the table doesn't say so
         else:
             self._sel = None
             self.s_title.setText("No playlists yet")
@@ -567,6 +603,7 @@ class PlaylistsPage(Page):
         rows = self.table.selectionModel().selectedRows()
         if not rows or rows[0].row() >= len(self._rows):
             return
+        self.chart.select(rows[0].row())
         r = self._sel = self._rows[rows[0].row()]
         self.s_title.setText(f"Scout · {_date(r.created)}")
         self.s_nums.setText(f"{len(r.hits)} hits · {r.some_interest} some interest · {r.removed} removed · "
