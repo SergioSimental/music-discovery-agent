@@ -12,12 +12,13 @@ from PySide6.QtWidgets import (QAbstractItemView, QBoxLayout, QComboBox, QFrame,
                                QMessageBox, QPlainTextEdit, QProgressBar, QScrollArea, QSlider, QSpinBox,
                                QTableWidget, QTableWidgetItem, QTextBrowser, QVBoxLayout, QWidget)
 
-from .. import appdata
+from .. import appdata, insights
 from ..runner import DISCOGS_KEY
 from ..settings import client_id_problem, redirect_problem
 from . import mac
 from .chart import HitsChart
 from .qtbits import Elided, ResponsiveGrid, Segmented, button, button_row, card, check_with_note, frame, label, open_link, open_path
+from .why_removed import WhyRemoved
 
 
 class Page(QScrollArea):
@@ -278,7 +279,8 @@ class TodayPage(Page):
         last = next((r for r in rows if r.created < today), rows[0] if rows else None)
         if last:
             self.c1v.setText(f"{_date(last.created)} · {len(last.hits)} of {last.artists} hits")
-            self.c1s.setText(f"{last.removed} removed · {last.waiting} waiting for a reaction")
+            self.c1s.setText(f"{last.removed} removed · {last.heard} heard, no reaction · "
+                             f"{last.unheard} not heard yet")
         else:
             self.c1v.setText("–")
             self.c1s.setText("Shows here once you've made a playlist")
@@ -525,7 +527,10 @@ class PlaylistsPage(Page):
         row = QBoxLayout(QBoxLayout.Direction.LeftToRight)
         row.setSpacing(16)
         self.table = QTableWidget(0, 6)
-        self.table.setHorizontalHeaderLabels(["Playlist", "Artists", "Hits", "Removed", "Waiting", "No interest"])
+        self.table.setHorizontalHeaderLabels(["Playlist", "Artists", "Hits", "Removed", "Heard,\nno reaction",
+                                              "Not heard\nyet"])
+        self.table.horizontalHeaderItem(4).setToolTip("You played a song from the playlist, and nothing since")
+        self.table.horizontalHeaderItem(5).setToolTip("No play recorded. Spotify may not report a song you skip quickly.")
         self.table.verticalHeader().setVisible(False)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
@@ -533,6 +538,8 @@ class PlaylistsPage(Page):
         self.table.setShowGrid(False)
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        # Headings are never cut off: below this width per column the table scrolls sideways instead.
+        self.table.horizontalHeader().setMinimumSectionSize(self.fontMetrics().averageCharWidth() * 12)
         self.table.itemSelectionChanged.connect(self._show)
         self.table.setMinimumHeight(300)
         row.addWidget(self.table, 3)
@@ -552,7 +559,7 @@ class PlaylistsPage(Page):
         sl.addWidget(self.s_report)
         row.addWidget(side, 1)
         self.body.addLayout(row, 1)
-        self.reflow(row, 100, lambda narrow: self.side.setMaximumWidth(16777215 if narrow else 360))
+        self.reflow(row, 125, lambda narrow: self.side.setMaximumWidth(16777215 if narrow else 360))
         self.msg = label("", "muted")
         self.body.addWidget(self.msg)
         self._rows, self._sel = [], None
@@ -584,7 +591,7 @@ class PlaylistsPage(Page):
         self.table.setRowCount(len(self._rows))
         for i, r in enumerate(self._rows):
             vals = [f"Scout · {_date(r.created)}" + (" (new today)" if r.created == today else ""), str(r.artists),
-                    str(len(r.hits)), str(r.removed), str(r.waiting), str(r.no_interest)]
+                    str(len(r.hits)), str(r.removed), str(r.heard), str(r.unheard)]
             for j, v in enumerate(vals):
                 it = QTableWidgetItem(v)
                 if j:
@@ -609,7 +616,7 @@ class PlaylistsPage(Page):
         r = self._sel = self._rows[rows[0].row()]
         self.s_title.setText(f"Scout · {_date(r.created)}")
         self.s_nums.setText(f"{len(r.hits)} hits · {r.some_interest} some interest · {r.removed} removed · "
-                            f"{r.waiting} waiting · {r.no_interest} no interest")
+                            f"{r.heard} heard, no reaction · {r.unheard} not heard yet")
         self.s_hits.setText("Hits: " + ", ".join(r.hits) if r.hits else "No hits yet.")
         self.s_open.setEnabled(True)
         self.s_report.setEnabled(self._report_for(r) is not None)
@@ -847,12 +854,14 @@ class LikesPage(Page):
         self.body.addWidget(self.msg)
         row = QBoxLayout(QBoxLayout.Direction.LeftToRight)
         row.setSpacing(16)
+        self.why = WhyRemoved(self)
+        self.body.insertWidget(self.body.count() - 1, self.why)
         self.liked = ArtistList("Liked", "Artists from your playlists that you liked, saved, followed or kept "
                                 "playing. Select one or more to change your mind.", "Not for me", self._not_for_me,
                                 searchable=True, empty_text="No liked artists yet. They appear after you react "
                                                             "to a Scout playlist.")
-        self.nope = ArtistList("Not for me", "You removed one of their tracks or marked them. They won't be "
-                               "suggested again.", "Allow again", self._allow, searchable=True,
+        self.nope = ArtistList("Not for me", "Artists you marked, and ones you removed without a reason. They won't "
+                               "be suggested again.", "Allow again", self._allow, searchable=True,
                                empty_text="No artists marked as not for you.")
         never = QFrame()
         never.setObjectName("panel")
@@ -882,11 +891,13 @@ class LikesPage(Page):
 
     def refresh(self) -> None:
         data, why = appdata.likes_cached(self.ctx.paths, dt.date.today())
+        fb, _ = appdata.open_feedback(self.ctx.paths)
+        self.why.set_items(insights.unanswered(self.ctx.paths, fb) if fb else [])
         self.msg.setText(why or "")
         self.msg.setVisible(bool(why))
         self.cards.setVisible(self.win.appearance.show_cards)
         self.c1v.setText(str(len(data.liked)))
-        self.c2v.setText(str(len(data.not_for_me)))
+        self.c2v.setText(str(sum(not r.unanswered for r in data.not_for_me)))
         self.c3v.setText(str(len(data.never)))
         def picked(iso: str) -> str:
             try:

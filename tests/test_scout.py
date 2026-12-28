@@ -536,7 +536,7 @@ def test_one_play_through_is_not_a_reaction(tmp_path):
     fb = scout_store(tmp_path)
     fb.observe_plays([play("u:l1", "Lush", "2026-12-09T10:00:00Z", "pl1")], {"pl1"}, TODAY)
     [row] = fb.playlist_stats(TODAY)
-    assert row["waiting"] == 3 and row["some_interest"] == 0
+    assert row["heard"] == 1 and row["unheard"] == 2 and row["some_interest"] == 0
 
 
 def test_removing_a_track_is_a_thumbs_down_and_blocks(tmp_path):
@@ -624,9 +624,9 @@ def test_playlist_stats_add_up(tmp_path):
     fb.observe_library(view(followed={"whirr"}), TODAY)
     fb.observe_playlist("pl1", "s2", ["u:w1", "u:w2", "u:h1", "u:h2", "u:l1"], TODAY)
     old, new = fb.playlist_stats(TODAY)
-    assert old["hits"] == ["Whirr"] and old["removed"] == 1 and old["removed_tracks"] == 1 and old["no_interest"] == 1
-    assert old["hits"].__len__() + old["some_interest"] + old["removed"] + old["waiting"] + old["no_interest"] == old["artists"]
-    assert new["age"] == 0 and new["waiting"] == 1
+    assert old["hits"] == ["Whirr"] and old["removed"] == 1 and old["removed_tracks"] == 1 and old["unheard"] == 1
+    assert old["hits"].__len__() + old["some_interest"] + old["removed"] + old["heard"] + old["unheard"] == old["artists"]
+    assert new["age"] == 0 and new["unheard"] == 1
 
 
 # ================================================================= the agent loop
@@ -993,10 +993,13 @@ def test_learning_loop_end_to_end(tmp_path):
     picked2 = [p.candidate.name for p in week2.picks]
     assert week2.new_removals == 1 and week2.hit_seeds == ["Whirr"]      # only the follow made a hit
     assert "Fleshwater" in picked2 and "Hatchie" not in picked2
-    alvvays = next((p.candidate for p in week2.picks if p.candidate.name == "Alvvays"), None)
-    assert alvvays is None or alvvays.near_misses == ["Hatchie"]
+    alvvays = next(p.candidate for p in week2.picks if p.candidate.name == "Alvvays")
+    assert alvvays.near_misses == []                 # no reason given for the removal: nothing is learned from it
+    assert fb.misses(day) == {} and "hatchie" in fb.blocked()
+    fb.data["artists"]["hatchie"]["signals"]["manual_minus"] = day.isoformat()       # "Not for me"
+    assert fb.misses(day) == {"hatchie": "Hatchie"} and fb.misses(day, known={"hatchie"}) == {}
     text = write_report(week2, tmp_path / "r.md", day, None, fb).read_text(encoding="utf-8")
-    assert "| Playlist | Age | Artists | Hits | Some interest | Removed | Waiting | No interest |" in text
+    assert "| Playlist | Age | Artists | Hits | Some interest | Removed | Heard, no reaction | Not heard yet |" in text
     assert "past Scout discoveries you liked: Whirr" in text
 
 

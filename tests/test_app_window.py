@@ -672,10 +672,10 @@ def test_wizard_text_and_reports_use_american_spelling(tmp_path):
 
 # ---- Hits over time (v1.1.0) ------------------------------------------------------------------------------
 
-def _playlist(days_ago, hits=11, some=1, removed=2, waiting=6, no_interest=0):
+def _playlist(days_ago, hits=11, some=1, removed=2, heard=2, unheard=4):
     return appdata.PlaylistRow(f"p{days_ago}", dt.date(2026, 12, 22) - dt.timedelta(days=days_ago),
-                               hits + some + removed + waiting + no_interest, [f"A{i}" for i in range(hits)],
-                               some, removed, waiting, no_interest)
+                               hits + some + removed + heard + unheard, [f"A{i}" for i in range(hits)],
+                               some, removed, heard, unheard)
 
 
 @pytest.fixture
@@ -744,12 +744,70 @@ def test_no_playlists_no_chart_and_odd_ones_draw(playlists, qapp):
     assert not page.chart_panel.isHidden() and not page.chart.grab().isNull()
 
 
-def test_no_interest_is_in_the_legend_only_once_there_is_some(playlists, qapp):
-    page = playlists([_playlist(0)])
-    assert "no_interest" not in [k for k, *_ in page.chart._legend()]
-    page = playlists([_playlist(0), _playlist(40, waiting=0, no_interest=6)])
-    assert "no_interest" in [k for k, *_ in page.chart._legend()]
-    assert "6 no interest" in page.chart.describe(1) and "waiting" not in page.chart.describe(1)
+def test_heard_and_not_heard_are_separate_everywhere(playlists, qapp):
+    page = playlists([_playlist(0), _playlist(40, heard=6, unheard=0)])
+    assert [name for _, name, *_ in page.chart._legend()][2:4] == ["Heard, no reaction", "Not heard yet"]
+    assert "6 heard, no reaction" in page.chart.describe(1) and "not heard" not in page.chart.describe(1)
+    assert [page.table.item(0, i).text() for i in (4, 5)] == ["2", "4"]
+    assert "2 heard, no reaction · 4 not heard yet" in page.s_nums.text()
+
+
+@pytest.fixture
+def removals(window, qapp, monkeypatch):
+    """A window whose log has seven removed artists without a reason."""
+    from test_insights import Past
+    past = Past(window.ctx.paths.home / "past")
+    past.add("Bad Act", 5, "removed").add("Good Act", 2, "removed").add("Good Act", 3, "hits").look()
+    for name in ("data", "reports", "cache"):
+        monkeypatch.setattr(type(window.ctx.paths), name, property(lambda _, p=getattr(past.paths, name): p))
+    monkeypatch.setattr(appdata, "open_feedback", lambda paths: (past.fb, None))
+    window.show()
+    window.go("likes")
+    _pump(qapp)
+    return window
+
+
+def test_likes_asks_why_you_removed_someone_a_page_at_a_time(removals, qapp):
+    win, box, data = removals, removals.pages["likes"].why, removals.ctx.paths.data
+    assert not hasattr(win.pages["today"], "why")                  # only in Likes and dislikes
+    assert box.isVisible() and box.head.text() == "You removed 7 artists from your Dec 20 playlist. Why?"
+    keys = [r.key for r in box.items]
+    assert list(box.rows) == keys[:5] and box.where.text() == "Page 1 of 2"
+    assert not box.back.isEnabled() and not box.save_btn.isEnabled()
+    a, b, c = keys[:3]
+    box.rows[a][2][appdata.NOT_FOR_ME].click()
+    box.rows[c][2][appdata.KNOWN].click()
+    box.rows[c][2][appdata.KNOWN].click()              # again: takes it back
+    assert "counts against" in box.rows[a][1].text() and "No answer yet" in box.rows[c][1].text()
+    box.next.click()
+    assert list(box.rows) == keys[5:] and not box.next.isEnabled()
+    box.rows[keys[6]][2][appdata.KNOWN].click()
+    box.back.click()
+    win.pages["likes"].refresh()                       # picked but not saved: kept, and nothing written
+    assert box.rows[a][2][appdata.NOT_FOR_ME].isChecked() and box.picked.text() == "2 of 7 answered"
+    assert not (data / "feedback.txt").exists() and not (data / "known_artists.txt").exists()
+    box.next.click()
+    box.save_btn.click()                               # both pages are saved, and there's one page left
+    _pump(qapp)
+    assert list(appdata.Opinions(data).read()[1]) == [a] and len(appdata.NeverList(data).read()) == 1
+    assert [r.key for r in box.items] == list(box.rows) == keys[1:6] and not box.pager.isVisible()
+    box.all_btn.click()
+    box.save_btn.click()
+    assert len(appdata.Opinions(data).read()[1]) == 6 and not box.isVisible()
+
+
+def test_why_removed_fits_a_small_window_at_large_text(removals, window, qapp):
+    from music_scout.app.theme import Appearance
+    for size, look in (((900, 600), Appearance(size=150)), ((1400, 900), Appearance())):
+        window.preview_appearance(look, now=True)
+        window.resize(*size)
+        _pump(qapp)
+        page = window.pages["likes"]
+        assert page.widget().minimumSizeHint().width() <= page.viewport().width(), size
+        n = len(page._reflows)
+        page.why.turn(1)
+        page.why.turn(-1)
+        assert len(page._reflows) == n                 # turning pages doesn't pile up
 
 
 def test_every_part_of_a_bar_looks_different_in_every_theme():
@@ -762,7 +820,7 @@ def test_every_part_of_a_bar_looks_different_in_every_theme():
                 assert len(set(parts.values())) == 5, (c, cb, hc)
                 if cb == "greyscale":
                     assert len({stripes for _, stripes in parts.values()}) == 3
-    assert [scale_top([_playlist(0, h, 0, 0, 0)]) for h in (1, 6, 12, 20, 25, 100, 130)] == [4, 8, 12, 20, 30, 100, 150]
+    assert [scale_top([_playlist(0, h, 0, 0, 0, 0)]) for h in (1, 6, 12, 20, 25, 100, 130)] == [4, 8, 12, 20, 30, 100, 150]
 
 
 # ---- Insights (v1.1.0) --------------------------------------------------------------------------------------
@@ -774,8 +832,10 @@ def insights_page(window, qapp, monkeypatch):
     from music_scout.app import insights_page as mod
     home = window.ctx.paths.home / "past"
     past = Past(home)
-    past.add("Good Act", 20, "hits").add("Bad Act", 9, "removed").add("Bad Act", 2, "hits")
+    past.add("Good Act", 20, "hits").add("Bad Act", 9, "nope").add("Bad Act", 2, "hits")
     past.look()
+    window.ctx.paths.data.mkdir(parents=True, exist_ok=True)
+    (window.ctx.paths.data / "feedback.txt").write_bytes((past.paths.data / "feedback.txt").read_bytes())
     monkeypatch.setattr(appdata, "open_feedback", lambda paths: (past.fb, None))
     real = insights.gather
 
@@ -796,7 +856,7 @@ def _buttons(page):
 def test_insights_shows_the_numbers_and_the_takeaway(insights_page):
     page = insights_page
     assert page.c1v.text() == "22 of 31" and page.c2v.text() == "Good Act"
-    assert page.t_starts.title.text() == "9 of your 9 removals came through Bad Act"
+    assert page.t_starts.title.text() == "9 of the 9 artists you marked “Not for me” came through Bad Act"
     assert "<b>Try:</b>" in page.t_starts.text.text() and page.t_starts.box.objectName() == "okBox"
     assert page.t_balance.box.objectName() == "inner"      # not enough to go on: no green box
     assert list(_buttons(page)) == ["Stop finding artists like Bad Act…"]

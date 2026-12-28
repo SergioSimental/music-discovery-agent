@@ -15,8 +15,8 @@ from .theme import focus_colour, mix
 MAX_BARS = 15        # playlists shown at once; Older and Newer move through the rest
 PLOT = 170           # px: the height of the tallest bar
 GAP = 2              # px between the parts of a bar
-PARTS = (("hits", "Hits"), ("some_interest", "Some interest"), ("waiting", "Waiting"),
-         ("no_interest", "No interest"), ("removed", "Removed"))     # bottom of the bar first
+PARTS = (("hits", "Hits"), ("some_interest", "Some interest"), ("heard", "Heard, no reaction"),
+         ("unheard", "Not heard yet"), ("removed", "Removed"))     # bottom of the bar first
 
 
 def counts(row) -> dict[str, int]:
@@ -31,11 +31,12 @@ def scale_top(rows) -> int:
 
 
 def part_colours(p) -> dict[str, tuple[str, str]]:
-    """{part: (color, stripes)}. Stripes tell parts apart where the color alone can't: "thin" is a dim part with
-    light lines (no interest), "bold" a bright one with dark lines the other way (removed, in greyscale)."""
+    """{part: (color, style)}. A style tells parts apart where the color alone can't: "outline" is an empty box
+    (not heard yet: nothing to show), "bold" has dark lines across it (removed, in greyscale)."""
     some = mix(p.liked, p.surface, 0.45)
     return {"hits": (p.liked, ""), "some_interest": (some, ""),
-            "waiting": (mix(p.surface, p.text, 0.28), ""), "no_interest": (mix(p.surface, p.text, 0.45), "thin"),
+            "heard": (mix(p.surface, p.text, 0.28 if _grey(some) else 0.42), ""),
+            "unheard": (mix(p.surface, p.text, 0.55), "outline"),
             "removed": (p.disliked, "bold" if _grey(some) and _grey(p.disliked) else "")}
 
 
@@ -125,12 +126,9 @@ class HitsChart(QWidget):
         return max(self.width() - self._left(), 1)
 
     def _legend(self) -> list[tuple[str, str, float, int]]:
-        """(part, name, x, line) for each part of the legend, wrapped to the width. "No interest" only shows
-        once there is some: it takes four weeks without a reaction."""
+        """(part, name, x, line) for each part of the legend, wrapped to the width."""
         fm, x, line, out = self.fontMetrics(), 0.0, 0, []
         for k, name in PARTS:
-            if k == "no_interest" and not any(r.no_interest for r in self.rows):
-                continue
             w = 16 + fm.horizontalAdvance(name)
             if x and x + w > self.width():
                 x, line = 0.0, line + 1
@@ -221,11 +219,19 @@ class HitsChart(QWidget):
 
     # ---- drawing --------------------------------------------------------------------------------------------
     @staticmethod
-    def _fill(q: QPainter, shape: QPainterPath, colour: str, stripes: str, surface: str) -> None:
-        q.fillPath(shape, QColor(mix(surface, colour, 0.35) if stripes == "thin" else colour))
-        if stripes:
-            q.fillPath(shape, QBrush(QColor(colour if stripes == "thin" else surface),
-                                     Qt.BrushStyle.BDiagPattern if stripes == "thin" else Qt.BrushStyle.FDiagPattern))
+    def _fill(q: QPainter, shape: QPainterPath, colour: str, style: str, surface: str) -> None:
+        if style == "outline":
+            r = shape.boundingRect()
+            if min(r.width(), r.height()) > 3:       # the line goes inside the shape, so the bars keep their size
+                q.save()
+                q.setClipPath(shape)
+                q.setPen(QPen(QColor(colour), 2.4))
+                q.drawPath(shape)
+                q.restore()
+                return
+        q.fillPath(shape, QColor(colour))
+        if style == "bold":
+            q.fillPath(shape, QBrush(QColor(surface), Qt.BrushStyle.FDiagPattern))
 
     def paintEvent(self, _):
         p, q = self.win.palette, QPainter(self)
@@ -440,7 +446,7 @@ class FansChart(QWidget):
         for i, (hits, n) in enumerate(self.bars):
             width = min(col * 0.5, 40)
             x, y = (i + 0.5) * col - width / 2, float(base)
-            shown = [(k, c) for k, c in (("hits", hits), ("waiting", n - hits)) if c]
+            shown = [(k, c) for k, c in (("hits", hits), ("heard", n - hits)) if c]
             for j, (k, c) in enumerate(shown):
                 tall = self.PLOT * c / most
                 seg = QRectF(x, y - tall, width, max(tall - (GAP if j else 0), 1))

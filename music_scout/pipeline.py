@@ -640,7 +640,7 @@ def run(spotify, source, mb, settings: Settings, history: dict[str, str], today:
         hits = {k: v[0] for k, v in all_hits.items()}
         all_hits = {k: v for k, v in all_hits.items() if k not in stop_keys}
         start_hits = {k: v[0] for k, v in all_hits.items()}
-        misses = feedback.misses(today)
+        misses = feedback.misses(today, known={norm(n) for n in settings.extra_known})
         blocked = feedback.blocked()
         seed_keys = {norm(s) for s, _ in seeds}
         for key, (name, aff) in list(all_hits.items())[:MAX_HIT_SEEDS]:

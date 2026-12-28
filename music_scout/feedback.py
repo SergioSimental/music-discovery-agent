@@ -601,9 +601,13 @@ class FeedbackStore:
                 out[key] = (a["name"], aff)
         return dict(sorted(out.items(), key=lambda kv: -kv[1][1]))
 
-    def misses(self, today: dt.date, limit: int = 30) -> dict[str, str]:
+    def misses(self, today: dt.date, limit: int = 30, known=()) -> dict[str, str]:
+        """Artists that didn't work for you: similar ones rank lower. A removed track alone doesn't say why, so it
+        only counts once you've said "Not for me" (a '-' line in feedback.txt). known: keys of artists you already
+        know; removing one of those says nothing about your taste."""
         rows = [(max(a["recommended"] or [""]), key, a["name"]) for key, a in self.data["artists"].items()
-                if self.affinity(key, today) <= MISS]
+                if self.affinity(key, today) <= MISS and key not in known
+                and (not a["removed"] or "manual_minus" in a["signals"])]
         return {key: name for _, key, name in sorted(rows, reverse=True)[:limit]}
 
     def second_chances(self, today: dt.date, min_days: int = 7, max_times: int = SECOND_CHANCE_MAX) -> list[dict]:
@@ -700,14 +704,16 @@ class FeedbackStore:
         return explain_cutoff(info)
 
     def playlist_stats(self, today: dt.date, last: int = 4) -> list[dict]:
-        """Each artist in a playlist lands in exactly one group, so the groups add up to the artist count."""
+        """Each artist in a playlist lands in exactly one group, so the groups add up to the artist count.
+        heard: you played a song from the playlist, and nothing since. unheard: no play recorded (Spotify doesn't
+        report a song you skip quickly)."""
         out = []
         for p in [p for p in self.data["playlists"] if not p.get("gone")][-last:]:
             age = (today - _d(p["created"])).days
             artists = list(dict.fromkeys(t["artist"] for t in p["tracks"]))
             uris = {t["uri"] for t in p["tracks"]}
             row = {"created": p["created"], "age": age, "artists": len(artists), "hits": [], "some_interest": 0,
-                   "removed": 0, "removed_tracks": 0, "waiting": 0, "no_interest": 0}
+                   "removed": 0, "removed_tracks": 0, "heard": 0, "unheard": 0}
             for k in artists:
                 a = self.data["artists"].get(k, {})
                 removed_here = [u for u in a.get("removed", {}) if u in uris]
@@ -718,10 +724,10 @@ class FeedbackStore:
                     row["hits"].append(a.get("name", k))
                 elif a.get("ever_positive"):
                     row["some_interest"] += 1
-                elif age < NO_REACTION_DAYS:
-                    row["waiting"] += 1
+                elif any(a.get("scout_plays", {}).values()):
+                    row["heard"] += 1
                 else:
-                    row["no_interest"] += 1
+                    row["unheard"] += 1
             out.append(row)
         return out
 

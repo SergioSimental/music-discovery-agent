@@ -15,14 +15,13 @@ from dataclasses import dataclass, field
 from statistics import median
 
 from . import safeio
-from .appdata import StopSimilar, _stamp, list_reports, parse_report, read_report
+from .appdata import NeverList, Opinions, StopSimilar, _stamp, list_reports, parse_report, read_report
 from .util import norm
 
 JUDGE_AFTER = 8        # reactions before a starting artist is called good or bad
 BEST_SHOWN = 5
 MIN_GROUP = 20         # artists needed on each side of a comparison
 CLEAR = 2.0            # how many standard errors apart two hit rates must be
-STATES = ("hits", "some", "waiting", "removed")
 FAN_EDGES = (1_000, 5_000, 25_000, 100_000, 250_000)
 FAN_NAMES = ("Under 1k", "1k–5k", "5k–25k", "25k–100k", "100k–250k", "Over 250k")
 FAN_SPLITS = (1_000, 5_000, 25_000)
@@ -33,23 +32,35 @@ class Tally:
     """How many artists became what."""
     hits: int = 0
     some: int = 0
-    waiting: int = 0        # no reaction yet
+    heard: int = 0          # played, nothing since
+    unheard: int = 0        # no play recorded
     removed: int = 0
+    nope: int = 0           # of the removed: the ones you said weren't for you
 
     def add(self, state: str) -> None:
+        if state == "nope":
+            self.removed += 1
         setattr(self, state, getattr(self, state) + 1)
 
     @property
     def n(self) -> int:
-        return self.hits + self.some + self.waiting + self.removed
+        return self.hits + self.some + self.heard + self.unheard + self.removed
 
     @property
     def reactions(self) -> int:
-        return self.hits + self.some + self.removed
+        """A removal is only a reaction once you've said it was "Not for me": without that, it says nothing."""
+        return self.hits + self.some + self.nope
+
+    @property
+    def share(self) -> float:
+        """Hits among all of them: what the page shows."""
+        return self.hits / self.n if self.n else 0.0
 
     @property
     def rate(self) -> float:
-        return self.hits / self.n if self.n else 0.0
+        """Hits among the ones that can tell us something: what conclusions are drawn from."""
+        n = self.n - (self.removed - self.nope)
+        return self.hits / n if n else 0.0
 
 
 @dataclass
@@ -72,7 +83,8 @@ class Takeaway:
 class Insights:
     total: Tally = field(default_factory=Tally)
     best: list[Start] = field(default_factory=list)
-    worst: list[Start] = field(default_factory=list)     # more removals than hits, then the ones you turned off
+    worst: list[Start] = field(default_factory=list)     # more "Not for me" than hits, then the ones you turned off
+    unanswered: int = 0                                  # removals you haven't given a reason for
     top: Start | None = None
     own: Tally = field(default_factory=Tally)
     past: Tally = field(default_factory=Tally)
@@ -150,12 +162,42 @@ def split_names(because: str, commas: set[str]) -> list[str]:
 
 # ---- the numbers --------------------------------------------------------------------------------------------
 
-def _state(fb, key: str, a: dict, hits, today: dt.date) -> str:
+def _state(key: str, a: dict, hits, not_for_me: dict) -> str:
+    """What became of an artist, in the same groups as Past playlists. "nope" is a removal you explained."""
+    if key in not_for_me:
+        return "nope"
     if key in hits:
         return "hits"
-    if a.get("removed") or "manual_minus" in a.get("signals", {}):
+    if a.get("removed"):
         return "removed"
-    return "some" if a.get("ever_positive") or fb.affinity(key, today) > 0 else "waiting"
+    if a.get("ever_positive"):
+        return "some"
+    return "heard" if any(a.get("scout_plays", {}).values()) else "unheard"
+
+
+@dataclass
+class Removal:
+    """An artist you removed without saying why."""
+    key: str
+    name: str
+    via: list[str]          # the artists that led to them
+    picked: str             # the day of the playlist (ISO), '' if unknown
+
+
+def unanswered(paths, fb) -> list[Removal]:
+    """Removed artists you haven't given a reason for, newest first. Marking one in feedback.txt (either way) or
+    known_artists.txt is an answer."""
+    plus, minus = Opinions(paths.data).read()
+    known = {norm(n) for n in NeverList(paths.data).read()}
+    rows = [(max(a["removed"].values()), k, a) for k, a in fb.data["artists"].items()
+            if a.get("removed") and a.get("recommended") and k not in plus and k not in minus and k not in known]
+    if not rows:
+        return []
+    commas, via = _comma_names(paths), defaultdict(list)
+    for key, because, _ in _led_to(paths):
+        via[key] += [n for n in split_names(because, commas) if n not in via[key]]
+    rows.sort(key=lambda r: (r[0], r[1]), reverse=True)
+    return [Removal(k, a["name"], via.get(k, []), max(a["recommended"])) for _, k, a in rows]
 
 
 def gather(paths, fb, today: dt.date, max_listeners: int | None = None, balance: int = 60) -> Insights:
@@ -163,7 +205,9 @@ def gather(paths, fb, today: dt.date, max_listeners: int | None = None, balance:
     out = Insights(fans=[Tally() for _ in FAN_NAMES])
     hits = fb.hits(today)
     artists = {k: a for k, a in fb.data["artists"].items() if a.get("recommended")}
-    state = {k: _state(fb, k, a, hits, today) for k, a in artists.items()}
+    _, minus = Opinions(paths.data).read()
+    state = {k: _state(k, a, hits, minus) for k, a in artists.items()}
+    out.unanswered = len(unanswered(paths, fb))
     commas = _comma_names(paths)
     via: dict[str, set[str]] = defaultdict(set)
     names: dict[str, str] = {}
@@ -200,9 +244,11 @@ def gather(paths, fb, today: dt.date, max_listeners: int | None = None, balance:
         starts.setdefault(k, Start(key=k, name=n, stopped=True))
 
     judged = [s for s in starts.values() if s.reactions >= JUDGE_AFTER and not s.stopped]
-    out.best = sorted((s for s in judged if s.hits > s.removed), key=lambda s: (-s.hits, -s.rate, s.name))[:BEST_SHOWN]
+    out.best = sorted((s for s in judged if s.hits > s.nope), key=lambda s: (-s.hits, -s.rate, s.name))[:BEST_SHOWN]
     out.top = out.best[0] if out.best else None
-    bad = sorted((s for s in judged if s.removed > s.hits), key=lambda s: (s.hits - s.removed, s.name))
+    bad = sorted((s for s in judged if s.nope > s.hits), key=lambda s: (s.hits - s.nope, s.name))
+    # Artists found through these would skew any other comparison, also after you've turned them off.
+    skew = bad + [s for s in starts.values() if s.stopped and s.reactions >= JUDGE_AFTER and s.nope > s.hits]
     out.worst = bad + sorted((s for s in starts.values() if s.stopped), key=lambda s: s.name.lower())
     fans = [a["audience"] for k, a in artists.items() if state[k] == "hits" and isinstance(a.get("audience"), int)]
     out.typical_fans = int(median(fans)) if fans else None
@@ -215,16 +261,20 @@ def gather(paths, fb, today: dt.date, max_listeners: int | None = None, balance:
     else:
         out.cutoff = max_listeners or None
 
-    keys = {s.key for s in bad}
-    theirs, own_rest = Tally(), Tally()
+    keys, skewed = {s.key for s in bad}, {s.key for s in skew}
+    theirs, own_rest, own_fair, past_fair = Tally(), Tally(), Tally(), Tally()
     for key, s in state.items():
-        if via.get(key, set()) & keys:
+        led = via.get(key, set())
+        if led & keys:
             theirs.add(s)
         elif key not in learned:
             own_rest.add(s)
+        if not led & skewed:
+            (past_fair if key in learned else own_fair).add(s)
+    left_out = f"This leaves out artists found through {_names(skew)}." if skew else ""
     out.starts = _starts(out, bad, theirs)
-    out.balance = _balance(out, bad, own_rest, balance)
-    out.cutoff_note = _fans(out, artists, state)
+    out.balance = _balance(out, bad, own_rest, own_fair, past_fair, balance, left_out)
+    out.cutoff_note = _fans(out, artists, state, {k for k in artists if via.get(k, set()) & skewed}, left_out)
     return out
 
 
@@ -254,60 +304,64 @@ def _differ(a: Tally, b: Tally) -> float:
 
 def _starts(x: Insights, bad: list[Start], theirs: Tally) -> Takeaway:
     if bad:
-        share = theirs.removed / x.total.removed if x.total.removed else 0
+        share = theirs.nope / x.total.nope if x.total.nope else 0
         part = theirs.n / x.total.n if x.total.n else 0
         them = _names(bad)
         turn = "turn it off" if len(bad) == 1 else "turn both off" if len(bad) == 2 else "turn them off"
         cost = (f"that would have cost you up to {theirs.hits} of {_count(x.total.hits, 'hit')}" if theirs.hits
                 else "that wouldn't have cost you a single hit")
-        if x.total.removed >= JUDGE_AFTER and share >= 0.4 and share >= 1.5 * part:
-            title = f"{theirs.removed} of your {x.total.removed} removals came through {them}"
+        if x.total.nope >= JUDGE_AFTER and share >= 0.4 and share >= 1.5 * part:
+            title = f"{theirs.nope} of the {x.total.nope} artists you marked “Not for me” came through {them}"
             led = f"{'It' if len(bad) == 1 else 'They'} led to only {theirs.n} of your {x.total.n} artists."
         else:
-            title = f"{them} {'leads' if len(bad) == 1 else 'lead'} to more removals than hits"
-            led = f"{_count(theirs.removed, 'removal')} against {_count(theirs.hits, 'hit')} so far."
+            title = f"{them} {'leads' if len(bad) == 1 else 'lead'} to more “Not for me” than hits"
+            led = f"{theirs.nope} “Not for me” against {_count(theirs.hits, 'hit')} so far."
         return Takeaway(title, f"{led} Try: {turn} below. In your playlists so far, {cost}.")
     if x.top is None:
         return Takeaway("Not enough reactions yet",
                         f"A starting artist is judged after {JUDGE_AFTER} reactions to the artists it led to.", False)
     if x.top.rate >= x.total.rate + 0.15:
         return Takeaway(f"{x.top.name} is your best starting point: {x.top.hits} of {x.top.n} were hits",
-                        f"Across all your artists it's {pct(x.total.rate)}. Nothing to change: Music Scout already "
+                        f"Across all your artists it's {pct(x.total.share)}. Nothing to change: Music Scout already "
                         "starts from your top artists and past hits.")
     return Takeaway("No clear pattern yet", "None of your starting artists stands out, good or bad.", False)
 
 
-def _balance(x: Insights, bad: list[Start], own_rest: Tally, balance: int) -> Takeaway:
+def _balance(x: Insights, bad: list[Start], own_rest: Tally, own: Tally, past: Tally, balance: int,
+             left_out: str) -> Takeaway:
     if min(x.own.reactions, x.past.reactions) < MIN_GROUP:
         return Takeaway("Not enough reactions yet",
                         f"Comparing the two needs at least {MIN_GROUP} reactions to each.", False)
-    blamed = x.own.removed - own_rest.removed
-    if bad and own_rest.n >= MIN_GROUP and own_rest.rate - x.own.rate >= 0.05 and blamed * 2 >= x.own.removed:
+    blamed = x.own.nope - own_rest.nope
+    if bad and own_rest.n >= MIN_GROUP and own_rest.rate - x.own.rate >= 0.05 and blamed * 2 >= x.own.nope:
         them = "it" if len(bad) == 1 else "those two" if len(bad) == 2 else "those"
         return Takeaway("The balance isn't what's causing removals",
                         f"Without {_names(bad)}, your top artists would be at {pct(own_rest.rate)} hits instead of "
                         f"{pct(x.own.rate)}. Try: turn {them} off first and leave the balance alone.")
-    z = _differ(x.own, x.past)
+    z = _differ(own, past)
     if abs(z) >= CLEAR:
-        better, worse, to = ((x.own, x.past, "your own taste") if z > 0 else (x.past, x.own, "past hits"))
+        better, worse, to = ((own, past, "your own taste") if z > 0 else (past, own, "past hits"))
         title = "Your own top artists work better" if z > 0 else "Your past hits work better"
         most = balance >= 100 if z > 0 else balance <= 0
         return Takeaway(f"{title}: {pct(better.rate)} hits against {pct(worse.rate)}",
-                        "The balance in Settings already leans that way as far as it can." if most else
-                        f"Try: move the balance toward {to} in Settings. It's at {balance}% your own taste now.")
-    return Takeaway("Both work about as well", f"Leave the balance at {balance}% your own taste.")
+                        (("The balance in Settings already leans that way as far as it can." if most else
+                          f"Try: move the balance toward {to} in Settings. It's at {balance}% your own taste now.")
+                         + f" {left_out}").strip())
+    return Takeaway("Both work about as well", f"Leave the balance at {balance}% your own taste. {left_out}".strip())
 
 
-def _fans(x: Insights, artists: dict, state: dict) -> Takeaway:
-    known = [(a["audience"], state[k]) for k, a in artists.items() if isinstance(a.get("audience"), int)]
+def _fans(x: Insights, artists: dict, state: dict, skewed: set[str], left_out: str) -> Takeaway:
+    """skewed: artists found through a bad starting artist. Those say more about that artist than about fans, so
+    they're left out of the comparison (Dec 28: without them, a 15-point gap shrank to 9)."""
+    known = [(a["audience"], state[k], k in skewed) for k, a in artists.items() if isinstance(a.get("audience"), int)]
 
-    def group(test) -> Tally:
+    def group(test, everyone: bool = False) -> Tally:
         t = Tally()
-        for n, s in known:
-            if test(n):
+        for n, s, out in known:
+            if test(n) and (everyone or not out):
                 t.add(s)
         return t
-    advice, warn = _cutoff_advice(x, group)
+    advice, warn = _cutoff_advice(x, lambda test: group(test, everyone=True))
     best = max(((_differ(group(lambda n: n < at), group(lambda n: n >= at)), at) for at in FAN_SPLITS),
                key=lambda t: abs(t[0]))
     z, at = best
@@ -315,15 +369,15 @@ def _fans(x: Insights, artists: dict, state: dict) -> Takeaway:
         low, high = group(lambda n: n < at), group(lambda n: n >= at)
         if z > 0:
             return Takeaway(f"Artists under {at:,} fans suit you best: {pct(low.rate)} were hits",
-                            f"Above {at:,} fans it's {pct(high.rate)}. {advice}".strip())
+                            " ".join(f"Above {at:,} fans it's {pct(high.rate)}. {left_out} {advice}".split()))
         return Takeaway(f"Artists above {at:,} fans suit you best: {pct(high.rate)} were hits",
-                        f"Under {at:,} fans it's {pct(low.rate)}. {advice}".strip())
+                        " ".join(f"Under {at:,} fans it's {pct(low.rate)}. {left_out} {advice}".split()))
     if warn:
-        return Takeaway("Better-known artists bring more removals than hits", advice)
+        return Takeaway("Better-known artists bring more “Not for me” than hits", advice)
     if len(known) < 2 * MIN_GROUP:
         return Takeaway("Not enough artists yet", f"This needs at least {2 * MIN_GROUP}.", False)
-    return Takeaway("No clear pattern yet", f"How well known an artist is makes little difference for you. {advice}".strip(),
-                    False)
+    return Takeaway("No clear pattern yet", " ".join("How well known an artist is makes little difference for you. "
+                                                     f"{left_out} {advice}".split()), False)
 
 
 def _cutoff_advice(x: Insights, group) -> tuple[str, bool]:
@@ -334,13 +388,13 @@ def _cutoff_advice(x: Insights, group) -> tuple[str, bool]:
         above = group(lambda n: n >= lower)
         if above.n < 10:
             continue
-        if above.removed > above.hits and above.reactions >= JUDGE_AFTER:
+        if above.nope > above.hits and above.reactions >= JUDGE_AFTER:
             return (f"Try: set the mainstream cutoff to {lower:,} in Settings. In your playlists so far, that would "
-                    f"have avoided {_count(above.removed, 'removal')} and cost you {_count(above.hits, 'hit')}."), True
-        if above.hits > above.removed:
+                    f"have avoided {_count(above.nope, 'artist')} you didn't like and cost you {_count(above.hits, 'hit')}."), True
+        if above.hits > above.nope:
             what = "cutoff" if x.cutoff else "cutoff off"
             did = "lowering it to" if x.cutoff else "a cutoff of"
-            avoid = f" to avoid {_count(above.removed, 'removal')}" if above.removed else " and avoided nothing"
+            avoid = f" to avoid {_count(above.nope, 'artist')} you didn't like" if above.nope else " and avoided nothing"
             return f"Leave the {what}: {did} {lower:,} would have cost you {_count(above.hits, 'hit')}{avoid}.", False
         return "", False
     return "", False

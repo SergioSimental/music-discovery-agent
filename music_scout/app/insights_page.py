@@ -13,7 +13,8 @@ from .chart import FansChart, Legend, SplitBar
 from .pages import Page
 from .qtbits import Elided, FitButton, ResponsiveGrid, button, card, clear_layout, frame, label
 
-PARTS = (("hits", "hits"), ("some_interest", "some"), ("waiting", "waiting"), ("removed", "removed"))
+PARTS = (("hits", "hits"), ("some_interest", "some"), ("heard", "heard"), ("unheard", "unheard"),
+         ("removed", "removed"))
 ANY_WIDTH = 16777215
 
 
@@ -23,8 +24,8 @@ def _parts(t: insights.Tally) -> list[tuple[str, int]]:
 
 def _words(t: insights.Tally) -> str:
     said = [f"{t.hits} hit{'s' if t.hits != 1 else ''}"]
-    said += [f"{n} {word}" for n, word in ((t.some, "some interest"), (t.waiting, "no reaction yet"),
-                                           (t.removed, "removed")) if n]
+    said += [f"{n} {word}" for n, word in ((t.some, "some interest"), (t.heard, "heard with no reaction"),
+                                           (t.unheard, "not heard yet"), (t.removed, "removed")) if n]
     return f"{t.n} artist{'s' if t.n != 1 else ''}: " + ", ".join(said)
 
 
@@ -77,13 +78,14 @@ class InsightsPage(Page):
         self.t_starts = TakeawayBox()
         fl.addWidget(self.t_starts)
         fl.addWidget(Legend(win, [("hits", "Hits"), ("some_interest", "Some interest"),
-                                  ("waiting", "No reaction yet"), ("removed", "Removed")]))
+                                  ("heard", "Heard, no reaction"), ("unheard", "Not heard yet"),
+                                  ("removed", "Removed")]))
         self.best_head = label("Most hits", "rowName")
         fl.addWidget(self.best_head)
         self.best = QVBoxLayout()
         self.best.setSpacing(8)
         fl.addLayout(self.best)
-        self.worst_head = label("More removals than hits", "rowName")
+        self.worst_head = label("More “Not for me” than hits", "rowName")
         fl.addWidget(self.worst_head)
         self.worst_note = label("Music Scout finds new artists by looking for ones similar to artists you play. You can "
                                 "turn that off for any of these. Nothing changes in Spotify.", "small")
@@ -92,7 +94,9 @@ class InsightsPage(Page):
         self.worst.setSpacing(8)
         fl.addLayout(self.worst)
         fl.addWidget(label(f"Only artists with at least {insights.JUDGE_AFTER} reactions are listed. A reaction is a hit, "
-                           "some interest or a removal.", "small"))
+                           "some interest, or an artist you removed and marked “Not for me”.", "small"))
+        self.open_note = label("", "small")
+        fl.addWidget(self.open_note)
         col.addWidget(first)
 
         second, sl = self._panel("Your own taste or past hits", "Which half of the balance works better for you.")
@@ -108,7 +112,7 @@ class InsightsPage(Page):
         tl.addWidget(self.t_fans)
         self.fans = FansChart(win)
         tl.addWidget(self.fans)
-        tl.addWidget(Legend(win, [("hits", "Hits"), ("waiting", "All others")]))
+        tl.addWidget(Legend(win, [("hits", "Hits"), ("heard", "All others")]))
         tl.addStretch(1)
         row = QBoxLayout(QBoxLayout.Direction.LeftToRight)
         row.setSpacing(16)
@@ -157,7 +161,7 @@ class InsightsPage(Page):
             act.setAccessibleName(f"Undo: find artists like {s.name} again")
         else:
             row.addWidget(SplitBar(self.win, _parts(s), most, text=_words(s)), 1)
-            count = label(f"<b>{s.hits}</b> hits, <b>{s.removed}</b> removed" if buttons else
+            count = label(f"<b>{s.hits}</b> hits, <b>{s.nope}</b> not for me" if buttons else
                           f"<b>{s.hits}</b> of {s.n} hits", wrap=False, rich=True)
             row.addWidget(count)
             if buttons:
@@ -196,7 +200,7 @@ class InsightsPage(Page):
         lay = QVBoxLayout(w)
         lay.setContentsMargins(0, 6, 0, 0)
         lay.setSpacing(5)
-        lay.addWidget(label(f"{html.escape(title)}: <b>{insights.pct(t.rate)}</b> hits so far" if t.n else
+        lay.addWidget(label(f"{html.escape(title)}: <b>{insights.pct(t.share)}</b> hits so far" if t.n else
                             f"{html.escape(title)}: no artists yet", rich=True))
         if t.n:
             lay.addWidget(SplitBar(self.win, _parts(t), t.n, height=20, text=_words(t)))
@@ -226,6 +230,10 @@ class InsightsPage(Page):
         self.c2s.setText(f"{x.top.hits} of the {x.top.n} artists it led to were hits" if x.top else "Not enough reactions yet")
         self.c3v.setText(f"{x.typical_fans:,} fans" if x.typical_fans is not None else "–")
         self.c3s.setText("Half of your hits have fewer" if x.typical_fans is not None else "")
+        self.open_note.setText(
+            f"{x.unanswered} removed artist{'s have' if x.unanswered != 1 else ' has'} no reason yet, so the conclusions "
+            "here leave them out. You can say why in Likes and dislikes.")
+        self.open_note.setVisible(bool(x.unanswered))
         self.t_starts.show_takeaway(x.starts)
         self.t_balance.show_takeaway(x.balance)
         self.t_fans.show_takeaway(x.cutoff_note)
@@ -233,7 +241,7 @@ class InsightsPage(Page):
         self._rows(self.best, x.best, most)
         self._rows(self.worst, x.worst, most, buttons=True)
         self.best_head.setVisible(bool(x.best))
-        self.worst_head.setText("More removals than hits" if any(not s.stopped for s in x.worst) else "Turned off")
+        self.worst_head.setText("More “Not for me” than hits" if any(not s.stopped for s in x.worst) else "Turned off")
         for w in (self.worst_head, self.worst_note):
             w.setVisible(bool(x.worst))
         self._half("Through your own top artists", x.own)

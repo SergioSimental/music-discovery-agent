@@ -188,8 +188,8 @@ class PlaylistRow:
     hits: list[str]
     some_interest: int
     removed: int
-    waiting: int
-    no_interest: int
+    heard: int         # played, nothing since
+    unheard: int       # no play recorded
 
     @property
     def url(self) -> str:
@@ -201,7 +201,7 @@ def playlist_rows(feedback: FeedbackStore, today: dt.date) -> list[PlaylistRow]:
     kept = [p for p in feedback.data["playlists"] if not p.get("gone")]
     stats = feedback.playlist_stats(today, last=len(kept)) if kept else []
     rows = [PlaylistRow(p["id"], dt.date.fromisoformat(s["created"]), s["artists"], list(s["hits"]),
-                        s["some_interest"], s["removed"], s["waiting"], s["no_interest"])
+                        s["some_interest"], s["removed"], s["heard"], s["unheard"])
             for p, s in zip(kept, stats)]
     return rows[::-1]
 
@@ -214,6 +214,7 @@ class ArtistRow:
     name: str
     detail: str = ""
     when: str = ""     # ISO date of the last recommendation, '' if never recommended
+    unanswered: bool = False   # you removed a track, but haven't said why
 
 
 @dataclass
@@ -238,13 +239,20 @@ def likes(paths, feedback: FeedbackStore | None, today: dt.date) -> Likes:
                 n = len(a["removed"])
                 detail = f"{n} track{'s' if n != 1 else ''} removed" if n else "marked not for me"
                 not_for_me.append(ArtistRow(key, a["name"], detail, max(a.get("recommended") or [""])))
+    never = NeverList(paths.data).read()
+    never_keys = {norm(n) for n in never}
+    not_for_me = [r for r in not_for_me if r.key in minus or r.key not in never_keys]    # you know them: listed there
+    for r in not_for_me:
+        if r.key not in minus:
+            r.unanswered = True
+            r.detail += " · no reason given"
     known = {r.key for r in not_for_me}
     for key, name in minus.items():   # marked since the last run: not in the log yet
         if key not in known:
             not_for_me.append(ArtistRow(key, name, "marked not for me (from the next run)"))
     liked = [r for r in liked if r.key not in minus]
     not_for_me.sort(key=lambda r: (r.when, r.name.lower()), reverse=True)
-    return Likes(liked, not_for_me, plus, minus, NeverList(paths.data).read())
+    return Likes(liked, not_for_me, plus, minus, never)
 
 
 SIGNAL_WORDS = {"follow": "followed", "album": "saved an album", "like": "liked a track", "playlist": "added to a playlist",
@@ -326,6 +334,19 @@ class NeverList:
     def _write(self, lines: list[str]) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         safeio.write_text(self.path, "\n".join(lines) + "\n")
+
+
+NOT_FOR_ME, KNOWN = "not", "known"      # why you removed someone
+
+
+def answer_removal(data_dir: Path, name: str, why: str | None) -> None:
+    """Save why you removed an artist, in the same two files you can edit by hand. None: take the answer back."""
+    Opinions(data_dir).set(name, "-" if why == NOT_FOR_ME else None)
+    never = NeverList(data_dir)
+    if why == KNOWN:
+        never.add(name)
+    elif never.path.exists():
+        never.remove(name)
 
 
 class StopSimilar(NeverList):
