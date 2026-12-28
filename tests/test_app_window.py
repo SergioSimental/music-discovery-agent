@@ -162,7 +162,12 @@ def test_settings_page_saves_run_options(window, qapp):
     page.client_id.setText(CID)
     page.n_artists.setValue(25)
     page.balance.setValue(80)
-    page.cut_mode.setCurrentIndex(2)
+    assert page.cut_mode.currentIndex() == 0 and page.cut_value.value() == 500_000 and page.cut_value.isEnabled()
+    page.cut_value.setValue(80_000)
+    page._save()
+    assert AppPrefs.load(window.ctx.paths.app_prefs).run.max_listeners == 80_000
+    page.cut_mode.setCurrentIndex(1)
+    assert not page.cut_value.isEnabled()
     page._save()
     p = AppPrefs.load(window.ctx.paths.app_prefs)
     assert p.run.artists == 25 and p.run.balance == 80 and p.run.max_listeners == 0
@@ -553,6 +558,21 @@ def test_the_preview_grows_with_the_text_size(window, qapp):
     assert tab.preview.sizeHint().height() > small
 
 
+def test_text_size_is_picked_from_buttons(window, qapp):
+    from dataclasses import replace
+    page = window.pages["appearance"]
+    window.go("appearance")
+    assert list(page.size.buttons) == ["90", "100", "110", "120", "130", "140", "150"]
+    assert page.size.buttons["100"].isChecked()
+    page.size.buttons["130"].click()
+    assert window.appearance.size == 130 and page.size.buttons["130"].isChecked()
+    page.undo()
+    assert window.appearance.size == 100 and page.size.buttons["100"].isChecked()
+    window.preview_appearance(replace(window.appearance, size=94))     # from a theme file: shows the nearest
+    page.refresh()
+    assert page.size.buttons["90"].isChecked() and window.appearance.size == 94
+
+
 # ---- A5, A6, C2, R2-A1, R2-U1 ---------------------------------------------------------------------------
 
 def _all_palettes():
@@ -911,7 +931,7 @@ def test_the_cutoff_line_sits_where_it_should(window):
     c = FansChart(window)
     where = {}
     for cut in (250_000, 100_000, 500_000, 160_000, 5_000_000, None):
-        c.set_data(list(FAN_NAMES), [(1, 2)] * 6, FAN_EDGES, cut, ("", ""))
+        c.set_data(list(FAN_NAMES), [(1, 2)] * 6, FAN_EDGES, cut, "")
         where[cut] = c.cutoff_at()
     assert where[250_000] == 5 and where[100_000] == 4 and 4 < where[160_000] < 5 < where[500_000] < 6
     assert where[5_000_000] == 5.9 and where[None] is None

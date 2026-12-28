@@ -35,8 +35,6 @@ def write_report(result: Result, path: Path, today: dt.date, playlist_url: str |
         lines += [f"Also seeded from past Scout discoveries you liked: {mds(result.hit_seeds)}", ""]
     if result.cutoff_line:
         lines += [result.cutoff_line, ""]
-    elif result.max_listeners_learned:
-        lines += [f"Mainstream cutoff learned from your hits: {result.max_listeners:,} fans", ""]
     if result.stopped_early:
         lines += [f"**Stopped early:** {result.stopped_early}.", ""]
     if getattr(result, "fill_line", None):

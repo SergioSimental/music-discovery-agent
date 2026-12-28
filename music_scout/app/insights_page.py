@@ -246,9 +246,8 @@ class InsightsPage(Page):
             w.setVisible(bool(x.worst))
         self._half("Through your own top artists", x.own)
         self._half("Through past hits", x.past)
-        was = f"was {x.cutoff_was[0]:,} until {insights.day(x.cutoff_was[1])}" if x.cutoff_was else ""
         self.fans.set_data(list(insights.FAN_NAMES), [(b.hits, b.n) for b in x.fans], insights.FAN_EDGES, x.cutoff,
-                           (f"Your cutoff: {x.cutoff:,}" if x.cutoff else "", was))
+                           f"Your cutoff: {x.cutoff:,}" if x.cutoff else "")
         self.apply_reflow()
 
     # ---- turning an artist off and on -----------------------------------------------------------------------

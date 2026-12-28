@@ -20,6 +20,8 @@ from .theme import (COLUMNS, THEME_SUFFIX, Appearance, ThemeFileError, contrast_
 
 COLUMN_NAMES = {"because": "Because you like", "fans": "Fans", "check": "Human-made score", "verdict": "Your verdict"}
 
+SIZES = range(90, 151, 10)      # percent
+
 
 class AppearancePage(Page):
     def __init__(self, win):
@@ -104,18 +106,14 @@ class AppearancePage(Page):
             fl.addWidget(box)
         lay.addWidget(f)
         s, sl = frame("panel")
-        top = QHBoxLayout()
-        top.addWidget(label("Text size", "h2"), 1)
-        self.size_label = label("", wrap=False)
-        top.addWidget(self.size_label)
-        sl.addLayout(top)
-        self.size = QSlider(Qt.Orientation.Horizontal)
-        self.size.setRange(9, 15)   # x10 %
-        self.size.setPageStep(1)
-        self.size.setAccessibleName("Text size")
-        self.size.valueChanged.connect(lambda v: self._set(size=v * 10))
+        sl.addWidget(label("Text size", "h2"))
+        # Buttons, not a slider: the new size changes the whole window, so a slider moved under the mouse.
+        self.size = Segmented([(str(v), f"{v}%") for v in SIZES], "100")
+        for v, b in self.size.buttons.items():
+            b.setAccessibleName(f"Text size {v}%")
+        self.size.changed.connect(lambda v: self._set(size=int(v)))
         sl.addWidget(self.size)
-        sl.addWidget(label("From 90% to 150% of normal.", "small"))
+        sl.addWidget(label("100% is the normal size.", "small"))
         lay.addWidget(s)
         lay.addStretch(1)
         return w
@@ -325,8 +323,7 @@ class AppearancePage(Page):
             self._fill_fonts()
             for key, box in self.fonts.items():
                 self._show_font(box, getattr(a, key))
-            self.size.setValue(a.size // 10)
-            self.size_label.setText(f"{a.size}%")
+            self.size.set(str(min(SIZES, key=lambda v: abs(v - a.size))))      # a theme file can hold any size
             self.density.set(a.density)
             self.side.set(a.side)
             self.radius.setValue(a.radius // 2)

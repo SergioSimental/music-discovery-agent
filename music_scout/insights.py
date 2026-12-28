@@ -9,12 +9,12 @@ from __future__ import annotations
 
 import datetime as dt
 import math
-import re
 from collections import defaultdict
 from dataclasses import dataclass, field
 from statistics import median
 
 from . import safeio
+from .deezer import Deezer
 from .appdata import NeverList, Opinions, StopSimilar, _stamp, list_reports, parse_report, read_report
 from .util import norm
 
@@ -91,7 +91,6 @@ class Insights:
     fans: list[Tally] = field(default_factory=list)      # one per FAN_NAMES
     typical_fans: int | None = None
     cutoff: int | None = None                            # None: no limit
-    cutoff_was: tuple[int, str] | None = None            # (the one before, the day it changed)
     starts: Takeaway | None = None
     balance: Takeaway | None = None
     cutoff_note: Takeaway | None = None
@@ -201,7 +200,7 @@ def unanswered(paths, fb) -> list[Removal]:
 
 
 def gather(paths, fb, today: dt.date, max_listeners: int | None = None, balance: int = 60) -> Insights:
-    """max_listeners and balance: as in Settings (None: the cutoff is learned; 0: no limit)."""
+    """max_listeners and balance: as in Settings (None: the default cutoff; 0: no limit)."""
     out = Insights(fans=[Tally() for _ in FAN_NAMES])
     hits = fb.hits(today)
     artists = {k: a for k, a in fb.data["artists"].items() if a.get("recommended")}
@@ -253,13 +252,7 @@ def gather(paths, fb, today: dt.date, max_listeners: int | None = None, balance:
     fans = [a["audience"] for k, a in artists.items() if state[k] == "hits" and isinstance(a.get("audience"), int)]
     out.typical_fans = int(median(fans)) if fans else None
 
-    if max_listeners is None:
-        out.cutoff = fb.data.get("learned_max") or 500_000
-        history = [h for h in fb.data.get("learned_max_history") or [] if isinstance(h, dict)]
-        if history and history[-1].get("to") == out.cutoff and history[-1].get("from"):
-            out.cutoff_was = (history[-1]["from"], history[-1]["date"])
-    else:
-        out.cutoff = max_listeners or None
+    out.cutoff = Deezer.default_max_audience if max_listeners is None else max_listeners or None
 
     keys, skewed = {s.key for s in bad}, {s.key for s in skew}
     theirs, own_rest, own_fair, past_fair = Tally(), Tally(), Tally(), Tally()
@@ -398,11 +391,3 @@ def _cutoff_advice(x: Insights, group) -> tuple[str, bool]:
             return f"Leave the {what}: {did} {lower:,} would have cost you {_count(above.hits, 'hit')}{avoid}.", False
         return "", False
     return "", False
-
-
-def day(iso: str) -> str:
-    m = re.fullmatch(r"(\d{4})-(\d{2})-(\d{2})", str(iso))
-    if not m:
-        return ""
-    d = dt.date(*map(int, m.groups()))
-    return f"{d:%b} {d.day}"

@@ -58,12 +58,11 @@ class Settings:
     n_artists: int = 20
     tracks_per_artist: int = 2
     max_listeners: int | None = 1_000_000
-    adapt_max_listeners: bool = False   # let past hits move the mainstream cutoff
     include_unverified: bool = False
     repeat_after_days: int = 180
     balance: float = 0.6                # share of the playlist reserved for your own taste
     lastfm_user: str | None = None
-    preview: bool = False               # dry run: don't save long-term changes like the learned cutoff
+    preview: bool = False               # dry run: don't save long-term changes
     extra_known: tuple[str, ...] = ()   # names from data/known_artists.txt
     stop_similar: tuple[str, ...] = ()  # names from data/stop_similar.txt: never a starting point
     manual_plus: dict = field(default_factory=dict)    # from data/feedback.txt: {key: name}
@@ -130,7 +129,6 @@ class Result:
     cancelled: bool = False             # you pressed Stop: nothing is created or written for this run
     new_removals: int = 0
     max_listeners: int | None = None
-    max_listeners_learned: bool = False
     cutoff_line: str | None = None      # plain explanation of the mainstream cutoff for the report
     balance: float = 0.6
     target_artists: int = 0             # what the settings ask for
@@ -633,6 +631,9 @@ def run(spotify, source, mb, settings: Settings, history: dict[str, str], today:
     hits, misses, blocked = {}, {}, set()
     start_hits = {}      # the hits that may lead to others: all but the ones you turned off
     result.max_listeners = settings.max_listeners
+    result.cutoff_line = (f"Mainstream cutoff: {settings.max_listeners:,} fans. Artists with more are skipped."
+                          if settings.max_listeners else "Mainstream cutoff: none. Artists of any size can come up.")
+    log(f"  {result.cutoff_line}")
     progress("learning", 0, 0)
     if feedback is not None:
         result.new_removals = learn_from_feedback(feedback, spotify, library, view, settings, today, log)
@@ -647,17 +648,6 @@ def run(spotify, source, mb, settings: Settings, history: dict[str, str], today:
             if key not in seed_keys:
                 seeds.append((name, min(aff / 4, 2.0)))   # a liked discovery becomes a starting point
                 result.hit_seeds.append(name)
-        if settings.adapt_max_listeners and settings.max_listeners:
-            learned = feedback.learned_max_audience(today, settings.max_listeners, commit=not settings.preview)
-            if learned and learned != settings.max_listeners:
-                result.max_listeners, result.max_listeners_learned = learned, True
-            result.cutoff_line = feedback.cutoff_explanation()
-        elif settings.max_listeners:
-            result.cutoff_line = f"Mainstream cutoff: {settings.max_listeners:,} fans (set with --max-listeners)."
-        else:
-            result.cutoff_line = "Mainstream cutoff: none (--max-listeners 0)."
-        if result.cutoff_line:
-            log(f"  {result.cutoff_line}")
         log(f"  learning from {len(hits)} past hits and {len(misses)} misses"
             + (f"; {result.new_removals} newly removed tracks" if result.new_removals else ""))
 

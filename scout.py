@@ -100,8 +100,8 @@ def _main(paths: Paths, argv=None) -> int:
     p.add_argument("--tracks-per-artist", type=int, default=2)
     p.add_argument("--seeds", type=int, default=20, help="how many of your top artists to branch out from")
     p.add_argument("--max-listeners", type=int, default=None,
-                   help="skip artists with more fans/listeners than this; 0 = no limit. If not set, the default "
-                        "(1,000,000 Deezer fans) is gradually tuned to where your past hits sit")
+                   help="skip artists with more fans/listeners than this; 0 = no limit "
+                        "(default 500,000 Deezer fans)")
     p.add_argument("--include-unverified", action="store_true",
                    help="also keep artists that couldn't be confirmed as human (marked in the report)")
     p.add_argument("--repeat-after-days", type=int, default=180,

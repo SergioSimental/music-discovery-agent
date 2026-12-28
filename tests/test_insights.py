@@ -155,8 +155,7 @@ def test_cutoff_takeaways(past, tmp_path):
         .add("A", 3, "hits", fans=300_000).look(max_listeners=0)
     assert y.cutoff is None and "Try: set the mainstream cutoff to 250,000 in Settings" in y.cutoff_note.text
     assert "avoided 9 artists you didn't like and cost you 3 hits" in y.cutoff_note.text
-    past.fb.data.update(learned_max=250_000, learned_max_history=[{"date": "2026-12-16", "from": 500_000, "to": 250_000}])
-    assert past.look().cutoff_was == (500_000, "2026-12-16") and past.look(max_listeners=90_000).cutoff_was is None
+    assert past.look(max_listeners=90_000).cutoff == 90_000
 
 
 def test_names_are_read_from_reports_as_they_were_meant(past):

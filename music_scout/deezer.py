@@ -65,7 +65,7 @@ class Deezer:
     name = "Deezer"
     audience_label = "Deezer fans"
     audience_tiers = (20_000, 1_000, 50)   # strong, decent, near-zero
-    default_max_audience = 1_000_000
+    default_max_audience = 500_000
 
     def __init__(self, http: CachedClient):
         self.http = http

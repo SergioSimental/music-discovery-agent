@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QBoxLayout, QComboBox, QFrame,
                                QTableWidget, QTableWidgetItem, QTextBrowser, QVBoxLayout, QWidget)
 
 from .. import appdata, insights
+from ..deezer import Deezer
 from ..runner import DISCOGS_KEY
 from ..settings import client_id_problem, redirect_problem
 from . import mac
@@ -559,7 +560,7 @@ class PlaylistsPage(Page):
         sl.addWidget(self.s_report)
         row.addWidget(side, 1)
         self.body.addLayout(row, 1)
-        self.reflow(row, 125, lambda narrow: self.side.setMaximumWidth(16777215 if narrow else 360))
+        self.reflow(row, 112, lambda narrow: self.side.setMaximumWidth(16777215 if narrow else 360))
         self.msg = label("", "muted")
         self.body.addWidget(self.msg)
         self._rows, self._sel = [], None
@@ -1007,9 +1008,9 @@ class SettingsPage(Page):
         pl.addWidget(label("Mainstream cutoff", "small"))
         cut = QVBoxLayout()   # the choice above the number, so the row fits a narrow window
         self.cut_mode = QComboBox()
-        self.cut_mode.addItems(["Learn from my hits", "Set it myself", "No limit"])
+        self.cut_mode.addItems(["Set a limit", "No limit"])
         self.cut_mode.setAccessibleName("Mainstream cutoff")
-        self.cut_mode.currentIndexChanged.connect(lambda i: self.cut_value.setEnabled(i == 1))
+        self.cut_mode.currentIndexChanged.connect(lambda i: self.cut_value.setEnabled(i == 0))
         self.cut_value = QSpinBox()
         self.cut_value.setRange(1_000, 100_000_000)
         self.cut_value.setSingleStep(50_000)
@@ -1022,6 +1023,7 @@ class SettingsPage(Page):
         cut.addWidget(self.cut_mode)
         cut.addWidget(self.cut_value)
         pl.addLayout(cut)
+        pl.addWidget(label("Artists with more fans on Deezer are skipped. This only changes when you change it.", "small"))
         self.balance_label = label("", "small")
         pl.addWidget(self.balance_label)
         self.balance = QSlider(Qt.Orientation.Horizontal)
@@ -1251,9 +1253,9 @@ class SettingsPage(Page):
         self.dc_state.style().polish(self.dc_state)
         self.dc_remove.setEnabled(dc)
         r = ctx.prefs.run
-        self.cut_mode.setCurrentIndex(0 if r.max_listeners is None else (2 if r.max_listeners == 0 else 1))
-        self.cut_value.setValue(r.max_listeners or 500_000)
-        self.cut_value.setEnabled(self.cut_mode.currentIndex() == 1)
+        self.cut_mode.setCurrentIndex(1 if r.max_listeners == 0 else 0)
+        self.cut_value.setValue(r.max_listeners or Deezer.default_max_audience)
+        self.cut_value.setEnabled(self.cut_mode.currentIndex() == 0)
         self.balance.setValue(r.balance)
         self._balance_text(r.balance)
         self.n_artists.setValue(r.artists)
@@ -1300,8 +1302,7 @@ class SettingsPage(Page):
             self._say("")
             QMessageBox.warning(self, "Not saved", problem)
             return
-        mode = self.cut_mode.currentIndex()
-        cutoff = None if mode == 0 else (0 if mode == 2 else self.cut_value.value())
+        cutoff = self.cut_value.value() if self.cut_mode.currentIndex() == 0 else 0
         self.ctx.prefs.run = replace(self.ctx.prefs.run, max_listeners=cutoff, balance=self.balance.value(),
                                      artists=self.n_artists.value(), tracks_per_artist=self.n_tracks.value(),
                                      public=not self.private.isChecked(),

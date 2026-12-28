@@ -384,15 +384,15 @@ class FansChart(QWidget):
         super().__init__()
         self.win = win
         self.names, self.bars, self.edges = [], [], ()       # bars: [(hits, everyone)]
-        self.cutoff, self.note = None, ("", "")
+        self.cutoff, self.note = None, ""
         self.setMouseTracking(True)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.setAccessibleName("How well known your hits are")
         self._fit()
 
-    def set_data(self, names, bars, edges, cutoff: int | None, note: tuple[str, str]) -> None:
+    def set_data(self, names, bars, edges, cutoff: int | None, note: str) -> None:
         self.names, self.bars, self.edges, self.cutoff, self.note = names, bars, edges, cutoff, note
-        self.setAccessibleDescription(". ".join([*map(self.describe, range(len(bars))), " ".join(note).strip()]))
+        self.setAccessibleDescription(". ".join([*map(self.describe, range(len(bars))), note]))
         self._fit()
         self.update()
 
@@ -411,8 +411,8 @@ class FansChart(QWidget):
         return i + min(max(part, 0.0), 0.9)
 
     def _top(self) -> int:
-        h = self.fontMetrics().height()      # the cutoff's two lines, then a bar's number
-        return (2 * h if self.cutoff else 0) + h + 8
+        h = self.fontMetrics().height()      # the cutoff's line, then a bar's number
+        return (h if self.cutoff else 0) + h + 8
 
     def _fit(self) -> None:
         h = self._top() + self.PLOT + 2 * self.fontMetrics().height() + 10
@@ -468,14 +468,12 @@ class FansChart(QWidget):
         if at is not None:
             x = min(at * col, self.width() - 1.0)
             q.setPen(QPen(QColor(p.text), 2, Qt.PenStyle.DashLine))
-            q.drawLine(QPointF(x, 2), QPointF(x, base))
+            empty = not self.bars[min(int(at), len(self.bars) - 1)][1]
+            q.drawLine(QPointF(x, 2), QPointF(x, base - (h + 6 if empty else 0)))      # not through the word "none"
             left = x > self.width() / 2
-            box = QRectF(0, 0, x - 8, 2 * h) if left else QRectF(x + 8, 0, self.width() - x - 8, 2 * h)
+            box = QRectF(0, 0, x - 8, h) if left else QRectF(x + 8, 0, self.width() - x - 8, h)
             side = Qt.AlignmentFlag.AlignRight if left else Qt.AlignmentFlag.AlignLeft
             q.setFont(bold)
             q.setPen(QColor(p.text))
-            q.drawText(box, side | Qt.AlignmentFlag.AlignTop, self.note[0])
-            q.setFont(self.font())
-            q.setPen(QColor(p.muted))
-            q.drawText(box, side | Qt.AlignmentFlag.AlignBottom, self.note[1])
+            q.drawText(box, side | Qt.AlignmentFlag.AlignTop, self.note)
         q.end()

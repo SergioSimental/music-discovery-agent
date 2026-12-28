@@ -44,7 +44,6 @@ POINTS = {
     "unliked": -1,
     "no_reaction": -0.5,
 }
-CUTOFF_DEAD_BAND = 0.10   # cutoff moves smaller than 10% are ignored
 ALIAS_DAYS = 90   # how long another name for a Spotify artist is remembered before being re-checked
 SCOUT_FIRST_PLAY, SCOUT_REPLAY, SCOUT_PLAY_CAP = 0.25, 0.5, 2.0
 HALF_LIFE_DAYS = 90
@@ -55,16 +54,10 @@ HIT = 2.0
 MISS = -0.5
 TRACK_PLAYLISTS_DAYS = 120   # stop checking Scout playlists for removals after this long
 
-# Learning the mainstream cutoff
-CUTOFF_MIN_HITS = 10
-CUTOFF_MIN_PLAYLISTS = 2
-CUTOFF_MAX_DROP = 0.5        # never fall below half of the previous cutoff in one step
-CUTOFF_STEP_DAYS = 7         # at most one step per week, however often the script runs
-
 # signal name -> which part of your library shows it
 STATE_SIGNALS = {"follow": "followed", "album": "albums", "like": "liked", "playlist": "playlists", "top": "top_short"}
 POSITIVE = {"follow", "album", "like", "playlist", "top", "manual_plus"}
-REAL_REACTIONS = {"follow", "album", "like", "playlist", "manual_plus"}   # deliberate actions, not plays
+
 
 
 def _d(s: str) -> dt.date:
@@ -147,14 +140,7 @@ def valid_log(data) -> bool:
     aliases = data.get("aliases", {})
     if not isinstance(aliases, dict) or not all(isinstance(k, str) and _valid_alias(a) for k, a in aliases.items()):
         return False
-    if data.get("learned_max") is not None and not _is_int(data["learned_max"]):
-        return False
-    if data.get("learned_max_date") is not None and not _is_date(data["learned_max_date"]):
-        return False
-    history = data.get("learned_max_history", [])
-    return isinstance(history, list) and all(
-        isinstance(h, dict) and _is_date(h.get("date")) and _is_int(h.get("from")) and _is_int(h.get("to"))
-        for h in history)
+    return True
 
 
 class LogUnreadable(RuntimeError):
@@ -184,10 +170,8 @@ class FeedbackStore:
                 self.artist(key)["recommended"].append(date)
         for a in self.data["artists"].values():   # older logs lack the newer fields
             a.setdefault("scout_plays", {})
-        if "learned_max" in self.data and "learned_max_date" not in self.data:
-            # Learned before steps were limited to one a week (it could halve several times in a day):
-            # start over from the default, so it comes down at the intended pace.
-            del self.data["learned_max"]
+        for k in ("learned_max", "learned_max_date", "learned_max_history"):
+            self.data.pop(k, None)       # the mainstream cutoff used to move by itself; now it's only what you set
         if self.data.get("version", 1) < 2:
             # Version 1 couldn't tell where a play came from, and most were Scout playlists being played
             # through. Treat those plays as Scout-playlist plays, so a listen-through doesn't make a hit.
@@ -649,60 +633,6 @@ class FeedbackStore:
         return {k for k, a in self.data["artists"].items()
                 if (a["removed"] or "manual_minus" in a["signals"]) and "manual_plus" not in a["signals"]}
 
-    def learned_max_audience(self, today: dt.date, default: int, floor: int = 50_000,
-                             commit: bool = True) -> int | None:
-        """Aim the mainstream cutoff at where your real hits sit, slowly.
-        Needs 10+ hits you actually acted on (likes, saves, follows, playlist adds, '+'),
-        from 2+ different playlists. Moves at most one step a week, and never drops by more than half
-        in a step. commit=False (previews) shows what it would be without saving the step.
-        Every change is recorded in learned_max_history, and self.cutoff_info explains this run's value."""
-        playlists_of: dict[str, set[str]] = {}
-        for p in self.data["playlists"]:
-            for t in p["tracks"]:
-                playlists_of.setdefault(t["artist"], set()).add(p["id"])
-        strong = [k for k in self.hits(today)
-                  if REAL_REACTIONS & set(self.data["artists"][k]["signals"]) and self.data["artists"][k].get("audience")]
-        spanned = set().union(*(playlists_of.get(k, set()) for k in strong)) if strong else set()
-        stored = self.data.get("learned_max")
-        history = self.data.get("learned_max_history", [])
-        info = {"default": default, "value": stored or default, "hits": len(strong), "playlists": len(spanned),
-                "last_change": history[-1] if history else None, "last_date": self.data.get("learned_max_date")}
-        self.cutoff_info = info
-
-        if len(strong) < CUTOFF_MIN_HITS or len(spanned) < CUTOFF_MIN_PLAYLISTS:
-            info["state"] = "waiting"
-            return stored
-        last_step = self.data.get("learned_max_date")
-        if last_step and (today - _d(last_step)).days < CUTOFF_STEP_DAYS:
-            info.update(state="holding", next_change=(_d(last_step) + dt.timedelta(days=CUTOFF_STEP_DAYS)).isoformat())
-            return stored
-        fans = sorted(self.data["artists"][k]["audience"] for k in strong)
-        p90 = fans[min(int(len(fans) * 0.9), len(fans) - 1)]
-        target = max(floor, min(default, p90 * 3))
-        previous = stored or default
-        learned = max(target, int(previous * CUTOFF_MAX_DROP))
-        if abs(learned - previous) < previous * CUTOFF_DEAD_BAND:
-            learned = previous   # a change this small is noise from one week to the next, not a real shift
-        change = {"date": today.isoformat(), "from": previous, "to": learned, "hits": len(strong),
-                  "playlists": len(spanned), "top_fans": p90}
-        info.update(value=learned, change=change)
-        if learned == previous:
-            info["state"] = "steady"
-        elif commit:
-            self.data["learned_max"], self.data["learned_max_date"] = learned, today.isoformat()
-            self.data.setdefault("learned_max_history", []).append({**change, "run": "real run"})
-            info.update(state="changed", next_change=(today + dt.timedelta(days=CUTOFF_STEP_DAYS)).isoformat())
-        else:
-            info["state"] = "preview"
-        return learned
-
-    def cutoff_explanation(self) -> str | None:
-        """One line for the report: the cutoff's value, how it got there, and when it can change next."""
-        info = getattr(self, "cutoff_info", None)
-        if not info:
-            return None
-        return explain_cutoff(info)
-
     def playlist_stats(self, today: dt.date, last: int = 4) -> list[dict]:
         """Each artist in a playlist lands in exactly one group, so the groups add up to the artist count.
         heard: you played a song from the playlist, and nothing since. unheard: no play recorded (Spotify doesn't
@@ -746,43 +676,3 @@ def parse_feedback_file(text: str) -> tuple[dict[str, str], dict[str, str]]:
         (plus if line[0] == "+" else minus)[key] = name
         (minus if line[0] == "+" else plus).pop(key, None)
     return plus, minus
-
-
-def _day(iso: str) -> str:
-    d = _d(iso)
-    return f"{d:%b} {d.day}"
-
-
-def explain_cutoff(info: dict) -> str:
-    value, state = info["value"], info.get("state")
-    change, last = info.get("change"), info.get("last_change")
-    need = (f"It adjusts once there are {CUTOFF_MIN_HITS}+ hits you acted on (likes, saves, follows, playlist adds) "
-            f"from {CUTOFF_MIN_PLAYLISTS}+ playlists; so far {info['hits']} from {info['playlists']}.")
-
-    def basis(c):
-        return (f"based on {c['hits']} hits across {c['playlists']} playlists "
-                f"(your bigger hits have up to about {c['top_fans']:,} fans)")
-
-    def moved(c):
-        return "lowered" if c["to"] < c["from"] else "raised"
-
-    if state == "waiting":
-        if value == info["default"]:
-            return f"Mainstream cutoff: {value:,} fans (the default). {need}"
-        when = f" on {_day(info['last_date'])}" if info.get("last_date") else ""
-        return f"Mainstream cutoff: {value:,} fans, last changed{when}. Not adjusting right now. {need}"
-    if state == "holding":
-        if last:
-            how = f"{moved(last).capitalize()} from {last['from']:,} on {_day(last['date'])} ({last.get('run', 'real run')}), {basis(last)}."
-        else:
-            how = f"Last changed on {_day(info['last_date'])}."
-        return f"Mainstream cutoff: {value:,} fans. {how} Next change possible {_day(info['next_change'])}."
-    if state == "changed":
-        return (f"Mainstream cutoff: {moved(change)} from {change['from']:,} to {change['to']:,} fans today, "
-                f"{basis(change)}. Next change possible {_day(info['next_change'])}.")
-    if state == "preview":
-        return (f"Mainstream cutoff: {change['to']:,} fans (preview only, not saved). A real run would "
-                f"{'lower' if change['to'] < change['from'] else 'raise'} it from {change['from']:,}, {basis(change)}.")
-    if state == "steady":
-        return f"Mainstream cutoff: {value:,} fans, unchanged: it already matches your hits ({basis(change)})."
-    return f"Mainstream cutoff: {value:,} fans."

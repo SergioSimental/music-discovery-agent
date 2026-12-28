@@ -67,7 +67,7 @@ class RunOptions:
     artists: int = 20
     tracks_per_artist: int = 2
     seeds: int = 20
-    max_listeners: int | None = None   # None: learned from your hits; 0: no limit
+    max_listeners: int | None = None   # None: the default (500,000 Deezer fans); 0: no limit
     include_unverified: bool = False
     repeat_after_days: int = 180
     balance: int = 60                  # percent reserved for your own taste
@@ -240,7 +240,6 @@ def execute(paths: Paths, opts: RunOptions, spotify, services: Services, *, toda
         n_artists=opts.artists,
         tracks_per_artist=opts.tracks_per_artist,
         max_listeners=source.default_max_audience if opts.max_listeners is None else (opts.max_listeners or None),
-        adapt_max_listeners=opts.max_listeners is None,
         include_unverified=opts.include_unverified,
         repeat_after_days=opts.repeat_after_days,
         lastfm_user=opts.lastfm_user if source.name == "Last.fm" else None,
@@ -344,7 +343,7 @@ def publish_preview(paths: Paths, opts: RunOptions, spotify, result, *, today: d
     hadn't been a preview. Nothing is picked again, so you get exactly what the preview showed.
 
     Refused when the preview found nothing, or when a playlist made today already has any of these artists (so
-    nobody is recorded twice). A preview doesn't save a new mainstream cutoff; the next run saves it as usual."""
+    nobody is recorded twice)."""
     if result is None or not getattr(result, "picks", None):
         return RunOutcome(code=1, message="There's no preview with artists to turn into a playlist.")
     try:

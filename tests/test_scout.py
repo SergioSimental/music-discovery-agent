@@ -587,37 +587,6 @@ def test_old_logs_are_converted_once(tmp_path):
     assert fb.data["artists"]["deerhunter"]["name"] == "Deerhunter"
 
 
-def test_cutoff_learning_is_slow(tmp_path):
-    fb = FeedbackStore(tmp_path / "log.json")
-    fb.record_playlist("p1", "s", TODAY, [(f"a{i}", f"A{i}", 10_000, [f"u{i}"]) for i in range(12)])
-    fb.observe_library(view(liked={f"a{i}" for i in range(12)}), TODAY)
-    assert fb.learned_max_audience(TODAY, 1_000_000) is None          # one playlist isn't enough
-    fb.record_playlist("p2", "s", TODAY, [(f"b{i}", f"B{i}", 10_000, [f"v{i}"]) for i in range(3)])
-    fb.observe_library(view(liked={f"a{i}" for i in range(12)} | {f"b{i}" for i in range(3)}), TODAY)
-    assert fb.learned_max_audience(TODAY, 1_000_000, commit=False) == 500_000   # a preview shows it...
-    assert "learned_max" not in fb.data                                         # ...without saving it
-    assert fb.learned_max_audience(TODAY, 1_000_000) == 500_000       # at most halves per step
-    assert fb.learned_max_audience(TODAY, 1_000_000) == 500_000       # same day: no second step
-    assert fb.learned_max_audience(TODAY + dt.timedelta(days=3), 1_000_000) == 500_000
-    week = [TODAY + dt.timedelta(days=7 * i) for i in range(1, 5)]
-    assert [fb.learned_max_audience(d, 1_000_000) for d in week] == [250_000, 125_000, 62_500, 50_000]   # floor
-
-
-def test_cutoff_learned_too_fast_by_an_older_version_is_reset(tmp_path):
-    import json
-    path = tmp_path / "log.json"
-    path.write_text(json.dumps({"version": 2, "playlists": [], "artists": {}, "learned_max": 250_000}))
-    assert "learned_max" not in FeedbackStore(path).data
-
-
-def test_cutoff_ignores_play_only_hits(tmp_path):
-    fb = FeedbackStore(tmp_path / "log.json")
-    for p in ("p1", "p2"):
-        fb.record_playlist(p, "s", TODAY, [(f"{p}a{i}", f"A{i}", 5_000, [f"{p}u{i}"]) for i in range(6)])
-    fb.observe_plays([play("x", f"A{i}", f"2026-12-0{d}T10:00:00Z") for i in range(6) for d in (1, 2, 3)], set(), TODAY)
-    assert fb.learned_max_audience(TODAY, 1_000_000) is None
-
-
 def test_playlist_stats_add_up(tmp_path):
     fb = scout_store(tmp_path, TODAY - dt.timedelta(days=30))
     fb.record_playlist("pl2", "s", TODAY, [("x1", "X1", 1, ["u:x1"])])
@@ -1358,83 +1327,29 @@ def test_verdicts_from_the_old_rule_are_checked_again():
 
 
 
-# ================================================================= issue 2: explaining the mainstream cutoff
-def store_with_strong_hits(tmp_path, playlists=2, per_playlist=6, fans=10_000):
-    fb = FeedbackStore(tmp_path / "log.json")
-    names = []
-    for p in range(playlists):
-        batch = [(f"p{p}a{i}", f"P{p}A{i}", fans, [f"u{p}{i}"]) for i in range(per_playlist)]
-        fb.record_playlist(f"pl{p}", "s", TODAY - dt.timedelta(days=7), batch)
-        names += [k for k, *_ in batch]
-    fb.observe_library(view(liked=set(names)), TODAY)
-    return fb
-
-
-def test_cutoff_waiting_explains_what_is_missing(tmp_path):
-    fb = store_with_strong_hits(tmp_path, playlists=1)
-    assert fb.learned_max_audience(TODAY, 1_000_000) is None
-    assert fb.cutoff_explanation() == ("Mainstream cutoff: 1,000,000 fans (the default). It adjusts once there are 10+ hits "
-                                       "you acted on (likes, saves, follows, playlist adds) from 2+ playlists; so far 6 from 1.")
-
-
-def test_cutoff_change_is_recorded_and_explained(tmp_path):
-    fb = store_with_strong_hits(tmp_path)
-    assert fb.learned_max_audience(TODAY, 1_000_000) == 500_000
-    assert fb.cutoff_explanation() == ("Mainstream cutoff: lowered from 1,000,000 to 500,000 fans today, based on 12 hits "
-                                       "across 2 playlists (your bigger hits have up to about 10,000 fans). "
-                                       "Next change possible Dec 16.")
-    [entry] = fb.data["learned_max_history"]
-    assert entry == {"date": "2026-12-09", "from": 1_000_000, "to": 500_000, "hits": 12, "playlists": 2,
-                     "top_fans": 10_000, "run": "real run"}
-
-
-def test_cutoff_holding_says_when_and_why(tmp_path):
-    fb = store_with_strong_hits(tmp_path)
-    fb.learned_max_audience(TODAY, 1_000_000)
-    assert fb.learned_max_audience(TODAY + dt.timedelta(days=2), 1_000_000) == 500_000
-    assert fb.cutoff_explanation() == ("Mainstream cutoff: 500,000 fans. Lowered from 1,000,000 on Dec 9 (real run), "
-                                       "based on 12 hits across 2 playlists (your bigger hits have up to about 10,000 fans). "
-                                       "Next change possible Dec 16.")
-
-
-def test_cutoff_preview_says_it_is_not_saved(tmp_path):
-    fb = store_with_strong_hits(tmp_path)
-    assert fb.learned_max_audience(TODAY, 1_000_000, commit=False) == 500_000
-    assert "learned_max" not in fb.data and "learned_max_history" not in fb.data
-    assert fb.cutoff_explanation().startswith("Mainstream cutoff: 500,000 fans (preview only, not saved). "
-                                              "A real run would lower it from 1,000,000")
-
-
-def test_cutoff_steady_when_already_at_target(tmp_path):
-    fb = store_with_strong_hits(tmp_path, fans=400_000)       # target = min(1M, 3 x 400k) = 1M = the default
-    assert fb.learned_max_audience(TODAY, 1_000_000) == 1_000_000
-    assert fb.cutoff_explanation().startswith("Mainstream cutoff: 1,000,000 fans, unchanged: it already matches your hits")
-    assert "learned_max_history" not in fb.data
-
-
-def test_cutoff_set_before_history_existed_is_still_explained(tmp_path):
-    # Real case: the log saved 500,000 on Dec 9 by a version that didn't keep a history yet
+# ---- the mainstream cutoff is only what you set
+def test_only_you_change_the_cutoff(tmp_path):
+    """It used to halve itself week by week as small hits piled up, which would have shut out bigger ones."""
     import json
-    path = tmp_path / "log.json"
-    fb = store_with_strong_hits(tmp_path)
-    fb.data.update(learned_max=500_000, learned_max_date="2026-12-09")
+    fb = FeedbackStore(tmp_path / "log.json")
+    for p in range(3):
+        fb.record_playlist(f"pl{p}", "s", TODAY - dt.timedelta(days=7),
+                           [(f"p{p}a{i}", f"P{p}A{i}", 5_000, [f"u{p}{i}"]) for i in range(6)])
+    fb.observe_library(view(liked=set(fb.data["artists"])), TODAY)
     fb.save()
-    again = FeedbackStore(path)
-    again.learned_max_audience(TODAY + dt.timedelta(days=1), 1_000_000)
-    assert again.cutoff_explanation() == "Mainstream cutoff: 500,000 fans. Last changed on Dec 9. Next change possible Dec 16."
-
-
-def test_cutoff_line_reaches_the_report(tmp_path):
-    fb = store_with_strong_hits(tmp_path)
+    old = json.loads((tmp_path / "log.json").read_text(encoding="utf-8"))
+    old.update(learned_max=125_000, learned_max_date="2026-12-01",
+               learned_max_history=[{"date": "2026-12-01", "from": 250_000, "to": 125_000}])
+    (tmp_path / "log.json").write_text(json.dumps(old), encoding="utf-8")
+    fb = FeedbackStore(tmp_path / "log.json")
+    assert not [k for k in fb.data if k.startswith("learned")]           # one it had learned is forgotten
     sp = FakeSpotify()
-    sp.liked = [a["name"] for a in fb.data["artists"].values()]      # the library still has those likes
-    res = run(sp, FakeSource(), FakeMB(), Settings(n_artists=3, tracks_per_artist=1, adapt_max_listeners=True),
-              {}, TODAY, feedback=fb, **QUIET)
-    text = write_report(res, tmp_path / "r.md", TODAY, None, fb).read_text(encoding="utf-8")
-    assert "Mainstream cutoff: lowered from 1,000,000 to 500,000 fans today" in text
-    manual = run(sp, FakeSource(), FakeMB(), Settings(n_artists=3, tracks_per_artist=1, max_listeners=300_000),
-                 {}, TODAY, feedback=fb, **QUIET)
-    assert manual.cutoff_line == "Mainstream cutoff: 300,000 fans (set with --max-listeners)."
+    sp.liked = [a["name"] for a in fb.data["artists"].values()]
+    for limit, line in ((300_000, "Mainstream cutoff: 300,000 fans. "), (None, "Mainstream cutoff: none. ")):
+        res = run(sp, FakeSource(), FakeMB(), Settings(n_artists=3, tracks_per_artist=1, max_listeners=limit),
+                  {}, TODAY, feedback=fb, **QUIET)
+        assert res.max_listeners == limit
+        assert line in write_report(res, tmp_path / "r.md", TODAY, None, fb).read_text(encoding="utf-8")
 
 
 # ================================================================= issue 3: explaining Discogs results
@@ -2544,22 +2459,6 @@ def test_old_name_only_verdicts_still_apply_until_they_expire():
     m = PinkMB({})
     run(FakeSpotify(), Src(), m, Settings(n_artists=3), {}, TODAY, verdicts=dict(old), **QUIET)
     assert "Ambient AI Moods" not in m.calls                # the old name-only entry is still honoured
-
-
-# ---- S-9: no tiny cutoff moves
-def test_cutoff_ignores_moves_under_ten_percent(tmp_path):
-    fb = FeedbackStore(tmp_path / "log.json")
-    fb.data["learned_max"], fb.data["learned_max_date"] = 810_936, "2026-11-01"
-    for i in range(12):
-        a = fb.artist(f"a{i}", f"A{i}"); a["recommended"].append("2026-11-20"); a["signals"]["like"] = "2026-11-21"
-        a["audience"] = 270_000
-    fb.data["playlists"] = [{"id": f"p{i % 3}", "created": "2026-11-20", "tracks": [{"artist": f"a{i}", "uri": f"u{i}"}]}
-                            for i in range(12)]
-    assert fb.learned_max_audience(TODAY, 1_000_000) == 810_936          # target 810,000: under 10% away
-    assert fb.cutoff_info["state"] == "steady"
-    for i in range(12):
-        fb.data["artists"][f"a{i}"]["audience"] = 200_000              # target 600,000: a real shift
-    assert fb.learned_max_audience(TODAY, 1_000_000) == 600_000
 
 
 # ---- S-11: names that used to merge
