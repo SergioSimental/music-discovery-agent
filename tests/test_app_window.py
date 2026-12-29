@@ -155,6 +155,20 @@ def test_run_without_client_id_offers_settings(tmp_path, qapp, monkeypatch):
     w.deleteLater()
 
 
+def test_settings_columns_are_about_as_long(window, qapp):
+    from PySide6.QtWidgets import QFrame
+    page = window.pages["settings"]
+    window.resize(2400, 900)            # side by side whatever the fonts
+    window.show()
+    window.go("settings")
+    _pump(qapp)
+    ends = {}
+    for f in page.widget().findChildren(QFrame, "panel"):
+        if f.isVisible() and f.parentWidget() is page.widget():
+            ends[f.x()] = max(ends.get(f.x(), 0), f.y() + f.height())
+    assert len(ends) == 2 and max(ends.values()) - min(ends.values()) < 0.2 * max(ends.values()), ends
+
+
 def test_settings_page_saves_run_options(window, qapp):
     from music_scout.app.prefs import AppPrefs
     page = window.pages["settings"]
@@ -171,6 +185,15 @@ def test_settings_page_saves_run_options(window, qapp):
     page._save()
     p = AppPrefs.load(window.ctx.paths.app_prefs)
     assert p.run.artists == 25 and p.run.balance == 80 and p.run.max_listeners == 0
+    assert (p.run.returning, p.run.returning_tracks) == (5, 2) and page.total.text() == "60 songs"
+    page.n_back.setValue(3)
+    page._save()
+    assert AppPrefs.load(window.ctx.paths.app_prefs).run.returning == 3
+    page.back_on.setChecked(False)
+    assert page.total.text() == "50 songs" and not page.n_back.isEnabled()
+    page._save()
+    p = AppPrefs.load(window.ctx.paths.app_prefs)
+    assert p.run.returning == 0 and p.run.artists == 25 and not page.back_on.isChecked()       # stays off
     assert json.loads(window.ctx.paths.settings.read_text())["spotify_client_id"] == CID
 
 

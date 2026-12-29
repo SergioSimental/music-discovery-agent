@@ -14,7 +14,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QBoxLayout, QComboBox, QFrame,
 
 from .. import appdata, insights
 from ..deezer import Deezer
-from ..runner import DISCOGS_KEY
+from ..runner import DISCOGS_KEY, RunOptions
 from ..settings import client_id_problem, redirect_problem
 from . import mac
 from .chart import HitsChart
@@ -265,11 +265,12 @@ class TodayPage(Page):
         self.open_playlist.setEnabled(bool(self._playlist))
         self.open_report.setEnabled(bool(latest))
         self._picks = summary.picks
-        n_tracks = sum(len(p.tracks) for p in summary.picks)
+        n_tracks = sum(len(p.tracks) for p in summary.picks + summary.returning)
+        back = f" · {len(summary.returning)} returning" if summary.returning else ""
         if latest:
             kind = "Preview" if latest.preview else "Playlist"
             when = "today" if latest.date == today else _date(latest.date)
-            self.subtitle.setText(f"{kind} from {when} · {len(summary.picks)} new artists · {n_tracks} tracks"
+            self.subtitle.setText(f"{kind} from {when} · {len(summary.picks)} new artists{back} · {n_tracks} tracks"
                                   + (f" · stopped early: {summary.stopped_early}" if summary.stopped_early else ""))
         else:
             self.subtitle.setText("Nothing yet")
@@ -862,8 +863,8 @@ class LikesPage(Page):
                                 "playing. Select one or more to change your mind.", "Not for me", self._not_for_me,
                                 searchable=True, empty_text="No liked artists yet. They appear after you react "
                                                             "to a Scout playlist.")
-        self.split = ArtistList("Split", "You removed a song, and like none of theirs so far. That says something about "
-                                "the song, not the artist.", "Not for me", self._not_for_me, searchable=True,
+        self.split = ArtistList("Split", "You removed a song, and like none of theirs so far. They get another "
+                                "try with other songs, up to 2 times.", "Not for me", self._not_for_me, searchable=True,
                                 empty_text="Nobody. Artists show here when you remove one of their songs.")
         self.nope = ArtistList("Out", "You removed songs from two of their albums, or marked them Not for me. They "
                                "won't be suggested again.", "Allow again", self._allow, searchable=True,
@@ -1004,6 +1005,7 @@ class SettingsPage(Page):
         self.lastfm.setPlaceholderText("Leave empty to skip")
         ll.addWidget(self.lastfm)
         left.addWidget(lf)
+        left.addWidget(self._schedule_panel(win))       # here so both columns are about as long
         left.addStretch(1)
 
         pk, pl = frame("panel", spacing=8)
@@ -1013,7 +1015,7 @@ class SettingsPage(Page):
         self.cut_mode = QComboBox()
         self.cut_mode.addItems(["Set a limit", "No limit"])
         self.cut_mode.setAccessibleName("Mainstream cutoff")
-        self.cut_mode.currentIndexChanged.connect(lambda i: self.cut_value.setEnabled(i == 0))
+        self.cut_mode.currentIndexChanged.connect(self._cutoff_text)
         self.cut_value = QSpinBox()
         self.cut_value.setRange(1_000, 100_000_000)
         self.cut_value.setSingleStep(50_000)
@@ -1026,7 +1028,8 @@ class SettingsPage(Page):
         cut.addWidget(self.cut_mode)
         cut.addWidget(self.cut_value)
         pl.addLayout(cut)
-        pl.addWidget(label("Artists with more fans on Deezer are skipped. This only changes when you change it.", "small"))
+        self.cut_note = label("", "small")
+        pl.addWidget(self.cut_note)
         self.balance_label = label("", "small")
         pl.addWidget(self.balance_label)
         self.balance = QSlider(Qt.Orientation.Horizontal)
@@ -1036,25 +1039,14 @@ class SettingsPage(Page):
         self.balance.setAccessibleName("Share from your own top artists")
         self.balance.valueChanged.connect(self._balance_text)
         pl.addWidget(self.balance)
-        grid = QGridLayout()
-        grid.addWidget(label("Artists per playlist", "small"), 0, 0)
-        self.n_artists = QSpinBox()
-        self.n_artists.setRange(5, 50)
-        grid.addWidget(self.n_artists, 0, 1)
-        grid.addWidget(label("Tracks per artist", "small"), 1, 0)
-        self.n_tracks = QSpinBox()
-        self.n_tracks.setRange(1, 5)
-        grid.addWidget(self.n_tracks, 1, 1)
-        pl.addLayout(grid)
         private_box, self.private = check_with_note("Make the playlist private")
         unverified_box, self.unverified = check_with_note(
             "Include unconfirmed artists", "Also keep artists that couldn't be confirmed as human; they're marked "
                                            "in the report.")
         pl.addWidget(private_box)
         pl.addWidget(unverified_box)
+        right.addWidget(self._playlist_panel())
         right.addWidget(pk)
-
-        right.addWidget(self._schedule_panel(win))
 
         dt_, dtl = frame("panel", spacing=8)
         dtl.addWidget(label("Your data", "h2"))
@@ -1143,6 +1135,60 @@ class SettingsPage(Page):
         self.update_status.setVisible(bool(self.update_status.text()))
         self.check_now_btn.setEnabled(not updater.checking)
         self.about_download.setVisible(updater.state.available(updater.current) is not None)
+
+    def _playlist_panel(self) -> QFrame:
+        """How many artists and songs each playlist has: new ones, and ones you've had before."""
+        f, lay = frame("panel", spacing=8)
+        head = QHBoxLayout()
+        head.addWidget(label("Each playlist", "h2"), 1)
+        self.total = label("", "rowName", wrap=False)
+        head.addWidget(self.total)
+        lay.addLayout(head)
+        self.mix = label("", "small")
+        lay.addWidget(self.mix)
+
+        def spin(lo: int, hi: int, name: str) -> QSpinBox:
+            s = QSpinBox()
+            s.setRange(lo, hi)
+            s.setAccessibleName(name)
+            s.valueChanged.connect(self._playlist_text)
+            return s
+        self.n_artists, self.n_tracks = spin(5, 50, "New artists"), spin(1, 5, "Songs per new artist")
+        self.n_back, self.n_back_tracks = spin(1, 20, "Returning artists"), spin(1, 3, "Songs per returning artist")
+        back_box, self.back_on = check_with_note(
+            "Bring artists back", "In the same playlist, with songs you haven't had. Artists you removed one song of come "
+                                  "first, then past hits. New artists take any empty places.")
+        self.back_on.toggled.connect(self._playlist_text)
+        rows = (("New artists", self.n_artists), ("Songs each", self.n_tracks), None,
+                ("Returning artists", self.n_back), ("Songs each", self.n_back_tracks))
+        grid = QGridLayout()
+        for i, r in enumerate(rows):
+            if r is None:
+                grid.addWidget(back_box, i, 0, 1, 2)
+            else:
+                grid.addWidget(label(r[0], "small"), i, 0)
+                grid.addWidget(r[1], i, 1)
+        lay.addLayout(grid)
+        lay.addWidget(label("What removing a song does", "rowName"))
+        lay.addWidget(label("<b>One song:</b> that song won't come back. The artist can, up to 2 times.<br>"
+                            "<b>Two songs from different albums:</b> the artist is out, unless you like one of their songs."
+                            "<br><b>Liking, saving or following them later:</b> they count as a hit again.", "small", rich=True))
+        return f
+
+    def _cutoff_text(self, *_) -> None:
+        limit = self.cut_mode.currentIndex() == 0
+        self.cut_value.setEnabled(limit)
+        self.cut_note.setText("Artists with more fans on Deezer are skipped. This only changes when you change it." if limit
+                              else "Artists of any size can come up, very well-known ones too.")
+
+    def _playlist_text(self, *_) -> None:
+        on = self.back_on.isChecked()
+        for w in (self.n_back, self.n_back_tracks):
+            w.setEnabled(on)
+        new = self.n_artists.value() * self.n_tracks.value()
+        back = self.n_back.value() * self.n_back_tracks.value() if on else 0
+        self.total.setText(f"{new + back} songs")
+        self.mix.setText(f"{new} from new artists, {back} from returning artists" if back else "All from new artists")
 
     def _schedule_panel(self, win) -> QFrame:
         from .prefs import SCHEDULE_HOURS
@@ -1258,11 +1304,15 @@ class SettingsPage(Page):
         r = ctx.prefs.run
         self.cut_mode.setCurrentIndex(1 if r.max_listeners == 0 else 0)
         self.cut_value.setValue(r.max_listeners or Deezer.default_max_audience)
-        self.cut_value.setEnabled(self.cut_mode.currentIndex() == 0)
+        self._cutoff_text()
         self.balance.setValue(r.balance)
         self._balance_text(r.balance)
         self.n_artists.setValue(r.artists)
         self.n_tracks.setValue(r.tracks_per_artist)
+        self.back_on.setChecked(r.returning > 0)
+        self.n_back.setValue(r.returning or RunOptions.returning)
+        self.n_back_tracks.setValue(r.returning_tracks)
+        self._playlist_text()
         self.private.setChecked(not r.public)
         p = ctx.prefs
         self.often.set(str(p.schedule_days))
@@ -1308,6 +1358,8 @@ class SettingsPage(Page):
         cutoff = self.cut_value.value() if self.cut_mode.currentIndex() == 0 else 0
         self.ctx.prefs.run = replace(self.ctx.prefs.run, max_listeners=cutoff, balance=self.balance.value(),
                                      artists=self.n_artists.value(), tracks_per_artist=self.n_tracks.value(),
+                                     returning=self.n_back.value() if self.back_on.isChecked() else 0,
+                                     returning_tracks=self.n_back_tracks.value(),
                                      public=not self.private.isChecked(),
                                      include_unverified=self.unverified.isChecked())
         p = self.ctx.prefs

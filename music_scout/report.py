@@ -111,6 +111,20 @@ def write_report(result: Result, path: Path, today: dt.date, playlist_url: str |
         lines.append(f"- Human-made check (score {p.vetting.score}): " + "; ".join(md(r) for r in p.vetting.reasons))
         lines.append("")
 
+    back, wanted = getattr(result, "returning", []), getattr(result, "returning_wanted", 0)
+    if wanted:
+        lines += [f"## Returning artists ({len(back)})", ""]
+        if len(back) < wanted:
+            n = wanted - len(back)
+            lines += [("Nobody" if not back else f"Only {len(back)}") + " could come back this time, so there's room for "
+                      f"{n} more new artist{'s' if n != 1 else ''}.", ""]
+        for r in back:
+            lines.append(f"### [{md(r.name)}]({r.spotify_url})" if r.spotify_url else f"### {md(r.name)}")
+            lines.append(f"- {'Split' if r.kind == 'split' else 'Past hit'}: {md(r.why)}")
+            lines.append("- Tracks: " + "; ".join(
+                f"[{md(t['name'])}]({t['url']})" if t.get("url") else md(t["name"]) for t in r.tracks))
+            lines.append("")
+
     if result.dropped:
         lines += ["## Filtered out", ""]
         for c, v in result.dropped:

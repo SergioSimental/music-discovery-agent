@@ -424,7 +424,7 @@ QLineEdit:focus, QSpinBox:focus, QComboBox:focus, QFontComboBox:focus, QPlainTex
 QTableWidget:focus, QListWidget:focus {{ border: 2px solid {focus}; }}
 QCheckBox::indicator:focus {{ border: 2px solid {focus}; }}
 QCheckBox:focus {{ color: {p.text}; }}
-QSlider:focus::handle:horizontal {{ border: 2px solid {focus}; }}
+QSlider::handle:horizontal:focus {{ border: 2px solid {focus}; }}
 QTabBar::tab:focus {{ border: 2px solid {focus}; }}
 QMessageBox, QDialog {{ background: {p.bg}; }}
 """

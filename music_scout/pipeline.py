@@ -57,6 +57,8 @@ class Settings:
     n_seeds: int = 20
     n_artists: int = 20
     tracks_per_artist: int = 2
+    returning: int = 0                  # places for artists you've had before; new artists take the empty ones
+    returning_tracks: int = 2
     max_listeners: int | None = 1_000_000
     include_unverified: bool = False
     repeat_after_days: int = 180
@@ -116,10 +118,23 @@ class Pick:
 
 
 @dataclass
+class Returning:
+    """An artist you've had before, back with other songs."""
+    key: str
+    name: str
+    kind: str               # "split": you removed a song and like none so far; "hit": you like them
+    why: str
+    tracks: list[dict]
+    spotify_url: str | None = None
+
+
+@dataclass
 class Result:
     seeds: list[str] = field(default_factory=list)
     hit_seeds: list[str] = field(default_factory=list)
     picks: list[Pick] = field(default_factory=list)
+    returning: list[Returning] = field(default_factory=list)
+    returning_wanted: int = 0
     dropped: list[tuple[Candidate, Vetting]] = field(default_factory=list)
     skipped: list[tuple[str, str]] = field(default_factory=list)
     stopped_early: str | None = None
@@ -257,12 +272,6 @@ def learn_from_feedback(feedback, spotify, library, view, settings: Settings, to
                 raise
             except SpotifyError as e:
                 log(f"  (couldn't check a Scout playlist: {str(e)[:100]})")
-    try:
-        feedback.fill_albums(spotify)
-    except SpotifyRateLimited:
-        raise
-    except SpotifyError as e:       # they count as different albums until this works
-        log(f"  (couldn't look up the albums of songs you removed: {str(e)[:100]})")
     return new
 
 
@@ -643,6 +652,12 @@ def run(spotify, source, mb, settings: Settings, history: dict[str, str], today:
     progress("learning", 0, 0)
     if feedback is not None:
         result.new_removals = learn_from_feedback(feedback, spotify, library, view, settings, today, log)
+        try:
+            feedback.fill_albums(spotify)
+        except SpotifyRateLimited:
+            raise
+        except SpotifyError as e:       # they count as different albums until this works
+            log(f"  (couldn't look up the albums of songs you removed: {str(e)[:100]})")
         all_hits = feedback.hits(today)
         hits = {k: v[0] for k, v in all_hits.items()}
         all_hits = {k: v for k, v in all_hits.items() if k not in stop_keys}
@@ -696,8 +711,20 @@ def run(spotify, source, mb, settings: Settings, history: dict[str, str], today:
             log(f"  {len(front)} rechecked artists go first")
     log(f"  {len(cands)} new-to-you candidates")
 
-    # ---- vet and pick, keeping the playlist balanced ----------------------------
+    # ---- artists you've had before -------------------------------------------------
     total = settings.n_artists
+    if feedback is not None and settings.returning > 0:
+        if stopped():
+            return result
+        result.returning_wanted = settings.returning
+        already = {norm(n) for n in settings.extra_known} | set(settings.manual_minus)
+        if not bring_back(result, feedback, spotify, dates, settings, used_tracks, library, today, already, log):
+            return result
+        total += settings.returning - len(result.returning)       # new artists take the empty places
+        result.target_artists = total
+        result.target_songs = total * settings.tracks_per_artist
+
+    # ---- vet and pick, keeping the playlist balanced ----------------------------
     learned_slots = total - math.ceil(total * settings.balance)
     per_seed: dict[str, int] = defaultdict(int)
     state = {"checks": 0, "outage_streak": 0, "learned": 0, "spotify_errors": 0}
@@ -1005,6 +1032,73 @@ def run(spotify, source, mb, settings: Settings, history: dict[str, str], today:
     fill_songs(result, used_tracks)
     result.fill_line = fill_explanation(result, found_first)
     return result
+
+
+def bring_back(result: Result, feedback, spotify, dates, settings: Settings, used: SongMemory, library, today, known,
+               log) -> bool:
+    """Fill the places for returning artists from the front of the line (FeedbackStore.line), with songs you
+    haven't liked, put in a playlist or had from Music Scout. False: Spotify wants us to stop."""
+    line = feedback.line(today, known)
+    if not line:
+        log("  nobody to bring back yet: new artists take their places")
+        return True
+    have = library.songs() if hasattr(library, "songs") else set()
+    for uri in have:
+        used.add(uri)
+    failed = 0
+    for key, kind in line[:settings.returning * 4]:       # someone may have no songs left
+        if len(result.returning) >= settings.returning or failed >= MAX_SPOTIFY_ERROR_STREAK:
+            break
+        a = feedback.data["artists"][key]
+        name, sid = a["name"], a.get("spotify_id")
+        try:
+            popularity = dates.top_tracks_detail(name)
+        except ServiceUnavailable:
+            popularity = []
+        had: dict[str, int] = {}
+
+        def choose(raw):
+            raw = [t for t in raw if had.get(t.get("on"), 0) < 2]      # you removed two songs of that album
+            r = choose_tracks(raw, name, settings.returning_tracks, popularity, sid, exclude=used,
+                              avoid_albums={album: n > 0 for album, n in had.items()})
+            return r if r and (r["how"] == "id" or not (sid or r["warning"])) else None     # never a namesake
+        try:
+            feedback.fill_albums(spotify, key=key)
+            had.update(feedback.albums_of(key))
+            raw = spotify.search_artist_raw(name)
+            r = choose(raw)
+            if len(raw) >= 10 and (r is None or len(r["tracks"]) < settings.returning_tracks):
+                r = choose(raw + spotify.search_artist_raw(name, offset=10)) or r
+        except SpotifyRateLimited as e:
+            result.stopped_early = f"Spotify rate limit before any new artist (asked to wait {e.retry_after or 0:,}s)"
+            result.spotify_blocked = True
+            log(f"  ! {result.stopped_early}")
+            return False
+        except SpotifyError as e:
+            failed += 1
+            log(f"  ? {name}: Spotify search failed, not brought back this time ({str(e)[:80]})")
+            continue
+        except Exception as e:  # noqa: BLE001 - unexpected data: lose one artist, not the run
+            log(f"  ? {name}: unexpected data, not brought back this time ({type(e).__name__})")
+            continue
+        if not r or not r["tracks"]:
+            log(f"  - {name}: no other songs found, so the next in line comes back instead")
+            continue
+        for t in r["tracks"]:
+            used.add(t["uri"], t.get("name"), t.get("artist_ids", ()), t.get("isrc"))
+        result.returning.append(Returning(key, name, kind, feedback.why_back(key, kind), r["tracks"], r["artist_url"]))
+        log(f"  < {name} is back ({'split' if kind == 'split' else 'past hit'})")
+    return True
+
+
+def in_order(result: Result) -> list:
+    """The playlist's artists in playing order: the returning ones spread among the new, not all at the end."""
+    out, back = list(result.picks), result.returning
+    if back:
+        gap = len(out) / len(back)
+        for i in range(len(back) - 1, -1, -1):
+            out.insert(round(gap * (i + 1)), back[i])
+    return out
 
 
 def fill_songs(result: Result, used) -> None:

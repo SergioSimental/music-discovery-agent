@@ -88,6 +88,7 @@ class PickRow:
     score: int | None = None
     verified: bool = True
     checks: str = ""
+    kind: str = ""                # returning artists: "Split" or "Past hit"
     tags: str = ""
 
 
@@ -98,6 +99,7 @@ class ReportSummary:
     notes: list[str] = field(default_factory=list)
     stopped_early: str | None = None
     picks: list[PickRow] = field(default_factory=list)
+    returning: list[PickRow] = field(default_factory=list)      # because: why they're back
 
 
 _UNESCAPE = re.compile(r"\\(.)")
@@ -143,9 +145,15 @@ def parse_report(text: str) -> ReportSummary:
         elif line.startswith("**Note:** ") and section is None:
             s.notes.append(line[len("**Note:** "):].rstrip("."))
         elif line.startswith("## "):
-            section = "picks" if line.startswith("## New artists") else "other"
+            section = ("picks" if line.startswith("## New artists") else
+                       "returning" if line.startswith("## Returning artists") else "other")
             pick = None
-        elif section == "picks" and line.startswith("### "):
+        elif section == "returning" and pick is not None and line.startswith(("- Split: ", "- Past hit: ")):
+            pick.kind, why = line[2:].split(": ", 1)
+            pick.because = unmd(why)
+        elif section == "returning" and pick is not None and line.startswith("- Tracks: "):
+            pick.tracks = _split_links(line[len("- Tracks: "):])
+        elif section in ("picks", "returning") and line.startswith("### "):
             head = line[4:].strip()
             m = _LINK.match(head)
             if m:
@@ -153,7 +161,7 @@ def parse_report(text: str) -> ReportSummary:
                 pick = PickRow(unmd(m.group("text")), url if url.startswith("https://") else None)
             else:
                 pick = PickRow(unmd(head))
-            s.picks.append(pick)
+            (s.picks if section == "picks" else s.returning).append(pick)
         elif section == "picks" and pick is not None:
             if line.startswith("**Unverified"):
                 pick.verified = False

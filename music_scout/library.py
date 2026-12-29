@@ -135,6 +135,14 @@ class Library:
                 ids.setdefault(i, name)
         return ids
 
+    def songs(self) -> set[str]:
+        """Track uris you already have, as far as Spotify shows: liked, in your own playlists, or played lately."""
+        out = {f"spotify:track:{i}" for i in self.data.get("tracks", {})}
+        for pl in self.data.get("playlists", {}).values():
+            out.update(pl.get("songs", ()))
+        out.update(e["uri"] for e in getattr(self, "recent_events", None) or () if e.get("uri"))
+        return out
+
     def _remember(self, credits) -> None:
         for name, i in credits:
             if i:
@@ -146,18 +154,23 @@ class Library:
         # This tool's own playlists are watched for your removals, not counted as "known".
         self.scout_snapshots = {pl["id"]: pl["snapshot"] for pl in everything if pl.get("scout")}
         current = [pl for pl in everything if not pl.get("scout")]
-        stale = [pl for pl in current if cached.get(pl["id"], {}).get("snapshot") != pl["snapshot"]]
-        with_ids = hasattr(self.sp, "playlist_item_credits")
-        read = (lambda pl: self.sp.playlist_item_credits(pl["id"])) if with_ids else \
-               (lambda pl: [[n, None] for n in self.sp.playlist_item_artists(pl["id"])])
+        with_songs = hasattr(self.sp, "playlist_contents")
+        # A copy saved before songs were kept is read once more, so returning artists never bring a song you have.
+        stale = [pl for pl in current if cached.get(pl["id"], {}).get("snapshot") != pl["snapshot"]
+                 or (with_songs and "songs" not in cached[pl["id"]])]
+        read = (lambda pl: self.sp.playlist_contents(pl["id"])) if with_songs else \
+               (lambda pl: (self.sp.playlist_item_credits(pl["id"]), None)) if hasattr(self.sp, "playlist_item_credits") else \
+               (lambda pl: ([[n, None] for n in self.sp.playlist_item_artists(pl["id"])], None))
         with ThreadPoolExecutor(WORKERS) as pool:
             fetched = dict(zip([pl["id"] for pl in stale], pool.map(lambda pl: _paced(read, pl), stale)))
         new_cache = {}
         for pl in current:   # playlists you deleted simply drop out
             if pl["id"] in fetched:
-                credits = fetched[pl["id"]]
+                credits, songs = fetched[pl["id"]]
                 entry = {"snapshot": pl["snapshot"], "artists": sorted({n for n, _ in credits}),
                          "credits": [list(c) for c in sorted({(n, i) for n, i in credits if i})]}
+                if songs is not None:
+                    entry["songs"] = sorted(set(songs))
             else:
                 entry = cached[pl["id"]]
             new_cache[pl["id"]] = entry

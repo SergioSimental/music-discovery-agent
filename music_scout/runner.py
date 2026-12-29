@@ -26,7 +26,7 @@ from .lastfm import LastFM
 from .library import Library
 from .musicbrainz import MusicBrainz
 from .paths import Paths
-from .pipeline import Settings, run
+from .pipeline import Settings, in_order, run
 from .report import write_report
 from .sources import Discogs, Wikidata, Wikipedia
 from .spotify import SpotifyError, SpotifyQuotaExceeded, SpotifyRateLimited
@@ -64,8 +64,10 @@ def _stderr(msg: str) -> None:
 @dataclass
 class RunOptions:
     """The command line's options; the app sets the same ones from its Settings page."""
-    artists: int = 20
+    artists: int = 15                  # new artists; they also take the places nobody comes back for
     tracks_per_artist: int = 2
+    returning: int = 5                 # artists you've had before, back with other songs; 0: none
+    returning_tracks: int = 2
     seeds: int = 20
     max_listeners: int | None = None   # None: the default (500,000 Deezer fans); 0: no limit
     include_unverified: bool = False
@@ -239,6 +241,8 @@ def execute(paths: Paths, opts: RunOptions, spotify, services: Services, *, toda
         n_seeds=opts.seeds,
         n_artists=opts.artists,
         tracks_per_artist=opts.tracks_per_artist,
+        returning=max(0, opts.returning),
+        returning_tracks=max(1, opts.returning_tracks),
         max_listeners=source.default_max_audience if opts.max_listeners is None else (opts.max_listeners or None),
         include_unverified=opts.include_unverified,
         repeat_after_days=opts.repeat_after_days,
@@ -305,13 +309,13 @@ def execute(paths: Paths, opts: RunOptions, spotify, services: Services, *, toda
         playlist_url, code = make_playlist(spotify, feedback, result, today, opts.public, err=err, test=opts.test)
 
     report = write_report(result, report_path(paths.reports, today, opts.dry_run), today, playlist_url, feedback)
-    n_tracks = sum(len(p.tracks) for p in result.picks)
-    log(f"\n{len(result.picks)} artists, {n_tracks} tracks ({spotify.calls} Spotify requests).")
+    n_tracks = sum(len(p.tracks) for p in [*result.picks, *result.returning])
+    log(f"\n{len(result.picks)} artists{_and_back(result)}, {n_tracks} tracks ({spotify.calls} Spotify requests).")
     log(f"Report: {report}")
     if playlist_url:
         log(f"Playlist: {playlist_url}")
     if not message:
-        message = (f"{len(result.picks)} new artists, {n_tracks} tracks"
+        message = (f"{len(result.picks)} new artists{_and_back(result)}, {n_tracks} tracks"
                    + (" (preview: no playlist made)" if opts.dry_run else "")
                    + (". Some problems: see the report's notes." if code else "."))
     kind = ""
@@ -360,17 +364,21 @@ def publish_preview(paths: Paths, opts: RunOptions, spotify, result, *, today: d
                                           "made into a playlist. Run a new preview to get fresh artists.")
     playlist_url, code = make_playlist(spotify, feedback, result, today, opts.public, err=err, test=opts.test)
     report = write_report(result, report_path(paths.reports, today, False), today, playlist_url, feedback)
-    n_tracks = sum(len(pk.tracks) for pk in result.picks)
+    n_tracks = sum(len(pk.tracks) for pk in [*result.picks, *result.returning])
     log(f"Report: {report}")
     if playlist_url:
         log(f"Playlist: {playlist_url}")
-    message = (f"Made your playlist: {len(result.picks)} new artists, {n_tracks} tracks." if playlist_url and not code
+    message = (f"Made your playlist: {len(result.picks)} new artists{_and_back(result)}, {n_tracks} tracks." if playlist_url and not code
                else "The playlist couldn't be made in full. The report says what happened.")
     return RunOutcome(code=code, report=report, playlist_url=playlist_url, picks=len(result.picks), tracks=n_tracks,
                       spotify_calls=spotify.calls, message=message, result=result)
 
 
 # ---- helpers kept from scout.py (the command line imports them from here) --------------------------------
+
+def _and_back(result) -> str:
+    return f" and {len(result.returning)} returning" if result.returning else ""
+
 
 def explain_no_picks(result) -> tuple[str, int]:
     """What to tell you when a run found no artists, and the exit code (2 = something went wrong)."""
@@ -387,12 +395,13 @@ def make_playlist(spotify, feedback, result, today: dt.date, public: bool, err=_
     """Create the playlist and add the tracks. Every Spotify failure is caught: the report is always
     written, with a note saying what went wrong, and only picks whose tracks really landed are recorded.
     In Test mode it's always private and named "[TEST] Scout: ...". Returns (playlist link or None, exit code)."""
-    uris = [t["uri"] for pick in result.picks for t in pick.tracks]
+    uris = [t["uri"] for artist in in_order(result) for t in artist.tracks]
+    back = f" and {len(result.returning)} returning" if result.returning else ""
     names = ", ".join(pk.candidate.name for pk in result.picks[:4])
     try:
         playlist = spotify.create_playlist(
             playlist_name(f"Scout: {today:%b %d, %Y}", test),
-            f"{len(result.picks)} new-to-you artists, vetted for AI-generated music. Featuring {names} and more.",
+            f"{len(result.picks)} new-to-you artists{back}, vetted for AI-generated music. Featuring {names} and more.",
             public=public and not test,
         )
     except SpotifyError as e:
@@ -420,8 +429,9 @@ def make_playlist(spotify, feedback, result, today: dt.date, public: bool, err=_
     landed = set(uris[:added])
     recorded = [(pk.candidate.key, pk.candidate.name, pk.listeners, pk.tracks, pk.spotify_id)
                 for pk in result.picks if pk.tracks and all(t["uri"] in landed for t in pk.tracks)]
-    if recorded:
-        feedback.record_playlist(playlist["id"], snapshot, today, recorded)
+    returned = [(r.key, r.kind, r.tracks) for r in result.returning if all(t["uri"] in landed for t in r.tracks)]
+    if recorded or returned:
+        feedback.record_playlist(playlist["id"], snapshot, today, recorded, returned)
         feedback.save()
     return playlist_url, exit_code
 

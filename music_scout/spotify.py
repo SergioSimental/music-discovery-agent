@@ -25,6 +25,7 @@ from spotipy.oauth2 import SpotifyOauthError
 
 from . import safeio
 from .auth import ScoutPKCE, SignInError, SignInNeeded, TokenStore
+from .tracks import album_key
 from .util import norm
 
 API = "https://api.spotify.com/v1"
@@ -242,13 +243,17 @@ class Spotify:
         return [(e.get("item") or e.get("track") or {}).get("uri") for e in self._pages(url, 5_000)
                 if (e.get("item") or e.get("track") or {}).get("uri")]
 
-    PLAYLIST_FIELDS = "next,items(item(artists(name,id)),track(artists(name,id)))"
+    PLAYLIST_FIELDS = "next,items(item(uri,artists(name,id)),track(uri,artists(name,id)))"
 
     def playlist_item_artists(self, playlist_id: str, max_items: int = 20_000) -> list[str]:
         return [name for name, _ in self.playlist_item_credits(playlist_id, max_items)]
 
     def playlist_item_credits(self, playlist_id: str, max_items: int = 20_000) -> list[list[str]]:
-        """[[artist name, artist id]] in one playlist. Asks for artist names and ids only, which keeps
+        """[[artist name, artist id]] in one playlist."""
+        return self.playlist_contents(playlist_id, max_items)[0]
+
+    def playlist_contents(self, playlist_id: str, max_items: int = 20_000) -> tuple[list[list[str]], list[str]]:
+        """([[artist name, artist id]], [track uri]) in one playlist. Asks for those only, which keeps
         responses small. Since Feb 2026 Spotify only returns the contents of playlists you own."""
         base = f"{API}/playlists/{playlist_id}/items?limit=50"
         try:
@@ -257,10 +262,13 @@ class Spotify:
             raise
         except SpotifyError:
             entries = list(self._pages(base, max_items))   # in case the fields filter is refused
-        credits = []
+        credits, uris = [], []
         for entry in entries:
-            credits += self._credits(entry.get("item") or entry.get("track"))
-        return credits
+            track = entry.get("item") or entry.get("track") or {}
+            credits += self._credits(track)
+            if isinstance(track.get("uri"), str):
+                uris.append(track["uri"])
+        return credits, uris
 
     def followed_artists(self, max_artists: int = 5_000) -> list[str]:
         return [name for name, _ in self.followed_credits(max_artists)]
@@ -292,15 +300,14 @@ class Spotify:
         isrc = (t.get("external_ids") or {}).get("isrc")
         if isinstance(isrc, str) and isrc:
             out["isrc"] = isrc   # recording code: the same recording released twice shares it
-        album = (t.get("album") or {}).get("id")
-        if isinstance(album, str) and album:
-            out["album"] = album
+        album = album_key((t.get("album") or {}).get("name"))
+        if album:
+            out["on"] = album
         return out
 
     def track_album(self, uri: str) -> str | None:
-        """The Spotify id of the album a track is on."""
-        album = (self._req("GET", f"/tracks/{uri.rsplit(':', 1)[-1]}").get("album") or {}).get("id")
-        return album if isinstance(album, str) and album else None
+        """Which album a track is on, as album_key() writes it."""
+        return album_key((self._req("GET", f"/tracks/{uri.rsplit(':', 1)[-1]}").get("album") or {}).get("name"))
 
     def search_artist_raw(self, name: str, offset: int = 0) -> list[dict]:
         """One search for tracks credited to this artist name (10 results, Spotify's maximum)."""
@@ -308,7 +315,7 @@ class Spotify:
             q = f'artist:"{name.replace(chr(34), "")}"'
             res = self._req("GET", "/search", params={"q": q, "type": "track", "limit": 10, "offset": offset})
             return [self._raw_track(t) for t in res.get("tracks", {}).get("items", [])]
-        return self._cached(f"v2|artist|{norm(name)}|{offset}", fetch)
+        return self._cached(f"v3|artist|{norm(name)}|{offset}", fetch)
 
     def search_isrc(self, isrc: str) -> dict | None:
         """The exact recording, by its international recording code."""
@@ -316,7 +323,7 @@ class Spotify:
             res = self._req("GET", "/search", params={"q": f"isrc:{isrc}", "type": "track", "limit": 1})
             items = res.get("tracks", {}).get("items", [])
             return self._raw_track(items[0]) if items else None
-        return self._cached(f"v2|isrc|{isrc}", fetch)
+        return self._cached(f"v3|isrc|{isrc}", fetch)
 
     def recent_plays(self) -> list[dict]:
         """Your last 50 plays: [{uri, artists, playlist (id it was played from, or None), played_at}]."""

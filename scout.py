@@ -96,8 +96,12 @@ def _main(paths: Paths, argv=None) -> int:
     if git_warning:
         print(git_warning, file=sys.stderr)
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--artists", type=int, default=20, help="how many new artists to find (default 20)")
+    p.add_argument("--artists", type=int, default=15, help="how many new artists to find (default 15)")
     p.add_argument("--tracks-per-artist", type=int, default=2)
+    p.add_argument("--returning", type=int, default=5,
+                   help="how many artists you've had before come back with other songs (default 5, 0 = none); "
+                        "new artists take the places nobody comes back for")
+    p.add_argument("--returning-tracks", type=int, default=2)
     p.add_argument("--seeds", type=int, default=20, help="how many of your top artists to branch out from")
     p.add_argument("--max-listeners", type=int, default=None,
                    help="skip artists with more fans/listeners than this; 0 = no limit "
@@ -204,7 +208,8 @@ def _main(paths: Paths, argv=None) -> int:
                 return log_plays(paths, spotify, today)
             services = build_services(paths, vault)
             opts = RunOptions(
-                artists=args.artists, tracks_per_artist=args.tracks_per_artist, seeds=args.seeds,
+                artists=args.artists, tracks_per_artist=args.tracks_per_artist,
+                returning=args.returning, returning_tracks=args.returning_tracks, seeds=args.seeds,
                 max_listeners=args.max_listeners, include_unverified=args.include_unverified,
                 repeat_after_days=args.repeat_after_days, balance=args.balance, lastfm_user=args.lastfm_user,
                 public=args.public, dry_run=dry_run, refresh_library=args.refresh_library, test=paths.test,

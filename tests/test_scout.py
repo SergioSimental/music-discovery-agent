@@ -541,7 +541,7 @@ def test_one_play_through_is_not_a_reaction(tmp_path):
 
 def albums_store(tmp_path):
     fb = FeedbackStore(tmp_path / "log.json")
-    song = lambda u, album: {"uri": u, "name": u.upper(), "album": album}
+    song = lambda u, album: {"uri": u, "name": u.upper(), "on": album}
     fb.record_playlist("p", "s", TODAY, [("a", "A", 9, [song("a1", "x"), song("a2", "x")]),        # one album
                                          ("b", "B", 9, [song("b1", "x"), song("b2", "y")]),
                                          ("c", "C", 9, ["c1", "c2"])])                              # albums not known
@@ -601,15 +601,15 @@ def test_albums_of_older_removed_songs_are_looked_up_once(tmp_path):
 
 def test_songs_come_from_different_albums_when_they_can():
     def song(name, album, *artists):
-        return {**raw_track(name, *(artists or (("A", "a"),))), "album": album}
+        return {**raw_track(name, *(artists or (("A", "a"),))), "on": album}
     ranks = [{"title": t, "rank": r, "own": True} for t, r in (("One", 90), ("Two", 80), ("Three", 10), ("Guest", 85))]
     raw = [song("One", "x"), song("Two", "x"), song("Three", "y"), song("Guest", "z", ("B", "b"), ("A", "a"))]
     pick = lambda songs, n=2: [t["name"] for t in choose_tracks(songs, "A", n, ranks, "a")["tracks"]]
     assert pick(raw) == ["One", "Three"] and pick(raw, 3) == ["One", "Three", "Two"]
     assert pick(raw[:2]) == ["One", "Two"]                                 # only one album: both from it
-    assert choose_tracks(raw, "A", 1, ranks, "a")["tracks"][0]["album"] == "x"
+    assert choose_tracks(raw, "A", 1, ranks, "a")["tracks"][0]["on"] == "x"
     from music_scout.spotify import Spotify
-    assert Spotify._raw_track({"uri": "u", "album": {"id": "abc"}})["album"] == "abc"
+    assert Spotify._raw_track({"uri": "u", "album": {"name": "Purple Haze (Deluxe)"}})["on"] == "purplehaze"
 
 
 def test_removing_a_track_is_a_thumbs_down_and_blocks(tmp_path):

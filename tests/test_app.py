@@ -509,7 +509,7 @@ def test_prefs_round_trip_and_clamp(tmp_path):
     (tmp_path / "bad.json").write_text(json.dumps({"run": {"artists": 10_000, "balance": "x", "max_listeners": -5},
                                                    "themes": "nope", "window": [10, 10]}))
     r = AppPrefs.load(tmp_path / "bad.json")
-    assert r.run.artists == 50 and r.run.balance == 60 and r.run.max_listeners is None and r.window == (800, 560)
+    assert r.run.artists == 45 and r.run.returning == 5 and r.run.balance == 60 and r.run.max_listeners is None and r.window == (800, 560)
     (tmp_path / "junk.json").write_text("{{{")
     assert AppPrefs.load(tmp_path / "junk.json").run == RunOptions()
 

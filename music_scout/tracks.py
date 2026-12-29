@@ -64,6 +64,21 @@ def split_title(title: str) -> tuple[str, str | None, bool]:
     return base, remixer, is_version
 
 
+EDITION = re.compile(r"\b(deluxe|explicit|clean|edited|edition|version|remaster(ed)?|expanded|bonus|anniversary|reissue|"
+                     r"extended|complete|digital)\b", re.I)
+
+
+def album_key(name) -> str | None:
+    """An album's name for telling albums apart. Spotify lists one album several times (explicit, clean, deluxe),
+    each with its own id, so names are compared, without the edition: "Purple Haze (Deluxe)" -> "purplehaze"."""
+    if not isinstance(name, str) or not name.strip():
+        return None
+    short = re.sub(r"\s*[\(\[]([^\)\]]*)[\)\]]", lambda m: "" if EDITION.search(m.group(1)) else m.group(0), name)
+    main, *rest = re.split(r"\s[-–—]\s", short)
+    short = " - ".join([main] + [r for r in rest if not EDITION.search(r)])
+    return norm(short) or name.strip().lower()
+
+
 class SongMemory:
     """The songs already used in Scout playlists (and earlier in this run)."""
 
@@ -124,21 +139,28 @@ class KnownSongs:
             or bool(self._keys(track.get("name") or "") & self.titles)
 
 
-def spread(picks: list[tuple], n: int) -> list[dict]:
+def spread(picks: list[tuple], n: int, avoid=()) -> list[dict]:
     """The best n of [(score, track)], best first, from different albums while the artist has songs of their own on
-    others: two songs from one album say little about the rest of an artist's music."""
-    left, out, albums = [t for _, t in picks], [], set()
+    others: two songs from one album say little about the rest of an artist's music. avoid: albums they've had songs
+    from already, {album: True if you removed one of those}: those come last."""
+    left, out, had = [t for _, t in picks], [], dict(avoid)
+
+    def tier(t) -> int:
+        if t["role"] == "own" and t.get("on") and t["on"] not in had:
+            return 0
+        return 3 if had.get(t.get("on")) else 2 if t.get("on") else 1       # 1: which album isn't known
     while left and len(out) < n:
-        t = left[0] if not out else next((t for t in left if t["role"] == "own" and t.get("album") not in albums), left[0])
+        t = min(left, key=tier) if had else left[0]       # the best of the best tier: left is in order
         left.remove(t)
         out.append(t)
-        if t.get("album"):
-            albums.add(t["album"])
+        if t.get("on"):
+            had.setdefault(t["on"], False)
     return out
 
 
 def choose_tracks(raw: list[dict], artist_name: str, n: int, popularity: list[dict] = (),
-                  artist_id: str | None = None, exclude=frozenset(), known: KnownSongs | None = None) -> dict | None:
+                  artist_id: str | None = None, exclude=frozenset(), known: KnownSongs | None = None,
+                  avoid_albums=()) -> dict | None:
     """raw: Spotify tracks [{uri, name, url, artists: [{id, name, url}]}].
     popularity: Deezer top tracks [{title, rank, own}].
     Returns {artist_id, artist_url, tracks: [{uri, name, url, role}], how, warning} or None if the artist
@@ -197,8 +219,8 @@ def choose_tracks(raw: list[dict], artist_name: str, n: int, popularity: list[di
                  "artist_ids": [i for i in ids if i], "score": score, "original": not is_version}
         if t.get("isrc"):
             entry["isrc"] = t["isrc"]
-        if t.get("album"):
-            entry["album"] = t["album"]
+        if t.get("on"):
+            entry["on"] = t["on"]
         g = groups.setdefault(base, [])
         g.append(entry)
 
@@ -214,6 +236,6 @@ def choose_tracks(raw: list[dict], artist_name: str, n: int, popularity: list[di
         rep = max(originals or entries, key=lambda e: e["score"])
         picks.append((best, rep))
     picks.sort(key=lambda x: -x[0])
-    tracks = [{k: v for k, v in rep.items() if k not in ("score", "original")} for rep in spread(picks, n)]
+    tracks = [{k: v for k, v in rep.items() if k not in ("score", "original")} for rep in spread(picks, n, avoid_albums)]
     return {"artist_id": artist_id, "artist_url": artist_url, "tracks": tracks, "how": how, "warning": warning,
             "confirmed": confirmed}

@@ -58,6 +58,7 @@ TRACK_PLAYLISTS_DAYS = 120   # stop checking Scout playlists for removals after 
 STATE_SIGNALS = {"follow": "followed", "album": "albums", "like": "liked", "playlist": "playlists", "top": "top_short"}
 POSITIVE = {"follow", "album", "like", "playlist", "top", "manual_plus"}
 LIKED = POSITIVE - {"top"}      # clear actions, which count for more than removing a song; plays don't
+SPLIT_TURNS = 2                 # how often a split artist comes back before Music Scout stops trying
 OUT_AFTER = 2                   # songs you remove, each from a different album, before the artist is out
 
 
@@ -119,7 +120,7 @@ def _valid_track(t) -> bool:
     return (isinstance(t, dict) and isinstance(t.get("uri"), str) and isinstance(t.get("artist"), str)
             and isinstance(t.get("name", ""), str)
             and isinstance(t.get("artist_ids", []), list) and all(isinstance(i, str) for i in t.get("artist_ids", []))
-            and all(t.get(k) is None or isinstance(t.get(k), str) for k in ("isrc", "album")))
+            and all(t.get(k) is None or isinstance(t.get(k), str) for k in ("isrc", "on", "back")))
 
 
 def _valid_alias(a) -> bool:
@@ -376,9 +377,12 @@ class FeedbackStore:
             filled += 1
         return filled
 
-    def record_playlist(self, playlist_id: str, snapshot: str | None, created: dt.date, picks) -> None:
+    def record_playlist(self, playlist_id: str, snapshot: str | None, created: dt.date, picks,
+                        returning=()) -> None:
         """picks: [(artist key, artist name, audience, tracks, Spotify artist id (optional))]
-        tracks: track uris, or track dicts {uri, name, artist_ids, isrc, album} so the song itself is remembered."""
+        tracks: track uris, or track dicts {uri, name, artist_ids, isrc, on (the album)} so the song itself is remembered.
+        returning: [(artist key, "split" or "hit", tracks)]: artists you've had before. Their tracks are marked, so
+        they're watched like the others but don't count as recommended again."""
         tracks = []
         for key, name, audience, uris, *rest in picks:
             a = self.artist(key, name)
@@ -387,24 +391,32 @@ class FeedbackStore:
                 a["audience"] = audience
             if rest and rest[0]:
                 a["spotify_id"] = rest[0]
-            for u in uris:
-                if isinstance(u, dict):
-                    t = {"uri": u["uri"], "artist": key}
-                    if isinstance(u.get("name"), str) and u["name"]:
-                        t["name"] = u["name"]
-                    ids = [i for i in u.get("artist_ids") or [] if isinstance(i, str) and i]
-                    if ids:
-                        t["artist_ids"] = ids
-                    if isinstance(u.get("isrc"), str) and u["isrc"]:
-                        t["isrc"] = u["isrc"]
-                    if isinstance(u.get("album"), str) and u["album"]:
-                        t["album"] = u["album"]
-                    tracks.append(t)
-                else:
-                    tracks.append({"uri": u, "artist": key})
+            tracks += self._entries(key, uris)
+        for key, kind, uris in returning:
+            tracks += [{**t, "back": kind} for t in self._entries(key, uris)]
         self.data["playlists"].append(
             {"id": playlist_id, "snapshot": snapshot, "created": created.isoformat(), "tracks": tracks}
         )
+
+    @staticmethod
+    def _entries(key: str, uris) -> list[dict]:
+        tracks = []
+        for u in uris:
+            if isinstance(u, dict):
+                t = {"uri": u["uri"], "artist": key}
+                if isinstance(u.get("name"), str) and u["name"]:
+                    t["name"] = u["name"]
+                ids = [i for i in u.get("artist_ids") or [] if isinstance(i, str) and i]
+                if ids:
+                    t["artist_ids"] = ids
+                if isinstance(u.get("isrc"), str) and u["isrc"]:
+                    t["isrc"] = u["isrc"]
+                if isinstance(u.get("on"), str) and u["on"]:
+                    t["on"] = u["on"]
+                tracks.append(t)
+            else:
+                tracks.append({"uri": u, "artist": key})
+        return tracks
 
     def repair_names(self, names: dict[str, str]) -> None:
         """Artists carried over from history.json were stored as 'animalcollective': restore real names."""
@@ -579,7 +591,7 @@ class FeedbackStore:
     def _removed(self) -> dict[str, int]:
         """{artist you removed songs of and like nothing of: how many different albums they were from}. A song
         whose album isn't known counts on its own."""
-        albums = {t["uri"]: t["album"] for p in self.data["playlists"] for t in p["tracks"] if t.get("album")}
+        albums = {t["uri"]: t["on"] for p in self.data["playlists"] for t in p["tracks"] if t.get("on")}
         return {k: len({albums.get(u) or u for u in a["removed"]}) for k, a in self.data["artists"].items()
                 if a.get("removed") and not self.liked(k)}
 
@@ -595,13 +607,69 @@ class FeedbackStore:
         """Artists you removed songs of from two albums, and like nothing of."""
         return {k for k, n in self._removed().items() if n >= OUT_AFTER}
 
-    def fill_albums(self, spotify, limit: int = 40) -> int:
-        """Look up the album of removed songs recorded before albums were saved: one request each, only once."""
+    def turns(self) -> dict[str, list[tuple[str, str]]]:
+        """{artist: [(day, "split" or "hit")]}: when they came back, oldest first."""
+        out: dict[str, list] = {}
+        for p in self.data["playlists"]:
+            for key, kind in dict.fromkeys((t["artist"], t["back"]) for t in p["tracks"] if t.get("back")):
+                out.setdefault(key, []).append((p["created"], kind))
+        return {k: sorted(v) for k, v in out.items()}
+
+    def line(self, today: dt.date, known=()) -> list[tuple[str, str]]:
+        """Who comes back next: [(artist key, "split" or "hit")]. Split artists first, in the order they became
+        split; then the ones you like, longest since they were in a playlist first. A turn puts you at the back of
+        the line. Nobody from the last playlist, and nobody you marked as known (keys)."""
+        turns, artists = self.turns(), self.data["artists"]
+        kept = [p for p in self.data["playlists"] if p["tracks"]]
+        skip = {t["artist"] for t in kept[-1]["tracks"]} | set(known) if kept else set(known)
+        split = []
+        for k in self.split():
+            mine = [day for day, kind in turns.get(k, []) if kind == "split"]
+            if len(mine) < SPLIT_TURNS:
+                split.append((max(mine + [min(artists[k]["removed"].values())]), k))
+        liked = []
+        hits = self.hits(today)
+        for k in dict.fromkeys([*hits, *(k for k in artists if self.liked(k))]):
+            days = artists[k]["recommended"] + [day for day, _ in turns.get(k, [])]
+            if days:
+                liked.append((max(days), -hits.get(k, ("", 0))[1], k))
+        return [(k, kind) for kind, rows in (("split", sorted(split)), ("hit", sorted(liked)))
+                for *_, k in rows if k not in skip]
+
+    def albums_of(self, key: str) -> dict[str, int]:
+        """{album: how many of its songs you removed}, for the songs you've had from an artist."""
+        gone, out = self.data["artists"].get(key, {}).get("removed", {}), {}
+        songs = {t["uri"]: t["on"] for p in self.data["playlists"] for t in p["tracks"] if t["artist"] == key and t.get("on")}
+        for uri, album in songs.items():
+            out[album] = out.get(album, 0) + (uri in gone)
+        return out
+
+    def why_back(self, key: str, kind: str) -> str:
+        """'You removed Fortress and kept Loro' or 'You liked a track on Dec 9'."""
+        a = self.data["artists"][key]
+        if kind == "split":
+            gone = self.song_names(a["removed"])
+            kept = self.song_names(dict.fromkeys(t["uri"] for p in self.data["playlists"] for t in p["tracks"]
+                                                 if t["artist"] == key and t["uri"] not in a["removed"]))
+            return f"You removed {' and '.join(gone) or 'a song'}" + (f" and kept {' and '.join(kept[:2])}" if kept else "")
+        said = {"like": "liked a song", "album": "saved an album", "follow": "followed them",
+                "playlist": "added a song to a playlist", "manual_plus": "marked them as liked"}
+        for s, words in said.items():
+            if s in a["signals"]:
+                d = _d(a["signals"][s])
+                return f"You {words} on {d:%b} {d.day}"
+        return "You kept playing them"
+
+    def fill_albums(self, spotify, limit: int = 40, key: str | None = None) -> int:
+        """Look up the album of removed songs recorded before albums were saved: one request each, only once.
+        key: of every song you've had from this artist instead."""
         artists = self.data["artists"]
         removed = {u for k in self._removed() if "manual_minus" not in artists[k]["signals"] for u in artists[k]["removed"]}
-        todo = [t for p in self.data["playlists"] for t in p["tracks"] if t["uri"] in removed and "album" not in t]
+        todo = [t for p in self.data["playlists"] for t in p["tracks"]
+                if (t["artist"] == key if key else t["uri"] in removed) and "on" not in t]
         for t in todo[:limit]:
-            t["album"] = spotify.track_album(t["uri"]) or ""
+            t.pop("album", None)        # an early version kept Spotify's id here
+            t["on"] = spotify.track_album(t["uri"]) or ""
         return len(todo[:limit])
 
     def song_names(self, uris) -> list[str]:
@@ -685,7 +753,7 @@ class FeedbackStore:
         out, hits = [], self.hits(today)
         for p in [p for p in self.data["playlists"] if not p.get("gone")][-last:]:
             age = (today - _d(p["created"])).days
-            artists = list(dict.fromkeys(t["artist"] for t in p["tracks"]))
+            artists = list(dict.fromkeys(t["artist"] for t in p["tracks"] if not t.get("back")))
             uris = {t["uri"] for t in p["tracks"]}
             row = {"created": p["created"], "age": age, "artists": len(artists), "hits": [], "some_interest": 0,
                    "removed": 0, "removed_tracks": 0, "removed_liked": 0, "heard": 0, "unheard": 0}

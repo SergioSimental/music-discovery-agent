@@ -16,7 +16,7 @@ SCHEDULE_HOURS = range(5, 24)  # "At": 5:00 AM to 11:00 PM
 CLOSE_ACTIONS = ("ask", "tray", "quit")   # what closing the window does
 
 # Run options the app lets you change, with their allowed range.
-RUN_LIMITS = {"artists": (5, 50), "tracks_per_artist": (1, 5), "seeds": (5, 50), "repeat_after_days": (30, 720),
+RUN_LIMITS = {"artists": (5, 50), "tracks_per_artist": (1, 5), "returning": (0, 20), "returning_tracks": (1, 3), "seeds": (5, 50), "repeat_after_days": (30, 720),
               "balance": (0, 100)}
 
 
@@ -49,6 +49,8 @@ class AppPrefs:
                 v = r.get(k)
                 if isinstance(v, int) and not isinstance(v, bool):
                     vals[k] = min(hi, max(lo, v))
+            if "artists" in vals and "returning" not in r:       # saved before artists came back: same length overall
+                vals["artists"] = max(5, vals["artists"] - p.run.returning)
             v = r.get("max_listeners")
             if v is None or (isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= 1_000_000_000):
                 vals["max_listeners"] = v
@@ -81,7 +83,8 @@ class AppPrefs:
     def save(self, path: Path) -> None:
         r = self.run
         data = {
-            "run": {"artists": r.artists, "tracks_per_artist": r.tracks_per_artist, "seeds": r.seeds,
+            "run": {"artists": r.artists, "tracks_per_artist": r.tracks_per_artist, "returning": r.returning,
+                    "returning_tracks": r.returning_tracks, "seeds": r.seeds,
                     "repeat_after_days": r.repeat_after_days, "balance": r.balance, "max_listeners": r.max_listeners,
                     "include_unverified": r.include_unverified, "public": r.public},
             "appearance": self.appearance.to_dict(),
