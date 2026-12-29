@@ -8,8 +8,8 @@ what you did with them:
   "+ Artist" in feedback.txt   +4      they're in your 4-week top artists +3
   played them from anywhere other than a Scout playlist     +1 per day (up to 5 days)
   played them from a Scout playlist: first play of a track +0.25, each replay of it +0.5 (up to +2 in all)
-  remove a track from a Scout playlist          -3 (and the artist is never recommended again)
-  "- Artist" in feedback.txt                    -3 (same)
+  remove a track from a Scout playlist          -3 (unless you like, save or follow them)
+  "- Artist" in feedback.txt                    -3 (and the artist is never recommended again)
   unlike a track you had liked                  -1
   no reaction at all 4 weeks after recommending -0.5
 
@@ -59,6 +59,7 @@ STATE_SIGNALS = {"follow": "followed", "album": "albums", "like": "liked", "play
 POSITIVE = {"follow", "album", "like", "playlist", "top", "manual_plus"}
 LIKED = POSITIVE - {"top"}      # clear actions, which count for more than removing a song; plays don't
 SPLIT_TURNS = 2                 # how often a split artist comes back before Music Scout stops trying
+LIKES_TO_ASK = 2                # liked songs of an artist marked "Not for me" before asking about them again
 OUT_AFTER = 2                   # songs you remove, each from a different album, before the artist is out
 
 
@@ -93,6 +94,11 @@ def _date_map(v) -> bool:
     return isinstance(v, dict) and all(isinstance(k, str) and _is_date(d) for k, d in v.items())
 
 
+def _valid_mark(m) -> bool:
+    return m is None or (isinstance(m, dict) and _is_int(m.get("songs")) and _is_int(m.get("now"))
+                         and isinstance(m.get("had"), list) and all(isinstance(s, str) for s in m["had"]))
+
+
 def _valid_artist(a) -> bool:
     return (isinstance(a, dict)
             and all(k in a for k in ("name", "recommended", "signals", "removed"))   # every entry ever written has these
@@ -105,6 +111,7 @@ def _valid_artist(a) -> bool:
             and all(isinstance(k, str) and _dates(v) for k, v in a.get("scout_plays", {}).items())
             and (a.get("audience") is None or _is_int(a.get("audience")))
             and isinstance(a.get("ever_positive", False), bool)
+            and _valid_mark(a.get("mark"))
             and (a.get("spotify_id") is None or isinstance(a.get("spotify_id"), str)))
 
 
@@ -120,7 +127,8 @@ def _valid_track(t) -> bool:
     return (isinstance(t, dict) and isinstance(t.get("uri"), str) and isinstance(t.get("artist"), str)
             and isinstance(t.get("name", ""), str)
             and isinstance(t.get("artist_ids", []), list) and all(isinstance(i, str) for i in t.get("artist_ids", []))
-            and all(t.get(k) is None or isinstance(t.get(k), str) for k in ("isrc", "on", "back")))
+            and all(t.get(k) is None or isinstance(t.get(k), str) for k in ("isrc", "on", "back"))
+            and (t.get("kept") is None or _is_date(t["kept"])))
 
 
 def _valid_alias(a) -> bool:
@@ -558,6 +566,41 @@ class FeedbackStore:
                 else:
                     a["signals"].pop(sig, None)
 
+    def observe_songs(self, saved: set[str], liked: dict[str, int], today: dt.date) -> None:
+        """After observe_library and observe_manual, when your whole library was read. saved: track uris you liked or
+        put in your own playlists; liked: {artist key: liked songs}. Notes which songs of returning artists you kept,
+        and what you had of an artist when you marked them "Not for me" (see changed_your_mind)."""
+        for p in self.data["playlists"]:
+            for t in p["tracks"]:
+                if t.get("back"):
+                    if t["uri"] in saved:
+                        t.setdefault("kept", today.isoformat())
+                    else:
+                        t.pop("kept", None)
+        for key, a in self.data["artists"].items():
+            if "manual_minus" not in a["signals"]:
+                a.pop("mark", None)
+                continue
+            n, have = liked.get(key, 0), [s for s in ("follow", "album") if s in a["signals"]]
+            was = a.get("mark") or {"songs": n, "had": have}
+            # Undoing a like or a follow starts the count again from there.
+            a["mark"] = {"songs": min(was["songs"], n), "had": [s for s in was["had"] if s in have], "now": n}
+
+    def changed_your_mind(self) -> dict[str, list[str]]:
+        """{artist you marked "Not for me": what you did since that clearly says otherwise}. One liked song doesn't."""
+        out = {}
+        for key, a in self.data["artists"].items():
+            m = a.get("mark")
+            if not m or "manual_minus" not in a["signals"]:
+                continue
+            did = [words for s, words in (("follow", "followed them"), ("album", "saved one of their albums"))
+                   if s in a["signals"] and s not in m["had"]]
+            if m["now"] - m["songs"] >= LIKES_TO_ASK:
+                did.append(f"liked {m['now'] - m['songs']} of their songs")
+            if did:
+                out[key] = did
+        return out
+
     # ---- scoring -----------------------------------------------------------
     @staticmethod
     def scout_play_points(a: dict, today: dt.date) -> float:
@@ -603,9 +646,12 @@ class FeedbackStore:
                 if n < OUT_AFTER and "manual_minus" not in artists[k]["signals"]]
         return [k for _, k in sorted(rows)]
 
-    def out(self) -> set[str]:
-        """Artists you removed songs of from two albums, and like nothing of."""
-        return {k for k, n in self._removed().items() if n >= OUT_AFTER}
+    def out(self, marked=None) -> set[str]:
+        """Artists you removed songs of from two albums, and like nothing of. marked: who is "Not for me" in
+        feedback.txt right now; someone you've allowed again since the last run and like isn't out."""
+        artists = self.data["artists"]
+        return {k for k, n in self._removed().items() if n >= OUT_AFTER
+                and not (marked is not None and k not in marked and LIKED & set(artists[k]["signals"]))}
 
     def turns(self) -> dict[str, list[tuple[str, str]]]:
         """{artist: [(day, "split" or "hit")]}: when they came back, oldest first."""
@@ -614,6 +660,28 @@ class FeedbackStore:
             for key, kind in dict.fromkeys((t["artist"], t["back"]) for t in p["tracks"] if t.get("back")):
                 out.setdefault(key, []).append((p["created"], kind))
         return {k: sorted(v) for k, v in out.items()}
+
+    def came_back(self) -> list[dict]:
+        """Every time an artist came back, newest first, and what you did with those songs:
+        [{key, name, day, kind, songs, kept, removed, played, last (their latest turn), tries (split turns so far)}]"""
+        out, tries, latest = [], {}, {k: v[-1][0] for k, v in self.turns().items()}
+        for p in sorted(self.data["playlists"], key=lambda p: p["created"]):
+            mine: dict[str, list] = {}
+            for t in p["tracks"]:
+                if t.get("back"):
+                    mine.setdefault(t["artist"], []).append(t)
+            for key, tracks in mine.items():
+                a, kind = self.data["artists"].get(key) or {"name": key}, tracks[0]["back"]
+                tries[key] = tries.get(key, 0) + (kind == "split")
+                if p.get("gone"):
+                    continue
+                out.append({"key": key, "name": a["name"], "day": p["created"], "playlist": p["id"], "kind": kind,
+                            "songs": [t.get("name") or "a song" for t in tracks],
+                            "kept": sum(1 for t in tracks if t.get("kept")),
+                            "removed": sum(1 for t in tracks if t["uri"] in a.get("removed", {})),
+                            "played": any(a.get("scout_plays", {}).get(t["uri"]) for t in tracks),
+                            "last": latest[key] == p["created"], "tries": tries[key]})
+        return sorted(out, key=lambda r: r["day"], reverse=True)
 
     def line(self, today: dt.date, known=()) -> list[tuple[str, str]]:
         """Who comes back next: [(artist key, "split" or "hit")]. Split artists first, in the order they became

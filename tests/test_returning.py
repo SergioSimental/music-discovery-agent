@@ -176,7 +176,7 @@ def test_songs_you_already_have_are_skipped(tmp_path):
                          "playlists": {"p": {"songs": [f"spotify:track:B {i}" for i in range(1, 7)]}}}
             self.recent_events, self.sp, self.ids = [{"uri": "spotify:track:A 4"}], Shop(), {}
         def __getattribute__(self, name):
-            return super().__getattribute__(name) if name in ("songs", "data", "recent_events", "sp", "__class__") \
+            return super().__getattribute__(name) if name in ("songs", "saved_songs", "liked_counts", "data", "recent_events", "sp", "__class__") \
                 else getattr(super().__getattribute__("sp"), name)
     sp = Shop()
     res = run(sp, Songs(), FakeMB(), Settings(n_artists=1, returning=1), {}, TODAY, feedback=fb, library=Lib(), **QUIET)
@@ -242,3 +242,122 @@ def test_older_settings_keep_the_playlist_length(tmp_path, saved, want):
     (tmp_path / "app.json").write_text(json.dumps({"run": saved}), encoding="utf-8")
     p = AppPrefs.load(tmp_path / "app.json")
     assert (p.run.artists, p.run.returning) == want
+
+
+# ---- what came of them, and asking again ------------------------------------------------------------------------
+
+def test_it_looks_further_when_songs_are_missing(tmp_path):
+    fb, sp = store(tmp_path, A=(30, "split")), Shop()
+    credit = [{"id": "a", "name": "A", "url": None}]
+    offsets = []
+
+    def search(name, offset=0):
+        if name != "A":
+            return Shop.search_artist_raw(sp, name, offset)
+        offsets.append(offset)
+        had = [{**song("A 1", "A A"), "artists": credit}] * 9
+        return had + [{**song(f"Deep {offset}", f"D{offset}"), "artists": credit}] if offset in (10, 30) else had + had[:1]
+    sp.search_artist_raw = search
+    res, _ = go(fb, sp, returning=1)
+    assert [t["name"] for t in res.returning[0].tracks] == ["Deep 10", "Deep 30"] and offsets == [0, 10, 20, 30]
+
+
+def test_songs_come_by_recording_code_when_search_gives_only_a_few(tmp_path):
+    """Dec 28, previews 3 and 4: Spotify's search gives 5 songs for Kurt Vile, four of them from the album he was
+    removed for, so he came back with one song."""
+    NEW, OLD = "philadelphia", "wakin"
+    credit = [{"id": "kurtvile", "name": "Kurt Vile", "url": None}]
+    t = lambda n, on, who=credit: {**song(n, on), "artists": who}
+    fb = FeedbackStore(tmp_path / "log.json")
+    gone = [song("Rock o' Stone", NEW), song("Chance to Bleed", NEW)]
+    fb.record_playlist("p", "s", TODAY - 9 * DAY, [("kurtvile", "Kurt Vile", 1, gone, "kurtvile")])
+    fb.record_playlist("last", "s", TODAY - DAY, [("x", "X", 1, [song("X 1")])])
+    fb.data["artists"]["kurtvile"]["removed"] = {g["uri"]: TODAY.isoformat() for g in gone}
+    sp, codes = Shop(), []
+    real = sp.search_artist_raw
+    found = [t(n, NEW) for n in ("Zoom 97", "Chance to Bleed", "99 BPM", "Rock o' Stone")] + [t("Wakin on a Pretty Day", OLD)]
+    sp.search_artist_raw = lambda name, offset=0: found if name == "Kurt Vile" else real(name, offset)
+    by_code = {"C1": t("Zoom 98", NEW), "C3": t("Someone Else", "z", [{"id": "other", "name": "Kurt Vile"}]),
+               "C4": t("Pretty Pimpin", "b'lieve"), "C5": t("Never Asked", "c")}
+    sp.search_isrc = lambda c: codes.append(c) or by_code.get(c)
+
+    class Dz(Songs):
+        def track_isrc(self, i): return f"C{i}"
+        def top_tracks_detail(self, name, limit=25):
+            if name != "Kurt Vile":
+                return super().top_tracks_detail(name)
+            return [{"title": n, "rank": 100 - i, "isrc": None, "own": True, "id": i} for i, n in enumerate(
+                ("99 BPM", "Zoom 98", "Chance to Bleed", "Someone Else", "Pretty Pimpin", "Never Asked"))]
+    res = run(sp, Dz(), FakeMB(), Settings(n_artists=1, returning=1), fb.last_recommended(), TODAY, feedback=fb, **QUIET)
+    assert {x["name"] for x in res.returning[0].tracks} == {"Wakin on a Pretty Day", "Pretty Pimpin"}
+    assert codes == ["C1", "C3", "C4"]                     # nothing already known, and no more than needed
+
+
+def test_what_happened_to_each_returning_artist(tmp_path):
+    fb = store(tmp_path, Liked=(40, "split"), Gone=(39, "split"), Heard=(38, "split"), Hit=(37, "liked"), Lost=(36, "split"))
+    pair = lambda n: [song(f"{n} 5"), song(f"{n} 6")]
+    fb.record_playlist("r", "s", TODAY, [], [(k, "hit" if k == "hit" else "split", pair(k.title()))
+                                            for k in ("liked", "gone", "heard", "hit", "lost")])
+    arts = fb.data["artists"]
+    arts["gone"]["removed"]["spotify:track:Gone 5"] = TODAY.isoformat()
+    arts["heard"]["scout_plays"] = {"spotify:track:Heard 5": ["2026-12-29T01:00:00Z"]}
+    fb.observe_library(view(liked={"liked", "hit"}), TODAY + DAY)
+    fb.observe_manual({}, {"lost": "Lost"}, TODAY + DAY)
+    fb.observe_songs({"spotify:track:Liked 5", "spotify:track:Hit 5", "spotify:track:Hit 6"}, {}, TODAY + DAY)
+    fb.save()                                                        # the notes survive being saved
+    x = appdata.returned(FeedbackStore(tmp_path / "log.json"))
+    assert {r.name: (r.kind, r.happened, r.tone) for r in x.rows} == {
+        "Liked": ("Split", "Liked one: a hit now", "good"), "Gone": ("Split", "Removed one: out", "bad"),
+        "Heard": ("Split", "Heard, no reaction: back of the line", ""), "Hit": ("Past hit", "Liked both", "good"),
+        "Lost": ("Split", "Marked Not for me", "bad")}
+    assert (x.artists, x.playlists, x.songs, x.kept) == (5, 1, 10, 3) and (x.split, x.now_hits, x.now_out) == (4, 1, 2)
+    fb.record_playlist("r2", "s", TODAY + 5 * DAY, [], [("heard", "split", [song("Heard 7")])])
+    rows = [r.happened for r in appdata.returned(fb).rows if r.name == "Heard"]
+    assert rows == ["Not heard yet: that was their last try", "Heard, no reaction"]
+    fb.observe_songs(set(), {}, TODAY + 6 * DAY)                     # you took the likes back
+    assert appdata.returned(fb).kept == 0
+
+
+def test_asked_again_only_after_a_clear_change_of_mind(tmp_path):
+    fb = store(tmp_path, A=(30, "out"), B=(20, "out"))
+    minus = {"a": "A", "b": "B"}
+
+    def look(n, day, liked=None, followed=(), marked=minus):
+        fb.observe_library(view(liked=set(liked or ()), followed=set(followed)), TODAY + day * DAY)
+        fb.observe_manual({}, marked, TODAY + day * DAY)
+        fb.observe_songs(set(), liked or {}, TODAY + day * DAY)
+        return fb.changed_your_mind()
+    assert look(0, 0, {"a": 4}, ["b"]) == {}                        # already so when you marked them
+    assert look(1, 1, {"a": 5}, ["b"]) == {}                        # one more song isn't clear
+    assert look(2, 2, {"a": 6}, ["b"]) == {"a": ["liked 2 of their songs"]}
+    assert look(3, 3, {"a": 6}) and look(4, 4, {"a": 6}, ["b"])["b"] == ["followed them"]      # unfollowed, followed again
+    assert "a" not in fb.hits(TODAY + 4 * DAY)                      # until you answer, they stay out
+    fb.save()
+
+    from types import SimpleNamespace
+    paths = SimpleNamespace(data=tmp_path)
+    for n in "AB":
+        appdata.Opinions(tmp_path).set(n, "-")
+    fb = FeedbackStore(tmp_path / "log.json")
+    assert appdata.ask_again(paths, fb) == [("A", "liked 2 of their songs"), ("B", "followed them")]
+    appdata.KeepOut(tmp_path).add("B")
+    assert [n for n, _ in appdata.ask_again(paths, fb)] == ["A"]
+    appdata.Opinions(tmp_path).set("A", None)
+    assert appdata.ask_again(paths, fb) == []
+    assert "a" not in {r.key for r in appdata.likes(paths, fb, TODAY).not_for_me}      # allowed, liked: not listed as out
+    fb.observe_manual({}, {}, TODAY + 5 * DAY)
+    assert "a" in fb.hits(TODAY + 5 * DAY)
+
+
+def test_a_library_part_that_failed_changes_nothing(tmp_path):
+    from music_scout.pipeline import learn_from_feedback
+    fb = store(tmp_path, A=(30, "split"))
+    fb.record_playlist("r", "s", TODAY, [], [("a", "split", [song("A 5")])])
+    fb.observe_songs({"spotify:track:A 5"}, {}, TODAY)
+
+    class Lib:
+        def saved_songs(self): return set()
+        def liked_counts(self): return {}
+    for fresh, kept in (({"liked", "albums", "followed"}, 1), ({"liked", "albums", "followed", "playlists"}, 0)):
+        learn_from_feedback(fb, None, Lib(), {**view(), "_fresh": fresh}, Settings(), TODAY, lambda *_: None)
+        assert appdata.returned(fb).kept == kept

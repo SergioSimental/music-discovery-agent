@@ -368,6 +368,9 @@ QPushButton#primary:hover {{ background: {mix(p.accent, p.text, 0.12)}; }}
 QPushButton#primary:disabled {{ background: {p.panel2}; color: {p.muted}; border: 1px solid {p.border}; }}
 QPushButton#danger {{ color: {p.danger}; }}
 QPushButton#danger:disabled {{ color: {p.muted}; }}
+QLabel#chipSplit, QLabel#chipHit {{ color: {p.text}; border: 1px solid {p.edge or p.border}; border-radius: 9px;
+    padding: 1px 8px; font-size: {pt * 0.92:.1f}pt; }}
+QLabel#chipHit {{ border-color: {p.liked}; }}
 QPushButton#mini, QPushButton#chipLiked, QPushButton#chipNot {{ padding: 2px 9px; min-height: 0; min-width: 0; }}
 QSpinBox::up-button, QSpinBox::down-button {{ background: {p.panel2}; border: none; width: 18px; }}
 QSpinBox::up-button:hover, QSpinBox::down-button:hover {{ background: {p.border}; }}

@@ -19,10 +19,12 @@ from __future__ import annotations
 import datetime as dt
 import json
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from . import safeio
+from .util import norm
 
 FULL_REFRESH_DAYS = 30
 WORKERS = 2          # parallel requests during a full read: faster, while staying gentle with Spotify's limits
@@ -137,11 +139,18 @@ class Library:
 
     def songs(self) -> set[str]:
         """Track uris you already have, as far as Spotify shows: liked, in your own playlists, or played lately."""
+        return self.saved_songs() | {e["uri"] for e in getattr(self, "recent_events", None) or () if e.get("uri")}
+
+    def saved_songs(self) -> set[str]:
+        """Track uris you liked or put in your own playlists."""
         out = {f"spotify:track:{i}" for i in self.data.get("tracks", {})}
         for pl in self.data.get("playlists", {}).values():
             out.update(pl.get("songs", ()))
-        out.update(e["uri"] for e in getattr(self, "recent_events", None) or () if e.get("uri"))
         return out
+
+    def liked_counts(self) -> dict[str, int]:
+        """{artist key: how many songs of theirs you liked}."""
+        return dict(Counter(k for names in self.data.get("tracks", {}).values() for k in {norm(n) for n in names}))
 
     def _remember(self, credits) -> None:
         for name, i in credits:

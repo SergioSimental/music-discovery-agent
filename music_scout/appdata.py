@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import safeio
-from .feedback import HIT, FeedbackStore, parse_feedback_file
+from .feedback import HIT, SPLIT_TURNS, FeedbackStore, parse_feedback_file
 from .runner import FEEDBACK_TEMPLATE, KNOWN_TEMPLATE, STOP_SIMILAR_FILE, STOP_SIMILAR_TEMPLATE
 from .util import norm
 
@@ -216,6 +216,77 @@ def playlist_rows(feedback: FeedbackStore, today: dt.date) -> list[PlaylistRow]:
     return rows[::-1]
 
 
+@dataclass
+class BackRow:
+    """One artist who came back in one playlist."""
+    name: str
+    day: dt.date
+    kind: str               # "Split" or "Past hit": what they were then
+    songs: list[str]
+    happened: str           # "Liked one: a hit now"
+    tone: str               # "good", "bad" or ""
+
+
+@dataclass
+class Returned:
+    rows: list[BackRow] = field(default_factory=list)       # newest first
+    artists: int = 0
+    playlists: int = 0
+    songs: int = 0
+    kept: int = 0           # songs you liked or put in a playlist
+    split: int = 0          # split artists who came back ...
+    now_hits: int = 0       # ... and are liked now
+    now_out: int = 0        # ... and are out now
+
+
+def _some(n: int, of: int) -> str:
+    return "both" if n == of == 2 else "all" if n == of > 2 else "one" if n == 1 and of > 1 else "it" if of == 1 else str(n)
+
+
+def _what_happened(r: dict, liked: bool, out: bool, marked: bool) -> tuple[str, str]:
+    """In plain words, for one time an artist came back. The end of it is about today, so only their latest time
+    has one."""
+    n = len(r["songs"])
+    did = []
+    if r["kept"]:
+        did.append("liked " + _some(r["kept"], n))
+    if r["removed"]:
+        did.append("removed " + _some(r["removed"], n))
+    text = ", ".join(did) or ("heard, no reaction" if r["played"] else "not heard yet")
+    text, tone = text[0].upper() + text[1:], "good" if r["kept"] else ""
+    if not r["last"]:
+        return text, tone
+    if marked:
+        return (text + ": " if did else "") + ("marked Not for me" if did else "Marked Not for me"), "bad"
+    if out:
+        return text + ": out", "bad"
+    if r["kind"] == "split":
+        if liked:
+            return (text if did else "You like them now") + ": a hit now", "good"
+        if r["removed"]:
+            return text + ": still split", ""
+        return text + (": back of the line" if r["tries"] < SPLIT_TURNS else ": that was their last try"), ""
+    if r["removed"]:
+        return text + (", still a hit" if liked else ": split now"), tone
+    return text, tone
+
+
+def returned(feedback: FeedbackStore) -> Returned:
+    """What came of the returning artists, for Past playlists."""
+    turns = feedback.came_back()
+    out, artists = feedback.out(), feedback.data["artists"]
+    rows = []
+    for r in turns:
+        marked = "manual_minus" in artists.get(r["key"], {}).get("signals", {})
+        text, tone = _what_happened(r, feedback.liked(r["key"]), r["key"] in out, marked)
+        rows.append(BackRow(r["name"], dt.date.fromisoformat(r["day"][:10]), "Split" if r["kind"] == "split" else "Past hit",
+                            r["songs"], text, tone))
+    split = {r["key"] for r in turns if r["kind"] == "split"}
+    gone = {k for k in split if k in out or "manual_minus" in artists.get(k, {}).get("signals", {})}
+    return Returned(rows, len({r["key"] for r in turns}), len({r["playlist"] for r in turns}), sum(len(r["songs"]) for r in turns),
+                    sum(r["kept"] for r in turns), len(split), sum(1 for k in split - gone if feedback.liked(k)), len(gone))
+
+
 # ---- likes and dislikes ---------------------------------------------------------------------------------
 
 @dataclass
@@ -246,7 +317,7 @@ def likes(paths, feedback: FeedbackStore | None, today: dt.date) -> Likes:
         for key, (name, aff) in feedback.hits(today).items():
             a = feedback.data["artists"].get(key, {})
             liked.append(ArtistRow(key, name, why_liked(a), max(a.get("recommended") or [""])))
-        out = feedback.out()
+        out = feedback.out(minus)
         for key in feedback.split():
             if key not in plus and key not in minus and key not in never_keys:
                 a = feedback.data["artists"][key]
@@ -370,6 +441,26 @@ class StopSimilar(NeverList):
     """data/stop_similar.txt: artists Music Scout doesn't start from (Insights: "Stop finding artists like...")."""
 
     FILE, TEMPLATE = STOP_SIMILAR_FILE, STOP_SIMILAR_TEMPLATE
+
+
+class KeepOut(NeverList):
+    """data/keep_not_for_me.txt: artists marked "Not for me" you've said to keep that way, so you aren't asked again."""
+
+    FILE, TEMPLATE = "keep_not_for_me.txt", (
+        "# Artists you marked Not for me and chose to keep that way, one per line.\n"
+        "# Music Scout won't ask about them again. Delete a line to be asked.\n")
+
+
+def ask_again(paths, feedback: FeedbackStore | None) -> list[tuple[str, str]]:
+    """[(artist, "followed them")]: marked "Not for me", and you've clearly changed your mind since."""
+    if feedback is None:
+        return []
+    did = feedback.changed_your_mind()
+    if not did:
+        return []
+    minus = Opinions(paths.data).read()[1]
+    done = {norm(n) for n in KeepOut(paths.data).read() + NeverList(paths.data).read()}
+    return [(feedback.data["artists"][k]["name"], " and ".join(v)) for k, v in did.items() if k in minus and k not in done]
 
 
 def clean_name(name: str) -> str:

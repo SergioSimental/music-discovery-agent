@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 from .auth import SignInError
 from .http import ServiceUnavailable
 from .spotify import SpotifyError, SpotifyQuotaExceeded, SpotifyRateLimited
-from .tracks import KnownSongs, SongMemory, choose_tracks
+from .tracks import KnownSongs, SongMemory, choose_tracks, split_title
 from .util import norm, spotify_artist_id
 from .vetting import VERSION as VETTING_VERSION, Evidence, Vetting, vet
 
@@ -252,6 +252,9 @@ def learn_from_feedback(feedback, spotify, library, view, settings: Settings, to
     feedback.repair_names(view.get("_names", {}))
     feedback.observe_library(view, today)
     feedback.observe_manual(settings.manual_plus, settings.manual_minus, today)
+    fresh = view.get("_fresh") or set()
+    if hasattr(library, "saved_songs") and {"liked", "albums", "followed", "playlists"} <= fresh:
+        feedback.observe_songs(library.saved_songs(), library.liked_counts(), today)
     snapshots = getattr(library, "scout_snapshots", None)
     events = getattr(library, "recent_events", None)
     if events is not None:
@@ -1034,6 +1037,35 @@ def run(spotify, source, mb, settings: Settings, history: dict[str, str], today:
     return result
 
 
+CODE_LOOKUPS = 12           # at most this many songs looked up by recording code per returning artist
+RETURNING_SEARCHES = 5      # at most this many searches (of 10 songs) per returning artist
+
+
+def songs_by_code(spotify, dates, popularity, raw, used, sid):
+    """An artist's popular Deezer songs, found on Spotify by recording code, one at a time: Spotify's search
+    sometimes gives only a handful of songs for an artist with hundreds. Songs in raw or used aren't looked up."""
+    seen = {split_title(t.get("name") or "")[0] for t in raw}
+    lookups = 0
+    for p in popularity:
+        title = p.get("title") or ""
+        if lookups >= CODE_LOOKUPS:
+            return
+        if not p.get("own") or split_title(title)[0] in seen or used.has(None, title, [sid], p.get("isrc")):
+            continue
+        seen.add(split_title(title)[0])
+        isrc = p.get("isrc")
+        if not isrc and p.get("id"):
+            try:
+                isrc = dates.track_isrc(p["id"])
+            except ServiceUnavailable:
+                return
+        if isrc:
+            lookups += 1
+            t = spotify.search_isrc(isrc)
+            if t:
+                yield t
+
+
 def bring_back(result: Result, feedback, spotify, dates, settings: Settings, used: SongMemory, library, today, known,
                log) -> bool:
     """Fill the places for returning artists from the front of the line (FeedbackStore.line), with songs you
@@ -1065,10 +1097,19 @@ def bring_back(result: Result, feedback, spotify, dates, settings: Settings, use
         try:
             feedback.fill_albums(spotify, key=key)
             had.update(feedback.albums_of(key))
-            raw = spotify.search_artist_raw(name)
-            r = choose(raw)
-            if len(raw) >= 10 and (r is None or len(r["tracks"]) < settings.returning_tracks):
-                r = choose(raw + spotify.search_artist_raw(name, offset=10)) or r
+            raw, r = [], None
+            for offset in range(0, RETURNING_SEARCHES * 10, 10):     # look further only while songs are missing
+                more = spotify.search_artist_raw(name, offset=offset) if offset else spotify.search_artist_raw(name)
+                raw = raw + more
+                r = choose(raw) or r
+                if len(more) < 10 or (r and len(r["tracks"]) >= settings.returning_tracks):
+                    break
+            if sid and not (r and len(r["tracks"]) >= settings.returning_tracks):
+                for t in songs_by_code(spotify, dates, popularity, raw, used, sid):
+                    raw = raw + [t]
+                    r = choose(raw) or r
+                    if r and len(r["tracks"]) >= settings.returning_tracks:
+                        break
         except SpotifyRateLimited as e:
             result.stopped_early = f"Spotify rate limit before any new artist (asked to wait {e.retry_after or 0:,}s)"
             result.spotify_blocked = True

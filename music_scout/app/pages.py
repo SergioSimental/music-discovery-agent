@@ -19,6 +19,7 @@ from ..settings import client_id_problem, redirect_problem
 from . import mac
 from .chart import HitsChart
 from .qtbits import Elided, ResponsiveGrid, Segmented, button, button_row, card, check_with_note, frame, label, open_link, open_path
+from .returning import AskAgain, ReturnedView, Tabs, fill_returning, returning_table
 from .why_removed import WhyRemoved
 
 
@@ -134,6 +135,9 @@ def _because_text(p) -> str:
     return RESCUED_SHORT if p.rescued else ""
 
 
+PICKS_FROM = "Where today's picks came from"
+
+
 class TodayPage(Page):
     def __init__(self, win):
         super().__init__(win, "Today")
@@ -153,11 +157,20 @@ class TodayPage(Page):
             self.body.addWidget(box)
 
         c1, self.c1v, self.c1s = card("Last playlist", "–")
-        c2, self.c2v, self.c2s = card("Where today's picks came from", "–")
+        c2, self.c2v, self.c2s = card(PICKS_FROM, "–")
+        self.c2t = c2.layout().itemAt(0).widget()
         c3, self.c3v, self.c3s = card("Mainstream cutoff", "–")
         self.cards = ResponsiveGrid([c1, c2, c3], 22, max_cols=3, spacing=6)   # stacks when narrow
         self.body.addWidget(self.cards)
 
+        self.which = Tabs(self, [("new", "New artists"), ("back", "Returning artists")])
+        self.which.changed.connect(self._switch)
+        self.body.addWidget(self.which)
+        self.back = returning_table(["Why", "Artist", "New songs for you"], stretch=(1, 2))
+        self.body.addWidget(self.back, 1)
+        self.back_note = label("You haven't liked these songs, added them to a playlist or had them from Music Scout "
+                               "before. They're in the same playlist as the new artists.", "small")
+        self.body.addWidget(self.back_note)
         row = QBoxLayout(QBoxLayout.Direction.LeftToRight)
         row.setSpacing(16)
         self.table = QTableWidget(0, 5)
@@ -194,6 +207,7 @@ class TodayPage(Page):
         dl.addWidget(self.d_open)
         row.addWidget(self.detail, 1)
         self.body.addLayout(row, 1)
+        self._row = row
         self.reflow(row, 115, lambda narrow: self.detail.setMaximumWidth(16777215 if narrow else 360))
 
         self.empty = label("No runs yet. Press Preview to see what Music Scout would pick, or Run now to make your "
@@ -209,6 +223,7 @@ class TodayPage(Page):
         self.body.addLayout(foot)
         self.reflow(foot, 90)
         self._picks, self._playlist, self._artist_url, self._report = [], None, None, None
+        self._summary, self._tab = appdata.ReportSummary(), "new"
 
     # ---- a newer version (updates.py) ---------------------------------------------------------------------
     def _update_banner(self) -> None:
@@ -259,6 +274,8 @@ class TodayPage(Page):
         self.where.set_full(f"Your data: {ctx.paths.home}")
         reports = appdata.list_reports(ctx.paths.reports)
         latest = reports[0] if reports else None
+        if self._report != (latest.path if latest else None):
+            self._tab = "new"
         self._report = latest.path if latest else None
         summary = appdata.parse_report(appdata.read_report(latest.path)) if latest else appdata.ReportSummary()
         self._playlist = summary.playlist_url
@@ -286,28 +303,49 @@ class TodayPage(Page):
         else:
             self.c1v.setText("–")
             self.c1s.setText("Shows here once you've made a playlist")
-        own = sum(1 for p in summary.picks if not p.learned)
-        self.c2v.setText(f"{own} + {len(summary.picks) - own}" if summary.picks else "–")
-        self.c2s.setText(f"{own} from your top artists · {len(summary.picks) - own} from past hits"
-                         if summary.picks else "")
         text = appdata.read_report(latest.path) if latest else ""
         m = re.search(r"^Mainstream cutoff[^\n]*?([\d,]{3,}) ", text, re.M)
         self.c3v.setText(f"{m.group(1)} fans" if m else ("No limit" if "cutoff: none" in text else "–"))
         self.c3s.setText("Artists with more fans are skipped" if m else "")
 
         plus, minus = appdata.Opinions(ctx.paths.data).read()
+        self._summary = summary
         self._fill_table(summary.picks, plus, minus)
-        has = bool(summary.picks)
-        self.table.setVisible(has)
-        self.detail.setVisible(has)
-        self.empty.setVisible(not has)
-        if latest and not has:
+        fill_returning(self.back, [(r.kind, [r.name + (f"\n{r.because}" if r.because else ""), "\n".join(r.tracks)])
+                                   for r in summary.returning])
+        self.which.buttons["new"].setText(f"New artists ({len(summary.picks)})")
+        self.which.buttons["back"].setText(f"Returning artists ({len(summary.returning)})")
+        self.which.setVisible(bool(summary.returning))
+        if latest and not summary.picks:
             self.empty.setText("The latest run found no new artists. Its report says why.")
-        if has:
+        if summary.picks:
             self.table.selectRow(0)
+        self._switch(self._tab if summary.returning else "new")
         busy = self.win.running
         self.run_btn.setEnabled(not busy)
         self.preview_btn.setEnabled(not busy)
+
+    def _switch(self, tab: str) -> None:
+        """New artists or Returning artists: the table below, and the card about it."""
+        self._tab, s = tab, self._summary
+        self.which.set(tab)
+        back = tab == "back"
+        for w in (self.back, self.back_note):
+            w.setVisible(back)
+        for w in (self.table, self.detail):
+            w.setVisible(bool(s.picks) and not back)
+        self.empty.setVisible(not s.picks and not back)
+        self.body.setStretchFactor(self._row, 0 if back else 1)      # the table you see gets the room
+        self.c2t.setText("Returning artists" if back else PICKS_FROM)
+        if back:
+            songs, split = sum(len(r.tracks) for r in s.returning), sum(r.kind == "Split" for r in s.returning)
+            n, hits = len(s.returning), len(s.returning) - split
+            self.c2v.setText(f"{n} artist{'s' if n != 1 else ''}, {songs} song{'s' if songs != 1 else ''}")
+            self.c2s.setText(f"{split} split · {hits} past hit{'s' if hits != 1 else ''}")
+        else:
+            own = sum(1 for p in s.picks if not p.learned)
+            self.c2v.setText(f"{own} + {len(s.picks) - own}" if s.picks else "–")
+            self.c2s.setText(f"{own} from your top artists · {len(s.picks) - own} from past hits" if s.picks else "")
 
     def _fill_table(self, picks, plus, minus) -> None:
         from ..util import norm
@@ -496,6 +534,11 @@ class PlaylistsPage(Page):
         super().__init__(win, "Past playlists",
                          "How each playlist did. A hit is an artist you liked, saved, followed or kept playing; "
                          "removed means you took a song out and like none of theirs.")
+        self.which = Tabs(self, [("new", "New artists"), ("back", "Returning artists")])
+        self.which.changed.connect(self._switch)
+        self.body.addWidget(self.which)
+        self.back = ReturnedView(win)
+        self.body.addWidget(self.back, 1)
         c1, self.c1v, self.c1s = card("Playlists made", "–")
         c2, self.c2v, self.c2s = card("Artists recommended", "–", "Each artist counted once")
         c3, self.c3v, self.c3s = card("Best recent playlist", "–")
@@ -561,10 +604,20 @@ class PlaylistsPage(Page):
         sl.addWidget(self.s_report)
         row.addWidget(side, 1)
         self.body.addLayout(row, 1)
+        self._row = row
         self.reflow(row, 112, lambda narrow: self.side.setMaximumWidth(16777215 if narrow else 360))
         self.msg = label("", "muted")
         self.body.addWidget(self.msg)
-        self._rows, self._sel = [], None
+        self._rows, self._sel, self._tab = [], None, "new"
+
+    def _switch(self, tab: str) -> None:
+        self._tab, back = tab, tab == "back"
+        self.back.setVisible(back)
+        self.cards.setVisible(not back and self.win.appearance.show_cards)
+        self.chart_panel.setVisible(not back and bool(self._rows))
+        for w in (self.table, self.side):
+            w.setVisible(not back)
+        self.body.setStretchFactor(self._row, 0 if back else 1)
 
     def _paged(self) -> None:
         """Older and Newer only show when the chart can't hold every playlist."""
@@ -577,11 +630,11 @@ class PlaylistsPage(Page):
         fb, why = appdata.open_feedback(self.ctx.paths)
         today = dt.date.today()
         self._rows = appdata.playlist_rows(fb, today) if fb else []
-        self.chart_panel.setVisible(bool(self._rows))
+        self.back.show_rows(appdata.returned(fb) if fb else appdata.Returned())
+        self._switch(self._tab)
         self.chart.set_rows(self._rows)
         self.msg.setText(why or "")
         self.msg.setVisible(bool(why))
-        self.cards.setVisible(self.win.appearance.show_cards)
         if fb:
             self.c1v.setText(str(len(fb.data["playlists"])))
             self.c1s.setText("Since you started")
@@ -857,6 +910,8 @@ class LikesPage(Page):
         self.body.addWidget(self.cards)
         self.msg = label("", "muted")
         self.body.addWidget(self.msg)
+        self.ask = AskAgain(self)
+        self.body.insertWidget(1, self.ask)
         self.why = WhyRemoved(self)
         self.body.insertWidget(self.body.count() - 1, self.why)
         self.liked = ArtistList("Liked", "Artists from your playlists that you liked, saved, followed or kept "
@@ -895,6 +950,7 @@ class LikesPage(Page):
     def refresh(self) -> None:
         data, why = appdata.likes_cached(self.ctx.paths, dt.date.today())
         fb, _ = appdata.open_feedback(self.ctx.paths)
+        self.ask.set_items(appdata.ask_again(self.ctx.paths, fb))
         self.why.set_items(insights.unanswered(self.ctx.paths, fb) if fb else [])
         self.msg.setText(why or "")
         self.msg.setVisible(bool(why))

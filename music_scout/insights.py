@@ -188,7 +188,7 @@ def unanswered(paths, fb) -> list[Removal]:
     says something about the song, not the artist. Marking one in feedback.txt (either way) or
     known_artists.txt is an answer."""
     plus, minus = Opinions(paths.data).read()
-    known, out = {norm(n) for n in NeverList(paths.data).read()}, fb.out()
+    known, out = {norm(n) for n in NeverList(paths.data).read()}, fb.out(minus)
     rows = [(max(a["removed"].values()), k, a) for k, a in fb.data["artists"].items()
             if k in out and a.get("recommended") and k not in plus and k not in minus and k not in known]
     if not rows:

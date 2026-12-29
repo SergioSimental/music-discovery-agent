@@ -241,7 +241,7 @@ def test_pages_fit_a_small_window_at_large_text(window, qapp):            # U1
     from PySide6.QtWidgets import QBoxLayout
     today = window.pages["today"]
     assert all(lay.direction() == QBoxLayout.Direction.TopToBottom
-               for lay, *_ in today._reflows if lay is not today.actions)   # the buttons stack only if needed
+               for lay, *_ in today._reflows if lay not in (today.actions, today.which.layout()))   # the buttons stack only if needed
     window.preview_appearance(Appearance(), now=True)
     window.resize(1600, 1000)
     _pump(qapp)
@@ -727,6 +727,7 @@ def playlists(window, qapp, monkeypatch):
     class Log:
         data = {"playlists": [], "artists": {}}
     monkeypatch.setattr(appdata, "open_feedback", lambda paths: (Log, None))
+    monkeypatch.setattr(appdata, "returned", lambda fb: appdata.Returned())
 
     def show(rows, size=(1280, 900)):
         monkeypatch.setattr(appdata, "playlist_rows", lambda fb, today: rows)
@@ -1026,3 +1027,86 @@ def test_every_page_fits_a_small_window_at_large_text(window, qapp):
         _pump(qapp)
         page = window.pages[key]
         assert page.widget().minimumSizeHint().width() <= page.viewport().width(), key
+
+
+# ---- Returning artists ---------------------------------------------------------------------------------------
+
+@pytest.fixture
+def back(window, qapp):
+    """A run with two returning artists, and one you marked "Not for me" but have followed since."""
+    from music_scout.feedback import FeedbackStore
+    paths, today = window.ctx.paths, dt.date.today()
+    [report] = appdata.list_reports(paths.reports)
+    report.path.write_text(report.path.read_text(encoding="utf-8") +
+                           "\n## Returning artists (2)\n\n### Pinback\n- Split: You removed Fortress and kept Loro\n"
+                           "- Tracks: Penelope; Tripoli\n\n### Quantic\n- Past hit: You liked a song on Dec 9\n- Tracks: Mi Swing\n",
+                           encoding="utf-8")
+    paths.data.mkdir(parents=True, exist_ok=True)
+    fb = FeedbackStore(paths.data / "scout_log.json")
+    for name in ("Pinback", "Quantic", "Woods"):
+        fb.artist(name.lower(), name)
+    fb.data["artists"]["woods"].update(signals={"manual_minus": "2026-12-01", "follow": "2026-12-20"},
+                                       mark={"songs": 0, "now": 0, "had": []})
+    fb.record_playlist("p1", "s", today, [], [("pinback", "split", [{"uri": "u1", "name": "Penelope"}]),
+                                             ("quantic", "hit", [{"uri": "u2", "name": "Mi Swing"}])])
+    fb.save()
+    appdata.Opinions(paths.data).set("Woods", "-")
+    window.resize(1280, 900)
+    window.go("today")
+    window.pages["today"].refresh()
+    _pump(qapp)
+    return window
+
+
+def test_today_has_a_tab_for_returning_artists(back, qapp):
+    page = back.pages["today"]
+    assert [b.text() for b in page.which.buttons.values()] == ["New artists (3)", "Returning artists (2)"]
+    assert page.table.isVisible() and not page.back.isVisible() and "came from" in page.c2t.text()
+    page.which.buttons["back"].click()
+    _pump(qapp)
+    assert page.back.isVisible() and not page.table.isVisible() and not page.detail.isVisible()
+    assert (page.c2t.text(), page.c2v.text(), page.c2s.text()) == ("Returning artists", "2 artists, 3 songs", "1 split · 1 past hit")
+    assert page.back.item(0, 1).text() == "Pinback\nYou removed Fortress and kept Loro"
+    assert page.back.item(0, 2).text() == "Penelope\nTripoli"
+    page.refresh()
+    assert page.back.isVisible()                              # a refresh leaves you on the same tab
+    [report] = appdata.list_reports(back.ctx.paths.reports)
+    report.path.write_text(report.path.read_text(encoding="utf-8").split("## Returning")[0], encoding="utf-8")
+    page.refresh()
+    assert not page.which.isVisible() and page.table.isVisible()         # nobody came back: no tabs
+
+
+def test_past_playlists_has_a_tab_for_returning_artists(back, qapp):
+    back.go("playlists")
+    page = back.pages["playlists"]
+    assert page.table.isVisible() and not page.back.isVisible()
+    page.which.buttons["back"].click()
+    _pump(qapp)
+    assert page.back.table.rowCount() == 2 and not page.table.isVisible() and not page.chart_panel.isVisible()
+    assert page.back.table.item(0, 4).text() == "Not heard yet: back of the line"
+    for width in (1280, 760):
+        back.resize(width, 900)
+        _pump(qapp)
+        t = page.back.table
+        for r in range(2):
+            chip = t.cellWidget(r, 0).findChildren(type(page.title))[0]
+            assert chip.height() >= chip.sizeHint().height()                 # never cut off by the row
+    page.which.buttons["new"].click()
+    assert page.table.isVisible() and page.chart_panel.isVisible() and not page.back.isVisible()
+
+
+def test_keep_it_that_way(back, qapp):
+    back.go("likes")
+    page, data = back.pages["likes"], back.ctx.paths.data
+    from PySide6.QtWidgets import QLabel, QPushButton
+    texts = lambda: " ".join(w.text() for w in page.ask.findChildren(QLabel))
+    press = lambda t: next(b for b in page.ask.findChildren(QPushButton) if b.text() == t).click()
+    assert "You marked Woods “Not for me”, but have since followed them. Keep it that way?" in texts()
+    press("Keep")
+    assert "stays Not for me" in texts() and appdata.KeepOut(data).read() == ["Woods"]
+    press("Undo")
+    assert "Keep it that way?" in texts() and appdata.KeepOut(data).read() == []
+    press("Allow again")
+    assert "allowed again" in texts() and "woods" not in appdata.Opinions(data).read()[1]
+    press("Undo")
+    assert "woods" in appdata.Opinions(data).read()[1] and "Keep it that way?" in texts()
