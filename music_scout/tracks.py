@@ -124,6 +124,19 @@ class KnownSongs:
             or bool(self._keys(track.get("name") or "") & self.titles)
 
 
+def spread(picks: list[tuple], n: int) -> list[dict]:
+    """The best n of [(score, track)], best first, from different albums while the artist has songs of their own on
+    others: two songs from one album say little about the rest of an artist's music."""
+    left, out, albums = [t for _, t in picks], [], set()
+    while left and len(out) < n:
+        t = left[0] if not out else next((t for t in left if t["role"] == "own" and t.get("album") not in albums), left[0])
+        left.remove(t)
+        out.append(t)
+        if t.get("album"):
+            albums.add(t["album"])
+    return out
+
+
 def choose_tracks(raw: list[dict], artist_name: str, n: int, popularity: list[dict] = (),
                   artist_id: str | None = None, exclude=frozenset(), known: KnownSongs | None = None) -> dict | None:
     """raw: Spotify tracks [{uri, name, url, artists: [{id, name, url}]}].
@@ -184,6 +197,8 @@ def choose_tracks(raw: list[dict], artist_name: str, n: int, popularity: list[di
                  "artist_ids": [i for i in ids if i], "score": score, "original": not is_version}
         if t.get("isrc"):
             entry["isrc"] = t["isrc"]
+        if t.get("album"):
+            entry["album"] = t["album"]
         g = groups.setdefault(base, [])
         g.append(entry)
 
@@ -199,6 +214,6 @@ def choose_tracks(raw: list[dict], artist_name: str, n: int, popularity: list[di
         rep = max(originals or entries, key=lambda e: e["score"])
         picks.append((best, rep))
     picks.sort(key=lambda x: -x[0])
-    tracks = [{k: v for k, v in rep.items() if k not in ("score", "original")} for _, rep in picks[:n]]
+    tracks = [{k: v for k, v in rep.items() if k not in ("score", "original")} for rep in spread(picks, n)]
     return {"artist_id": artist_id, "artist_url": artist_url, "tracks": tracks, "how": how, "warning": warning,
             "confirmed": confirmed}

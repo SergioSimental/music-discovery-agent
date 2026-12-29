@@ -257,6 +257,12 @@ def learn_from_feedback(feedback, spotify, library, view, settings: Settings, to
                 raise
             except SpotifyError as e:
                 log(f"  (couldn't check a Scout playlist: {str(e)[:100]})")
+    try:
+        feedback.fill_albums(spotify)
+    except SpotifyRateLimited:
+        raise
+    except SpotifyError as e:       # they count as different albums until this works
+        log(f"  (couldn't look up the albums of songs you removed: {str(e)[:100]})")
     return new
 
 

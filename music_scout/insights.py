@@ -161,13 +161,13 @@ def split_names(because: str, commas: set[str]) -> list[str]:
 
 # ---- the numbers --------------------------------------------------------------------------------------------
 
-def _state(key: str, a: dict, hits, not_for_me: dict) -> str:
+def _state(fb, key: str, a: dict, hits, not_for_me: dict) -> str:
     """What became of an artist, in the same groups as Past playlists. "nope" is a removal you explained."""
     if key in not_for_me:
         return "nope"
     if key in hits:
         return "hits"
-    if a.get("removed"):
+    if a.get("removed") and not fb.liked(key):
         return "removed"
     if a.get("ever_positive"):
         return "some"
@@ -184,12 +184,13 @@ class Removal:
 
 
 def unanswered(paths, fb) -> list[Removal]:
-    """Removed artists you haven't given a reason for, newest first. Marking one in feedback.txt (either way) or
+    """Artists who are out that you haven't given a reason for, newest first. One removed song isn't asked about: it
+    says something about the song, not the artist. Marking one in feedback.txt (either way) or
     known_artists.txt is an answer."""
     plus, minus = Opinions(paths.data).read()
-    known = {norm(n) for n in NeverList(paths.data).read()}
+    known, out = {norm(n) for n in NeverList(paths.data).read()}, fb.out()
     rows = [(max(a["removed"].values()), k, a) for k, a in fb.data["artists"].items()
-            if a.get("removed") and a.get("recommended") and k not in plus and k not in minus and k not in known]
+            if k in out and a.get("recommended") and k not in plus and k not in minus and k not in known]
     if not rows:
         return []
     commas, via = _comma_names(paths), defaultdict(list)
@@ -205,7 +206,7 @@ def gather(paths, fb, today: dt.date, max_listeners: int | None = None, balance:
     hits = fb.hits(today)
     artists = {k: a for k, a in fb.data["artists"].items() if a.get("recommended")}
     _, minus = Opinions(paths.data).read()
-    state = {k: _state(k, a, hits, minus) for k, a in artists.items()}
+    state = {k: _state(fb, k, a, hits, minus) for k, a in artists.items()}
     out.unanswered = len(unanswered(paths, fb))
     commas = _comma_names(paths)
     via: dict[str, set[str]] = defaultdict(set)

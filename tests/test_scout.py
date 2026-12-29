@@ -539,6 +539,79 @@ def test_one_play_through_is_not_a_reaction(tmp_path):
     assert row["heard"] == 1 and row["unheard"] == 2 and row["some_interest"] == 0
 
 
+def albums_store(tmp_path):
+    fb = FeedbackStore(tmp_path / "log.json")
+    song = lambda u, album: {"uri": u, "name": u.upper(), "album": album}
+    fb.record_playlist("p", "s", TODAY, [("a", "A", 9, [song("a1", "x"), song("a2", "x")]),        # one album
+                                         ("b", "B", 9, [song("b1", "x"), song("b2", "y")]),
+                                         ("c", "C", 9, ["c1", "c2"])])                              # albums not known
+    return fb
+
+
+def test_one_removed_song_splits_and_two_albums_are_out(tmp_path):
+    fb = albums_store(tmp_path)
+    fb.observe_playlist("p", "s2", ["a1", "b1", "c1", "c2"], TODAY)
+    fb.observe_playlist("p", "s3", ["a1", "b1", "c2"], TODAY + dt.timedelta(days=1))
+    assert fb.split() == ["a", "b", "c"] and fb.out() == set()          # the first one you removed from comes first
+    fb.observe_playlist("p", "s4", [], TODAY + dt.timedelta(days=2))
+    assert fb.split() == ["a"] and fb.out() == {"b", "c"}               # both of A's were from the same album
+    assert fb.blocked() == {"a", "b", "c"} and fb.misses(TODAY) == {}   # none comes up as someone new; no reason given
+    fb.save()
+    assert FeedbackStore(tmp_path / "log.json").out() == {"b", "c"}
+
+
+def test_a_like_beats_removed_songs_and_not_for_me_beats_a_like(tmp_path):
+    fb = albums_store(tmp_path)
+    fb.observe_library(view(liked={"b"}), TODAY)
+    fb.observe_playlist("p", "s2", [], TODAY)
+    assert "b" in fb.hits(TODAY) and "b" not in fb.out() | fb.blocked()          # liked one, removed both
+    [row] = fb.playlist_stats(TODAY)
+    assert row["hits"] == ["B"] and row["removed"] == 2 and row["removed_liked"] == 2
+    later = TODAY + dt.timedelta(days=9)
+    fb.observe_library(view(liked={"b"}, followed={"c"}), later)                 # out, and then you follow them
+    assert "c" in fb.hits(later) and fb.out() == set()
+    fb.observe_library(view(liked=set(), followed={"c"}), later)                 # the like is taken back
+    assert fb.out() == {"b"} and "b" not in fb.hits(later)
+    fb.observe_library(view(liked={"c"}, albums={"c"}, followed={"c"}), later)
+    fb.observe_manual({}, {"c": "C"}, later)
+    assert "c" not in fb.hits(later) and "c" in fb.blocked()
+
+
+def test_plays_dont_undo_a_removal(tmp_path):
+    fb = albums_store(tmp_path)
+    fb.observe_playlist("p", "s2", ["a1", "a2", "b1", "c1", "c2"], TODAY)
+    fb.observe_library(view(top_short={"b"}), TODAY)
+    fb.observe_plays([play("x", "B", f"2026-12-0{d}T10:00:00Z") for d in range(1, 9)], set(), TODAY)
+    assert fb.split() == ["b"] and "b" not in fb.hits(TODAY)
+
+
+def test_albums_of_older_removed_songs_are_looked_up_once(tmp_path):
+    fb = albums_store(tmp_path)
+    fb.observe_playlist("p", "s2", ["a1", "a2"], TODAY)
+    asked = []
+
+    class Sp:
+        def track_album(self, uri):
+            asked.append(uri)
+            return "same"
+    assert fb.fill_albums(Sp()) == 2 and asked == ["c1", "c2"]             # B's were saved already
+    assert fb.split() == ["c"] and fb.out() == {"b"}
+    assert fb.fill_albums(Sp()) == 0
+
+
+def test_songs_come_from_different_albums_when_they_can():
+    def song(name, album, *artists):
+        return {**raw_track(name, *(artists or (("A", "a"),))), "album": album}
+    ranks = [{"title": t, "rank": r, "own": True} for t, r in (("One", 90), ("Two", 80), ("Three", 10), ("Guest", 85))]
+    raw = [song("One", "x"), song("Two", "x"), song("Three", "y"), song("Guest", "z", ("B", "b"), ("A", "a"))]
+    pick = lambda songs, n=2: [t["name"] for t in choose_tracks(songs, "A", n, ranks, "a")["tracks"]]
+    assert pick(raw) == ["One", "Three"] and pick(raw, 3) == ["One", "Three", "Two"]
+    assert pick(raw[:2]) == ["One", "Two"]                                 # only one album: both from it
+    assert choose_tracks(raw, "A", 1, ranks, "a")["tracks"][0]["album"] == "x"
+    from music_scout.spotify import Spotify
+    assert Spotify._raw_track({"uri": "u", "album": {"id": "abc"}})["album"] == "abc"
+
+
 def test_removing_a_track_is_a_thumbs_down_and_blocks(tmp_path):
     fb = scout_store(tmp_path)
     assert fb.observe_playlist("pl1", "snap2", ["u:w1", "u:w2", "u:h1", "u:h2", "u:l2"], TODAY) == 1
@@ -622,6 +695,7 @@ class FakeSpotify:
         k = norm(name)
         return [raw_track(t, (name, k), uri=f"spotify:track:{k}-{norm(t)}") for t in ("Song A", "Song B", "Song C")]
     def search_isrc(self, code): return None
+    def track_album(self, uri): return "album-" + uri
 
 
 class FakeSource:

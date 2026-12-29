@@ -190,6 +190,7 @@ class PlaylistRow:
     removed: int
     heard: int         # played, nothing since
     unheard: int       # no play recorded
+    removed_liked: int = 0      # songs you removed of artists you like (not counted in removed)
 
     @property
     def url(self) -> str:
@@ -201,7 +202,8 @@ def playlist_rows(feedback: FeedbackStore, today: dt.date) -> list[PlaylistRow]:
     kept = [p for p in feedback.data["playlists"] if not p.get("gone")]
     stats = feedback.playlist_stats(today, last=len(kept)) if kept else []
     rows = [PlaylistRow(p["id"], dt.date.fromisoformat(s["created"]), s["artists"], list(s["hits"]),
-                        s["some_interest"], s["removed"], s["heard"], s["unheard"])
+                        s["some_interest"], s["removed"], s["heard"], s["unheard"],
+                        s["removed_liked"])
             for p, s in zip(kept, stats)]
     return rows[::-1]
 
@@ -220,27 +222,34 @@ class ArtistRow:
 @dataclass
 class Likes:
     liked: list[ArtistRow]
-    not_for_me: list[ArtistRow]
+    not_for_me: list[ArtistRow]       # out: you removed two songs, or marked them
     marked_like: dict[str, str]       # feedback.txt '+' lines {key: name}
     marked_not: dict[str, str]        # feedback.txt '-' lines
     never: list[str]                  # known_artists.txt
+    split: list[ArtistRow] = field(default_factory=list)     # you removed a song, and like none so far
 
 
 def likes(paths, feedback: FeedbackStore | None, today: dt.date) -> Likes:
     plus, minus = Opinions(paths.data).read()
-    liked, not_for_me = [], []
+    liked, not_for_me, split = [], [], []
+    never = NeverList(paths.data).read()
+    never_keys = {norm(n) for n in never}
     if feedback is not None:
         for key, (name, aff) in feedback.hits(today).items():
             a = feedback.data["artists"].get(key, {})
             liked.append(ArtistRow(key, name, why_liked(a), max(a.get("recommended") or [""])))
+        out = feedback.out()
+        for key in feedback.split():
+            if key not in plus and key not in minus and key not in never_keys:
+                a = feedback.data["artists"][key]
+                names = feedback.song_names(a["removed"])
+                split.append(ArtistRow(key, a["name"], "removed " + " and ".join(names) if names else "1 song removed",
+                                       max(a.get("recommended") or [""])))
         for key, a in feedback.data["artists"].items():
-            if (a["removed"] or "manual_minus" in a["signals"]) and "manual_plus" not in a["signals"] \
-                    and key not in plus:
+            if (key in out and key not in plus) or ("manual_minus" in a["signals"] and key in minus):
                 n = len(a["removed"])
-                detail = f"{n} track{'s' if n != 1 else ''} removed" if n else "marked not for me"
+                detail = f"{n} song{'s' if n != 1 else ''} removed" if n else "marked not for me"
                 not_for_me.append(ArtistRow(key, a["name"], detail, max(a.get("recommended") or [""])))
-    never = NeverList(paths.data).read()
-    never_keys = {norm(n) for n in never}
     not_for_me = [r for r in not_for_me if r.key in minus or r.key not in never_keys]    # you know them: listed there
     for r in not_for_me:
         if r.key not in minus:
@@ -252,7 +261,7 @@ def likes(paths, feedback: FeedbackStore | None, today: dt.date) -> Likes:
             not_for_me.append(ArtistRow(key, name, "marked not for me (from the next run)"))
     liked = [r for r in liked if r.key not in minus]
     not_for_me.sort(key=lambda r: (r.when, r.name.lower()), reverse=True)
-    return Likes(liked, not_for_me, plus, minus, never)
+    return Likes(liked, not_for_me, plus, minus, never, split)
 
 
 SIGNAL_WORDS = {"follow": "followed", "album": "saved an album", "like": "liked a track", "playlist": "added to a playlist",

@@ -57,6 +57,8 @@ TRACK_PLAYLISTS_DAYS = 120   # stop checking Scout playlists for removals after 
 # signal name -> which part of your library shows it
 STATE_SIGNALS = {"follow": "followed", "album": "albums", "like": "liked", "playlist": "playlists", "top": "top_short"}
 POSITIVE = {"follow", "album", "like", "playlist", "top", "manual_plus"}
+LIKED = POSITIVE - {"top"}      # clear actions, which count for more than removing a song; plays don't
+OUT_AFTER = 2                   # songs you remove, each from a different album, before the artist is out
 
 
 
@@ -117,7 +119,7 @@ def _valid_track(t) -> bool:
     return (isinstance(t, dict) and isinstance(t.get("uri"), str) and isinstance(t.get("artist"), str)
             and isinstance(t.get("name", ""), str)
             and isinstance(t.get("artist_ids", []), list) and all(isinstance(i, str) for i in t.get("artist_ids", []))
-            and (t.get("isrc") is None or isinstance(t.get("isrc"), str)))
+            and all(t.get(k) is None or isinstance(t.get(k), str) for k in ("isrc", "album")))
 
 
 def _valid_alias(a) -> bool:
@@ -376,7 +378,7 @@ class FeedbackStore:
 
     def record_playlist(self, playlist_id: str, snapshot: str | None, created: dt.date, picks) -> None:
         """picks: [(artist key, artist name, audience, tracks, Spotify artist id (optional))]
-        tracks: track uris, or track dicts {uri, name, artist_ids, isrc} so the song itself is remembered."""
+        tracks: track uris, or track dicts {uri, name, artist_ids, isrc, album} so the song itself is remembered."""
         tracks = []
         for key, name, audience, uris, *rest in picks:
             a = self.artist(key, name)
@@ -395,6 +397,8 @@ class FeedbackStore:
                         t["artist_ids"] = ids
                     if isinstance(u.get("isrc"), str) and u["isrc"]:
                         t["isrc"] = u["isrc"]
+                    if isinstance(u.get("album"), str) and u["album"]:
+                        t["album"] = u["album"]
                     tracks.append(t)
                 else:
                     tracks.append({"uri": u, "artist": key})
@@ -558,12 +562,51 @@ class FeedbackStore:
         total = sum(POINTS[s] * _fade(d, today) for s, d in a["signals"].items())
         total += sum(POINTS["recent"] * _fade(d, today) for d in a["recent_days"][-RECENT_CAP:])
         total += self.scout_play_points(a, today)
-        total += sum(POINTS["removed"] * _fade(d, today) for d in a["removed"].values())
+        if not self.liked(key):         # removing a song says nothing against an artist you like
+            total += sum(POINTS["removed"] * _fade(d, today) for d in a["removed"].values())
         if a["recommended"] and not a["ever_positive"] and not a["removed"] and not a["signals"]:
             due = _d(min(a["recommended"])) + dt.timedelta(days=NO_REACTION_DAYS)
             if today >= due:
                 total += POINTS["no_reaction"] * _fade(due.isoformat(), today)
         return round(total, 3)
+
+    # ---- songs you removed ---------------------------------------------------------
+    def liked(self, key: str) -> bool:
+        """You liked, saved or followed them (or marked them '+'), and didn't mark them "Not for me"."""
+        signals = self.data["artists"].get(key, {}).get("signals", {})
+        return bool(LIKED & set(signals)) and "manual_minus" not in signals
+
+    def _removed(self) -> dict[str, int]:
+        """{artist you removed songs of and like nothing of: how many different albums they were from}. A song
+        whose album isn't known counts on its own."""
+        albums = {t["uri"]: t["album"] for p in self.data["playlists"] for t in p["tracks"] if t.get("album")}
+        return {k: len({albums.get(u) or u for u in a["removed"]}) for k, a in self.data["artists"].items()
+                if a.get("removed") and not self.liked(k)}
+
+    def split(self) -> list[str]:
+        """Artists you removed something of, but not enough to be out, and like nothing of. The one you removed a
+        song of first comes first."""
+        artists = self.data["artists"]
+        rows = [(min(artists[k]["removed"].values()), k) for k, n in self._removed().items()
+                if n < OUT_AFTER and "manual_minus" not in artists[k]["signals"]]
+        return [k for _, k in sorted(rows)]
+
+    def out(self) -> set[str]:
+        """Artists you removed songs of from two albums, and like nothing of."""
+        return {k for k, n in self._removed().items() if n >= OUT_AFTER}
+
+    def fill_albums(self, spotify, limit: int = 40) -> int:
+        """Look up the album of removed songs recorded before albums were saved: one request each, only once."""
+        artists = self.data["artists"]
+        removed = {u for k in self._removed() if "manual_minus" not in artists[k]["signals"] for u in artists[k]["removed"]}
+        todo = [t for p in self.data["playlists"] for t in p["tracks"] if t["uri"] in removed and "album" not in t]
+        for t in todo[:limit]:
+            t["album"] = spotify.track_album(t["uri"]) or ""
+        return len(todo[:limit])
+
+    def song_names(self, uris) -> list[str]:
+        names = {t["uri"]: t.get("name") for p in self.data["playlists"] for t in p["tracks"]}
+        return [names[u] for u in uris if names.get(u)]
 
     def reasons(self, key: str) -> list[str]:
         a = self.data["artists"].get(key) or {}
@@ -580,6 +623,8 @@ class FeedbackStore:
     def hits(self, today: dt.date) -> dict[str, tuple[str, float]]:
         out = {}
         for key, a in self.data["artists"].items():
+            if "manual_minus" in a["signals"] or (a["removed"] and not self.liked(key)):
+                continue      # what you said or removed comes before how much you played them
             aff = self.affinity(key, today)
             if aff >= HIT:
                 out[key] = (a["name"], aff)
@@ -629,28 +674,31 @@ class FeedbackStore:
         return out
 
     def blocked(self) -> set[str]:
-        """Artists you removed tracks of, or marked '-': never recommended again (unless marked '+')."""
+        """Artists never picked as someone new: marked '-', out, or split."""
         return {k for k, a in self.data["artists"].items()
-                if (a["removed"] or "manual_minus" in a["signals"]) and "manual_plus" not in a["signals"]}
+                if "manual_minus" in a["signals"] or (a["removed"] and not self.liked(k))}
 
     def playlist_stats(self, today: dt.date, last: int = 4) -> list[dict]:
         """Each artist in a playlist lands in exactly one group, so the groups add up to the artist count.
         heard: you played a song from the playlist, and nothing since. unheard: no play recorded (Spotify doesn't
-        report a song you skip quickly)."""
-        out = []
+        report a song you skip quickly). removed: you removed a song, and like none of theirs."""
+        out, hits = [], self.hits(today)
         for p in [p for p in self.data["playlists"] if not p.get("gone")][-last:]:
             age = (today - _d(p["created"])).days
             artists = list(dict.fromkeys(t["artist"] for t in p["tracks"]))
             uris = {t["uri"] for t in p["tracks"]}
             row = {"created": p["created"], "age": age, "artists": len(artists), "hits": [], "some_interest": 0,
-                   "removed": 0, "removed_tracks": 0, "heard": 0, "unheard": 0}
+                   "removed": 0, "removed_tracks": 0, "removed_liked": 0, "heard": 0, "unheard": 0}
             for k in artists:
                 a = self.data["artists"].get(k, {})
                 removed_here = [u for u in a.get("removed", {}) if u in uris]
-                if removed_here:
+                liked = self.liked(k)
+                if liked:
+                    row["removed_liked"] += len(removed_here)
+                if removed_here and not liked:
                     row["removed"] += 1
                     row["removed_tracks"] += len(removed_here)
-                elif self.affinity(k, today) >= HIT:
+                elif k in hits:
                     row["hits"].append(a.get("name", k))
                 elif a.get("ever_positive"):
                     row["some_interest"] += 1

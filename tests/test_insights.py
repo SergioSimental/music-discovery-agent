@@ -35,7 +35,7 @@ class Past:
             elif state == "heard":
                 a["scout_plays"] = {"spotify:track:x": ["2026-12-21T10:00:00Z"]}
             elif state in ("removed", "nope"):      # nope: removed, and you said it's not for you
-                a["removed"] = {"spotify:track:x": "2026-12-22"}
+                a["removed"] = {f"{who}:1": "2026-12-22", f"{who}:2": "2026-12-22"}
                 if state == "nope":
                     Opinions(self.paths.data).set(who, "-")
             self.lines += [f"### {who}", f"- Because you like: {because}"

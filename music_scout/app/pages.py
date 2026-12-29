@@ -494,7 +494,7 @@ class PlaylistsPage(Page):
     def __init__(self, win):
         super().__init__(win, "Past playlists",
                          "How each playlist did. A hit is an artist you liked, saved, followed or kept playing; "
-                         "removed means you took a track out.")
+                         "removed means you took a song out and like none of theirs.")
         c1, self.c1v, self.c1s = card("Playlists made", "–")
         c2, self.c2v, self.c2s = card("Artists recommended", "–", "Each artist counted once")
         c3, self.c3v, self.c3s = card("Best recent playlist", "–")
@@ -617,7 +617,9 @@ class PlaylistsPage(Page):
         r = self._sel = self._rows[rows[0].row()]
         self.s_title.setText(f"Scout · {_date(r.created)}")
         self.s_nums.setText(f"{len(r.hits)} hits · {r.some_interest} some interest · {r.removed} removed · "
-                            f"{r.heard} heard, no reaction · {r.unheard} not heard yet")
+                            f"{r.heard} heard, no reaction · {r.unheard} not heard yet"
+                            + (f"\n{r.removed_liked} song{'s' if r.removed_liked != 1 else ''} removed from artists you like"
+                               if r.removed_liked else ""))
         self.s_hits.setText("Hits: " + ", ".join(r.hits) if r.hits else "No hits yet.")
         self.s_open.setEnabled(True)
         self.s_report.setEnabled(self._report_for(r) is not None)
@@ -847,23 +849,25 @@ class LikesPage(Page):
         super().__init__(win, "Likes and dislikes",
                          "What Music Scout has learned from your playlists. Changes here apply from the next run.")
         c1, self.c1v, _ = card("Hits learned", "–", "Similar artists get a boost")
-        c2, self.c2v, _ = card("Not for me", "–", "Never suggested again")
-        c3, self.c3v, _ = card("Never recommend", "–", "Artists you already know")
-        self.cards = ResponsiveGrid([c1, c2, c3], 22, max_cols=3, spacing=6)   # stacks when narrow
+        c2, self.c2v, _ = card("Split", "–", "One song removed, none liked")
+        c3, self.c3v, _ = card("Out", "–", "Won't be suggested again")
+        c4, self.c4v, _ = card("Never recommend", "–", "Artists you already know")
+        self.cards = ResponsiveGrid([c1, c2, c3, c4], 22, max_cols=4, spacing=6)   # stacks when narrow
         self.body.addWidget(self.cards)
         self.msg = label("", "muted")
         self.body.addWidget(self.msg)
-        row = QBoxLayout(QBoxLayout.Direction.LeftToRight)
-        row.setSpacing(16)
         self.why = WhyRemoved(self)
         self.body.insertWidget(self.body.count() - 1, self.why)
         self.liked = ArtistList("Liked", "Artists from your playlists that you liked, saved, followed or kept "
                                 "playing. Select one or more to change your mind.", "Not for me", self._not_for_me,
                                 searchable=True, empty_text="No liked artists yet. They appear after you react "
                                                             "to a Scout playlist.")
-        self.nope = ArtistList("Not for me", "Artists you marked, and ones you removed without a reason. They won't "
-                               "be suggested again.", "Allow again", self._allow, searchable=True,
-                               empty_text="No artists marked as not for you.")
+        self.split = ArtistList("Split", "You removed a song, and like none of theirs so far. That says something about "
+                                "the song, not the artist.", "Not for me", self._not_for_me, searchable=True,
+                                empty_text="Nobody. Artists show here when you remove one of their songs.")
+        self.nope = ArtistList("Out", "You removed songs from two of their albums, or marked them Not for me. They "
+                               "won't be suggested again.", "Allow again", self._allow, searchable=True,
+                               empty_text="Nobody is out.")
         never = QFrame()
         never.setObjectName("panel")
         nl = QVBoxLayout(never)
@@ -885,10 +889,7 @@ class LikesPage(Page):
         self.never.layout().setContentsMargins(0, 0, 0, 0)
         self.never.list.setMinimumHeight(200)
         nl.addWidget(self.never, 1)
-        for w in (self.liked, self.nope, never):
-            row.addWidget(w, 1)
-        self.body.addLayout(row, 1)
-        self.reflow(row, 120)
+        self.body.addWidget(ResponsiveGrid([self.liked, self.split, self.nope, never], 27, max_cols=4), 1)
 
     def refresh(self) -> None:
         data, why = appdata.likes_cached(self.ctx.paths, dt.date.today())
@@ -898,14 +899,16 @@ class LikesPage(Page):
         self.msg.setVisible(bool(why))
         self.cards.setVisible(self.win.appearance.show_cards)
         self.c1v.setText(str(len(data.liked)))
-        self.c2v.setText(str(sum(not r.unanswered for r in data.not_for_me)))
-        self.c3v.setText(str(len(data.never)))
+        self.c2v.setText(str(len(data.split)))
+        self.c3v.setText(str(len(data.not_for_me)))
+        self.c4v.setText(str(len(data.never)))
         def picked(iso: str) -> str:
             try:
                 return " · picked " + _date(dt.date.fromisoformat(iso))
             except ValueError:
                 return ""
         self.liked.set_items([(r.name, r.detail + picked(r.when)) for r in data.liked])
+        self.split.set_items([(r.name, r.detail) for r in data.split])
         self.nope.set_items([(r.name, r.detail) for r in data.not_for_me])
         self.never.set_items([(n, "") for n in data.never])
 

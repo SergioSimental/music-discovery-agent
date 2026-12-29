@@ -292,7 +292,15 @@ class Spotify:
         isrc = (t.get("external_ids") or {}).get("isrc")
         if isinstance(isrc, str) and isrc:
             out["isrc"] = isrc   # recording code: the same recording released twice shares it
+        album = (t.get("album") or {}).get("id")
+        if isinstance(album, str) and album:
+            out["album"] = album
         return out
+
+    def track_album(self, uri: str) -> str | None:
+        """The Spotify id of the album a track is on."""
+        album = (self._req("GET", f"/tracks/{uri.rsplit(':', 1)[-1]}").get("album") or {}).get("id")
+        return album if isinstance(album, str) and album else None
 
     def search_artist_raw(self, name: str, offset: int = 0) -> list[dict]:
         """One search for tracks credited to this artist name (10 results, Spotify's maximum)."""

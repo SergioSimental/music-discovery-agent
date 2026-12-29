@@ -66,7 +66,7 @@ def write_report(result: Result, path: Path, today: dt.date, playlist_url: str |
                              f"| {removed} | {s['heard']} | {s['unheard']} |")
             lines += ["",
                       "Hits: liked, saved, followed or kept playing. Some interest: a reaction, not yet a hit. "
-                      "Removed: you removed at least one of their tracks. Heard, no reaction: you played a "
+                      "Removed: you removed a song, and like none of theirs. Heard, no reaction: you played a "
                       "song and nothing since. Not heard yet: no play recorded.", ""]
             hits = feedback.hits(today)
             if hits:
