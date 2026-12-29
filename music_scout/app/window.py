@@ -396,6 +396,12 @@ class MainWindow(QMainWindow):
         if current is not self.pages["running"]:
             current.refresh()
 
+    def genres_changed(self) -> None:
+        """More artists' genres are known: show it if Insights is open (it's worked out again when you go there)."""
+        page = self.pages["insights"]
+        if page.isVisible():
+            page.refresh()
+
     def change_files(self, what: str, fn) -> bool:
         """Run a change to one of your files, then refresh. If the file can't be written (on Windows,
         antivirus or a sync tool may hold it for a moment), say so instead of failing silently."""
@@ -483,6 +489,8 @@ class MainWindow(QMainWindow):
         if ask is not None and not dry_run and not scheduled:   # Test mode: a real playlist only when ticked, once
             dry_run = not ask.isChecked()
             ask.setChecked(False)
+        if self.background is not None:
+            self.background.pause_genres()
         opts = replace(self.ctx.prefs.run, dry_run=dry_run)
         self._run_dry = dry_run
         self._run_scheduled = scheduled
@@ -738,6 +746,8 @@ class MainWindow(QMainWindow):
             except OSError:
                 pass
         if self.background is not None:
+            if self.background.genre_worker is not None and self._quitting:
+                self.hide()             # it may take a few seconds to finish the artist it's on
             self.background.stop()
         self.updater.stop()
         if self.tray is not None:

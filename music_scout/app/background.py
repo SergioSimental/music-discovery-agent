@@ -12,26 +12,34 @@ import datetime as dt
 from PySide6.QtCore import QObject, QTimer
 
 from . import schedule as S
+from .. import appdata, genres, insights
 from ..vetting import VERSION as CHECK_VERSION
-from .job import SIGN_IN_NEEDED, play_check_job, recheck_job, setup_problem
+from .job import SIGN_IN_NEEDED, genre_job, play_check_job, recheck_job, setup_problem
 from .qtbits import Worker
 
 TICK_MS = 60_000
+NEXT_GENRES_MS = 500       # between batches of genre lookups: there may be 25 or more after an update
+GENRES_WAIT = dt.timedelta(minutes=15)     # after a source failed
 FIRST_CHECK_MS = 20_000   # after start: give the window (or login) a moment first
 
 
 class Background(QObject):
-    def __init__(self, win, clock=dt.datetime.now, play_check=play_check_job, recheck=recheck_job):
+    def __init__(self, win, clock=dt.datetime.now, play_check=play_check_job, recheck=recheck_job,
+                 look_up=genre_job):
         super().__init__(win)
         self.win, self.ctx, self.clock = win, win.ctx, clock
         self._play_check = play_check
         self._recheck = recheck
+        self._look_up = look_up
         self.recheck_worker: Worker | None = None
+        self.genre_worker: Worker | None = None
+        self.genres_after: dt.datetime | None = None     # a source failed: not before this
         self.state = S.ScheduleState.load(self.ctx.paths.home)
         self.timer = QTimer(self)
         self.timer.setInterval(TICK_MS)
         self.timer.timeout.connect(self.tick)
         self.plays_worker: Worker | None = None
+        self.stopped = False
         self.badge = False      # a problem notification you haven't looked at yet
 
     def start(self) -> None:
@@ -39,8 +47,9 @@ class Background(QObject):
         QTimer.singleShot(FIRST_CHECK_MS, self, self.tick)
 
     def stop(self) -> None:
+        self.stopped = True
         self.timer.stop()
-        for w in (self.plays_worker, self.recheck_worker):
+        for w in (self.plays_worker, self.recheck_worker, self.genre_worker):
             if w is not None:
                 w.stop()
                 w.thread.wait(30000)
@@ -92,6 +101,8 @@ class Background(QObject):
                 return
         elif S.plays_due(ctx.prefs, self.state, now) and ctx.signed_in():
             self.start_play_check()
+        elif self.start_genres():
+            pass            # it and the re-check both ask MusicBrainz, so one waits for the other
         elif S.recheck_due(self.state, CHECK_VERSION, now):
             self.start_recheck()
         self.win.refresh_schedule()
@@ -167,6 +178,44 @@ class Background(QObject):
                 self.state.recheck_version = CHECK_VERSION   # finished: nothing more until the check changes
             self.save()
             self.win.refresh_schedule()
+
+    # ---- looking up genres for Insights, a batch at a time (genres.py) ------------------------------------------
+    def start_genres(self) -> bool:
+        """Look up the next few artists. False: nothing to do (now)."""
+        if self.genre_worker is not None:
+            return True
+        now = self.clock()
+        if (self.win.running or self.recheck_worker is not None or self.stopped
+                or (self.genres_after is not None and now < self.genres_after)):
+            return False
+        fb, _why = appdata.open_feedback(self.ctx.paths)
+        wanted = insights.genre_wanted(fb) if fb else {}
+        if not genres.pending(genres.load(self.ctx.paths.cache), wanted, now.date()):
+            return False
+        w = Worker(lambda should_stop, **kw: self._look_up(self.ctx, wanted, should_stop=should_stop))
+        w.done.connect(self._genres_done)    # a bound method: handled on this (the window's) thread
+        self.genre_worker = w
+        w.start()
+        return True
+
+    def pause_genres(self) -> None:
+        """A run starts: stop after the artist being looked up. The minute check carries on once it's over."""
+        if self.genre_worker is not None:
+            self.genre_worker.stop()
+
+    def _genres_done(self, out) -> None:
+        w, self.genre_worker = self.genre_worker, None
+        stopped = w is not None and w.stopping
+        if w is not None:
+            w.thread.wait(5000)
+        good = isinstance(out, dict) and "looked" in out
+        if good and out["looked"]:
+            self.win.genres_changed()
+        if not good or out["failed"]:
+            if not (isinstance(out, dict) and out.get("busy")):
+                self.genres_after = self.clock() + GENRES_WAIT
+        elif out["left"] and out["looked"] and not stopped:
+            QTimer.singleShot(NEXT_GENRES_MS, self, self.start_genres)
 
     # ---- the daily play check -------------------------------------------------------------------------------
     def start_play_check(self) -> None:

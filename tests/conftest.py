@@ -40,3 +40,16 @@ def _not_a_mac(monkeypatch):
     except ImportError:   # no PySide6: the window's tests are skipped
         return
     monkeypatch.setattr(mac, "MAC", False)
+
+
+@pytest.fixture(autouse=True)
+def _no_genre_lookups(monkeypatch):
+    """The background check would ask Deezer and MusicBrainz about a test's made-up artists. test_genres.py gives
+    it answers of its own."""
+    try:
+        from music_scout.app import background
+    except ImportError:
+        return
+    monkeypatch.setattr(background.Background.__init__, "__defaults__", tuple(
+        (lambda *a, **kw: {"looked": 0, "left": 0, "failed": False}) if d is background.genre_job else d
+        for d in background.Background.__init__.__defaults__))

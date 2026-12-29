@@ -13,7 +13,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from statistics import median
 
-from . import safeio
+from . import genres, safeio
 from .deezer import Deezer
 from .appdata import NeverList, Opinions, StopSimilar, _stamp, list_reports, parse_report, read_report
 from .util import norm
@@ -21,6 +21,8 @@ from .util import norm
 JUDGE_AFTER = 8        # reactions before a starting artist is called good or bad
 BEST_SHOWN = 5
 MIN_GROUP = 20         # artists needed on each side of a comparison
+GENRE_GROUP = 12       # ...and in one genre, which is compared with everything else
+CLEAR_GENRE = 2.5      # with many genres, one of them stands out by luck more easily
 CLEAR = 2.0            # how many standard errors apart two hit rates must be
 FAN_EDGES = (1_000, 5_000, 25_000, 100_000, 250_000)
 FAN_NAMES = ("Under 1k", "1k–5k", "5k–25k", "25k–100k", "100k–250k", "Over 250k")
@@ -73,6 +75,18 @@ class Start(Tally):
 
 
 @dataclass
+class Genre(Tally):
+    """The artists of one genre, what became of them, and who led to them. An artist can be in several."""
+    name: str = ""
+    names: dict[str, list[str]] = field(default_factory=dict)     # state -> artists, best known first
+    led: list[Start] = field(default_factory=list)                # most artists first
+
+    @property
+    def judged(self) -> bool:
+        return self.reactions >= JUDGE_AFTER
+
+
+@dataclass
 class Takeaway:
     title: str
     text: str
@@ -91,6 +105,11 @@ class Insights:
     fans: list[Tally] = field(default_factory=list)      # one per FAN_NAMES
     typical_fans: int | None = None
     cutoff: int | None = None                            # None: no limit
+    genres: list[Genre] = field(default_factory=list)    # most hits for its size first; too early to judge last
+    broad: list[Genre] = field(default_factory=list)     # artists with only a broad label, such as "Electronic"
+    no_genre: int = 0                                    # looked up, and nothing usable found
+    genre_left: int = 0                                  # still to look up
+    genre_note: Takeaway | None = None
     starts: Takeaway | None = None
     balance: Takeaway | None = None
     cutoff_note: Takeaway | None = None
@@ -117,6 +136,12 @@ def _led_to(paths) -> list[tuple[str, str, bool]]:
     for p in [p for p in _REPORTS if p not in seen]:
         del _REPORTS[p]
     return out
+
+
+def genre_wanted(fb) -> dict[str, str]:
+    """{key: name} of everyone whose genres are needed: the artists you've had, newest first."""
+    mine = [(k, a) for k, a in fb.data["artists"].items() if a.get("recommended")]
+    return {k: a["name"] for k, a in sorted(mine, key=lambda x: max(x[1]["recommended"]), reverse=True)}
 
 
 def _comma_names(paths) -> set[str]:
@@ -243,6 +268,8 @@ def gather(paths, fb, today: dt.date, max_listeners: int | None = None, balance:
     for k, n in stopped.items():
         starts.setdefault(k, Start(key=k, name=n, stopped=True))
 
+    _genres(out, paths, fb, state, artists, via, names, today)
+
     judged = [s for s in starts.values() if s.reactions >= JUDGE_AFTER and not s.stopped]
     out.best = sorted((s for s in judged if s.hits > s.nope), key=lambda s: (-s.hits, -s.rate, s.name))[:BEST_SHOWN]
     out.top = out.best[0] if out.best else None
@@ -267,9 +294,33 @@ def gather(paths, fb, today: dt.date, max_listeners: int | None = None, balance:
             (past_fair if key in learned else own_fair).add(s)
     left_out = f"This leaves out artists found through {_names(skew)}." if skew else ""
     out.starts = _starts(out, bad, theirs)
+    out.genre_note = _genre_note(out, bad)
     out.balance = _balance(out, bad, own_rest, own_fair, past_fair, balance, left_out)
     out.cutoff_note = _fans(out, artists, state, {k for k in artists if via.get(k, set()) & skewed}, left_out)
     return out
+
+
+def _genres(out: Insights, paths, fb, state: dict, artists: dict, via: dict, names: dict, today: dt.date) -> None:
+    facts = genres.load(paths.cache)
+    out.genre_left = sum(1 for k in genres.pending(facts, genre_wanted(fb), today) if k not in facts)
+    found: tuple[dict[str, Genre], dict[str, Genre]] = {}, {}        # genres, broad labels
+    starts: dict[int, dict[str, Start]] = defaultdict(dict)
+    for k in sorted(state, key=lambda k: (-(artists[k].get("audience") or 0), artists[k]["name"].lower())):
+        if k not in facts:
+            continue
+        mine, broad = genres.of(facts[k])
+        out.no_genre += not mine and broad is None
+        for name, into in [(g, found[0]) for g in mine] + ([(broad, found[1])] if broad else []):
+            g = into.setdefault(name, Genre(name=name))
+            g.add(state[k])
+            g.names.setdefault("removed" if state[k] == "nope" else state[k], []).append(artists[k]["name"])
+            for v in via.get(k, ()):
+                led = starts[id(g)].setdefault(v, Start(key=v, name=artists[v]["name"] if v in artists else names[v]))
+                led.add(state[k])
+    for g in [*found[0].values(), *found[1].values()]:
+        g.led = sorted(starts[id(g)].values(), key=lambda s: (-s.n, -s.hits, s.name.lower()))
+    out.genres = sorted(found[0].values(), key=lambda g: (not g.judged, -g.share if g.judged else 0, -g.n, -g.hits, g.name))
+    out.broad = sorted(found[1].values(), key=lambda g: (-g.n, g.name))
 
 
 # ---- takeaways ----------------------------------------------------------------------------------------------
@@ -287,9 +338,9 @@ def _count(n: int, one: str) -> str:
     return f"{n:,} {one}{'' if n == 1 else 's'}"
 
 
-def _differ(a: Tally, b: Tally) -> float:
+def _differ(a: Tally, b: Tally, least: int = MIN_GROUP) -> float:
     """How far apart two hit rates are, in standard errors (0 when either group is too small to say)."""
-    if min(a.n, b.n) < MIN_GROUP:
+    if min(a.n, b.n) < least:
         return 0.0
     p = (a.hits + b.hits) / (a.n + b.n)
     se = math.sqrt(p * (1 - p) * (1 / a.n + 1 / b.n))
@@ -319,6 +370,48 @@ def _starts(x: Insights, bad: list[Start], theirs: Tally) -> Takeaway:
                         f"Across all your artists it's {pct(x.total.share)}. Nothing to change: Music Scout already "
                         "starts from your top artists and past hits.")
     return Takeaway("No clear pattern yet", "None of your starting artists stands out, good or bad.", False)
+
+
+def _genre_note(x: Insights, bad: list[Start]) -> Takeaway:
+    """The surest genre, and the weakest unless a bad starting artist explains it."""
+    if x.genre_left:
+        return Takeaway("Still looking up genres", "What stands out shows here once everyone has been looked up.", False)
+    judged = [g for g in x.genres if g.judged]
+    if len(judged) < 2:
+        return Takeaway("Not enough reactions yet", f"A genre is judged after {JUDGE_AFTER} reactions to its artists, and "
+                        "it takes two of them to compare.", False)
+
+    def against_the_rest(g: Genre) -> float:
+        """How far apart. Artists you haven't heard yet say little about a genre: calling it weak has to hold without
+        them too, and calling it your surest mustn't come from them alone."""
+        parts = ("hits", "some", "heard", "unheard", "removed", "nope")
+        mine, rest = [getattr(g, f) for f in parts], [getattr(x.total, f) - getattr(g, f) for f in parts]
+        z = _differ(Tally(*mine), Tally(*rest), GENRE_GROUP)
+        mine[3] = rest[3] = 0
+        heard = _differ(Tally(*mine), Tally(*rest), GENRE_GROUP)
+        return max(z, heard) if z < 0 else z if heard >= 1 else 0.0
+    apart = {g.name: against_the_rest(g) for g in judged}
+    best = max((g for g in judged if apart[g.name] >= CLEAR_GENRE), key=lambda g: (g.share, g.n), default=None)
+    worst = min((g for g in judged if apart[g.name] <= -CLEAR_GENRE), key=lambda g: (g.share, -g.n), default=None)
+    weak = ""
+    if worst:
+        them = {s.key for s in bad}
+        blamed = [s for s in worst.led if s.key in them and s.nope]
+        if blamed and worst.nope and sum(s.nope for s in blamed) >= .6 * worst.nope:
+            weak = (f"{worst.name} looks weakest at {pct(worst.share)}, but most of the artists there you marked “Not for "
+                    f"me” came through {_names(blamed)}. Turning {'that artist' if len(blamed) == 1 else 'those'} off "
+                    "under Artists helps more than avoiding the genre.")
+        else:
+            weak = f"{worst.name} is your weakest: {worst.hits} of {worst.n}."
+    if best:
+        did = f"all {best.n}" if best.hits == best.n else f"{best.hits} of {best.n}"
+        return Takeaway(f"{best.name} is your surest genre: {did} were hits",
+                        f"Across all your artists it's {pct(x.total.share)}. {weak}".strip())
+    if worst:
+        return Takeaway(f"{worst.name} is your weakest genre: {worst.hits} of {worst.n} were hits",
+                        f"Across all your artists it's {pct(x.total.share)}." if weak.startswith(f"{worst.name} is")
+                        else weak)
+    return Takeaway("No clear pattern yet", "None of your genres stands out, good or bad.", False)
 
 
 def _balance(x: Insights, bad: list[Start], own_rest: Tally, own: Tally, past: Tally, balance: int,

@@ -16,7 +16,7 @@ from pathlib import Path
 from ..auth import SignInError, TokenStore
 from ..paths import Paths
 from ..runner import (DISCOGS_KEY, RunBusy, RunOptions, RunOutcome, build_services, ensure_signed_in, execute,
-                      log_recent_plays, publish_preview, run_lock)
+                      log_recent_plays, publish_preview, run_going, run_lock)
 from ..settings import AppSettings, ENV_KEYS, client_id_problem, redirect_problem
 from ..spotify import Spotify, SpotifyError
 from ..vault import Vault
@@ -190,6 +190,21 @@ def recheck_job(ctx: AppContext, *, log=lambda *_: None, today: dt.date | None =
                                  already=already_recommended(ctx.paths.data / "scout_log.json"))
     except RunBusy:
         return {"busy": True}
+    except Exception as e:  # noqa: BLE001 - a background check must never take the app down
+        return {"error": redact(f"{type(e).__name__}: {str(e)[:120]}")}
+
+
+def genre_job(ctx: AppContext, wanted: dict[str, str], *, should_stop=lambda: False, today: dt.date | None = None,
+              make_services=None) -> dict:
+    """One batch of genre lookups for Insights (genres.py). wanted: insights.genre_wanted's names. Never raises. It doesn't take the run lock, so it never
+    holds up a run: it stops as soon as one starts. Returns genres.batch's counts, {"busy": True} or {"error": "..."}."""
+    from .. import genres
+    try:
+        if run_going(ctx.paths):
+            return {"busy": True}
+        services = (make_services or build_services)(ctx.paths, ctx.vault, log=lambda *_: None)
+        return genres.batch(ctx.paths.cache, wanted, services.dates, services.mb, today or dt.date.today(),
+                            should_stop=lambda: should_stop() or run_going(ctx.paths))
     except Exception as e:  # noqa: BLE001 - a background check must never take the app down
         return {"error": redact(f"{type(e).__name__}: {str(e)[:120]}")}
 

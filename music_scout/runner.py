@@ -169,6 +169,14 @@ def run_lock(paths: Paths, clock=time.time):
         lock.unlink(missing_ok=True)
 
 
+def run_going(paths: Paths, clock=time.time) -> bool:
+    """A run (the app or the command line) holds the lock right now. One left by a crash doesn't count."""
+    try:
+        return clock() - (paths.home / LOCK_NAME).stat().st_mtime < STALE_LOCK_SECONDS
+    except OSError:
+        return False
+
+
 # ---- the steps ------------------------------------------------------------------------------------------
 
 def read_text_file(path: Path, template: str) -> str:

@@ -11,6 +11,8 @@ Answers with unreadable parts are never cached.
 """
 from __future__ import annotations
 
+from collections import Counter
+
 from .http import CachedClient, ServiceUnavailable
 from .util import norm, parse_release_date
 
@@ -211,6 +213,23 @@ class Deezer:
         """Titles of the artist's releases (the same answers as release_dates, so no extra requests). Used to
         confirm a MusicBrainz match made on another spelling of the name."""
         return [a["title"] for a in self._albums(name, max_items) if isinstance(a.get("title"), str) and a["title"]]
+
+    def genre_ids(self, name: str, max_items: int = 100) -> list[tuple[int, int]]:
+        """[(Deezer's genre number, how many of the artist's releases have it)], most common first."""
+        count: Counter = Counter()
+        albums = self._albums(name, max_items)
+        real = lambda g: isinstance(g, int) and not isinstance(g, bool) and g > 0     # noqa: E731
+        for a in albums:
+            if real(a.get("genre_id")):
+                count[a["genre_id"]] += 1
+        if not count:                   # not in the list: see what up to three of the releases say themselves
+            for a in [a for a in albums if a.get("id")][:3]:
+                found = (self._get(f"/album/{a['id']}") or {}).get("genres")
+                items = found.get("data") if isinstance(found, dict) else None
+                for g in items if isinstance(items, list) else []:
+                    if isinstance(g, dict) and real(g.get("id")):
+                        count[g["id"]] += 1
+        return count.most_common(8)
 
     def user_top_artists(self, user: str, limit: int = 500) -> list[str]:
         return []  # only supported with Last.fm

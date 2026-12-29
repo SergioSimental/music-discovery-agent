@@ -13,6 +13,7 @@ Either way the answer isn't cached, so the next run asks again.
 from __future__ import annotations
 
 import re
+from collections import Counter
 
 from .http import CachedClient, ServiceUnavailable
 from .util import norm, year_of
@@ -255,6 +256,21 @@ class MusicBrainz:
         if search_bad:   # a match may have been among the unreadable entries: say so, don't conclude
             raise ServiceUnavailable(url, "unreadable answer to its search")
         return None
+
+    def genres(self, mbid: str) -> dict:
+        """{"genres": what people voted for on the artist's page, "releases": how many releases have each genre}"""
+        a = self.http.get_json(f"{BASE}artist/{mbid}", params={"inc": "genres+release-groups", "fmt": "json"})
+        a = a if isinstance(a, dict) else {}
+        groups = a.get("release-groups") if isinstance(a.get("release-groups"), list) else []
+        on = Counter(g for rg in groups if isinstance(rg, dict) for g, _ in _voted(rg.get("genres")))
+        return {"genres": _voted(a.get("genres")), "releases": [[g, n] for g, n in on.most_common(6)]}
+
+
+def _voted(items) -> list[list]:
+    """[[genre, votes]] from a MusicBrainz genre list, most votes first."""
+    got = [[g["name"], g["count"]] for g in items if isinstance(g, dict) and isinstance(g.get("name"), str)
+           and isinstance(g.get("count"), int) and g["count"] > 0] if isinstance(items, list) else []
+    return sorted(got, key=lambda x: -x[1])[:8]
 
 
 MBID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")

@@ -376,6 +376,9 @@ QSpinBox::up-button, QSpinBox::down-button {{ background: {p.panel2}; border: no
 QSpinBox::up-button:hover, QSpinBox::down-button:hover {{ background: {p.border}; }}
 {arrow_rules}QLineEdit:disabled, QSpinBox:disabled, QComboBox:disabled {{ color: {p.muted}; background: {p.panel2}; }}
 QPushButton#segment {{ background: {p.panel2}; }}
+QPushButton#genre {{ background: transparent; border: 1px solid {p.edge or p.border}; border-radius: 12px; padding: 3px 9px;
+    font-size: {pt * 0.92:.1f}pt; }}
+QPushButton#genre:checked {{ background: {p.highlight}; border-color: {p.accent}; }}
 QPushButton#segment:checked {{ background: {p.highlight}; border: 1px solid {p.accent}; }}
 QPushButton#chipLiked {{ color: {p.liked}; font-weight: 600; }}
 QPushButton#chipNot {{ color: {p.disliked}; font-weight: 600; }}

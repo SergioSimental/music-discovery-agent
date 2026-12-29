@@ -6,15 +6,22 @@ import datetime as dt
 import html
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QBoxLayout, QMessageBox, QSizePolicy, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QBoxLayout, QHBoxLayout, QMessageBox, QSizePolicy, QVBoxLayout, QWidget
 
-from .. import appdata, insights
-from .chart import FansChart, Legend, SplitBar
+from .. import appdata, genres, insights
+from .chart import FansChart, GenreRow, Legend, SplitBar
 from .pages import Page
-from .qtbits import Elided, FitButton, ResponsiveGrid, button, card, clear_layout, frame, label
+from .qtbits import Elided, FitButton, FlowBox, ResponsiveGrid, button, card, clear_layout, frame, label
+from .returning import Tabs
 
 PARTS = (("hits", "hits"), ("some_interest", "some"), ("heard", "heard"), ("unheard", "unheard"),
          ("removed", "removed"))
+LEGEND = [("hits", "Hits"), ("some_interest", "Some interest"), ("heard", "Heard, no reaction"),
+          ("unheard", "Not heard yet"), ("removed", "Removed")]
+LED_SHOWN = 4           # artists that led to a genre
+NAMES_SHOWN = 12
+GENRES_SHOWN = 13       # rows before "Show more"
+EARLY_SHOWN = 12
 ANY_WIDTH = 16777215
 
 
@@ -64,6 +71,9 @@ class InsightsPage(Page):
         c3, self.c3v, self.c3s = card("Your typical hit", "–")
         self.cards = ResponsiveGrid([c1, c2, c3], 22, max_cols=3, spacing=6)
         self.body.addWidget(self.cards)
+        self.which = Tabs(self, [("artists", "Artists"), ("genres", "Genres"), ("playlists", "Playlists")])
+        self.which.changed.connect(self._switch)
+        self.body.addWidget(self.which)
         self.msg = label("", "muted")
         self.body.addWidget(self.msg)
 
@@ -77,9 +87,7 @@ class InsightsPage(Page):
                                 "The artists each one led to. Someone found through two artists counts for both.")
         self.t_starts = TakeawayBox()
         fl.addWidget(self.t_starts)
-        fl.addWidget(Legend(win, [("hits", "Hits"), ("some_interest", "Some interest"),
-                                  ("heard", "Heard, no reaction"), ("unheard", "Not heard yet"),
-                                  ("removed", "Removed")]))
+        fl.addWidget(Legend(win, LEGEND))
         self.best_head = label("Most hits", "rowName")
         fl.addWidget(self.best_head)
         self.best = QVBoxLayout()
@@ -98,6 +106,8 @@ class InsightsPage(Page):
         self.open_note = label("", "small")
         fl.addWidget(self.open_note)
         col.addWidget(first)
+        genre = self._genre_panel(win)
+        col.addWidget(genre)
 
         second, sl = self._panel("Your own taste or past hits", "Which half of the balance works better for you.")
         self.t_balance = TakeawayBox()
@@ -120,9 +130,71 @@ class InsightsPage(Page):
         row.addWidget(third, 1)
         col.addLayout(row)
         self.reflow(row, 110)
+        self._on = {"artists": [first], "genres": [genre], "playlists": [second, third]}     # tab -> its panels
+        self._switch("artists")
         self.body.addWidget(self.charts)
         self.body.addStretch(1)
         self._always = len(self._reflows)       # the rows added by each refresh come after these
+
+    def _switch(self, tab: str) -> None:
+        self.which.set(tab)
+        for name, panels in self._on.items():
+            for w in panels:
+                w.setVisible(name == tab)
+
+    def _genre_panel(self, win) -> QWidget:
+        panel, lay = self._panel("Hits by genre", "The genres listed for each artist on MusicBrainz. An artist can be in more "
+                                 "than one. Click a genre to see its artists.")
+        self.genre_msg = label("", "muted")
+        lay.addWidget(self.genre_msg)
+        self.genre_part = QWidget()
+        self.genre_part.setObjectName("plain")
+        inner = QVBoxLayout(self.genre_part)
+        inner.setContentsMargins(0, 0, 0, 0)
+        inner.setSpacing(8)
+        self.t_genres = TakeawayBox()
+        inner.addWidget(self.t_genres)
+        self.genre_legend = Legend(win, LEGEND)
+        inner.addWidget(self.genre_legend)
+        self.genre_rows = QVBoxLayout()
+        self.genre_rows.setSpacing(2)
+        inner.addLayout(self.genre_rows)
+        self.genre_all = button("", slot=self._show_all)
+        inner.addWidget(self.genre_all, 0, Qt.AlignmentFlag.AlignLeft)
+
+        box, detail = frame("inner", spacing=8, margins=(14, 12, 14, 12))
+        self.genre_title = label("", "rowName")
+        detail.addWidget(self.genre_title)
+        halves = QBoxLayout(QBoxLayout.Direction.LeftToRight)
+        halves.setSpacing(28)
+        self.genre_names = label("", rich=True)
+        self.genre_names.setAlignment(Qt.AlignmentFlag.AlignTop)
+        halves.addWidget(self.genre_names, 1)
+        led = QWidget()
+        led.setObjectName("plain")
+        ll = QVBoxLayout(led)
+        ll.setContentsMargins(0, 0, 0, 0)
+        ll.setSpacing(6)
+        ll.addWidget(label("Who led to them", "rowName"))
+        self.genre_led = QVBoxLayout()
+        self.genre_led.setSpacing(6)
+        ll.addLayout(self.genre_led)
+        self.genre_more = label("", "small")
+        ll.addWidget(self.genre_more)
+        ll.addStretch(1)
+        halves.addWidget(led, 1)
+        detail.addLayout(halves)
+        self.reflow(halves, 90)
+        inner.addWidget(box)
+        self.genre_early, self.genre_broad = FlowBox(), FlowBox()
+        for w in (self.genre_early, self.genre_broad):
+            inner.addWidget(w)
+        self.genre_unknown = label("", "small")
+        inner.addWidget(self.genre_unknown)
+        lay.addWidget(self.genre_part)
+        self._genres, self._genre = {}, ""       # (name, broad label or not) -> (insights.Genre, its button); the open one
+        self._every_genre = False                # Show more was pressed
+        return panel
 
     @staticmethod
     def _panel(title: str, sub: str):
@@ -207,6 +279,125 @@ class InsightsPage(Page):
             lay.addWidget(label(_words(t), "small"))
         self.halves.addWidget(w)
 
+    # ---- genres ---------------------------------------------------------------------------------------------
+    def _show_genres(self, x: insights.Insights) -> None:
+        held = next((k for k, (_, r) in self._genres.items() if r.hasFocus()), None)
+        clear_layout(self.genre_rows)
+        for w in (self.genre_early, self.genre_broad):
+            clear_layout(w.layout())
+        self._genres = {}
+        msg = ""
+        if x.genre_left:
+            msg = (f"Looking up genres: {x.total.n - x.genre_left} of {x.total.n} artists so far. This happens in the "
+                   "background while Music Scout is open, and you can keep using it.")
+        elif not x.genres and not x.broad:
+            msg = "No genres were found for your artists yet."
+        self.genre_msg.setText(msg)
+        self.genre_msg.setVisible(bool(msg))
+        self.genre_part.setVisible(bool(x.genres or x.broad))
+        if not x.genres and not x.broad:
+            return
+        self.t_genres.show_takeaway(x.genre_note)
+        self.t_genres.setVisible(not x.genre_left)       # the line above already says it's still looking
+        judged, early = [g for g in x.genres if g.judged], [g for g in x.genres if not g.judged]
+        most, rows = max((g.n for g in judged), default=1), []
+        for g in judged:
+            row = GenreRow(self.win, g.name, _parts(g), most, f"{g.hits} of {g.n} hits", _words(g))
+            row.clicked.connect(lambda _=False, n=g.name: self._open_genre((n, False)))
+            self.genre_rows.addWidget(row)
+            self._genres[(g.name, False)] = (g, row)
+            rows.append(row)
+        for r in rows:
+            r.rows = rows
+            r.ensurePolished()
+        for r in rows:
+            r.fit()
+        self._judged = rows
+        self._limit_rows()
+        self.genre_legend.setVisible(bool(rows))
+        self._small(self.genre_early, "Too early to judge", early[:EARLY_SHOWN], False)
+        rest = len(early) - EARLY_SHOWN
+        if rest > 0:
+            self.genre_early.layout().addWidget(label(f"and {rest} smaller genre{'s' if rest != 1 else ''}", "small",
+                                                      wrap=False))
+        self._small(self.genre_broad, "Only a broad label known", x.broad, True)
+        note = (f"An artist counts in up to {genres.MOST} genres, so these add up to more than your {x.total.n} artists. "
+                f"A genre is judged after {insights.JUDGE_AFTER} reactions.")
+        if x.no_genre:
+            note += f" Nothing was found for {x.no_genre} artist{'s' if x.no_genre != 1 else ''}."
+        self.genre_unknown.setText(note)
+        self._open_genre(self._genre if self._genre in self._genres else next(iter(self._genres)))
+        if held in self._genres:
+            self._genres[held][1].setFocus(Qt.FocusReason.TabFocusReason)
+
+    def _small(self, into: QWidget, title: str, found: list, broad: bool) -> None:
+        """Genres as small buttons after a heading."""
+        into.setVisible(bool(found))
+        into.layout().addWidget(label(title, "rowName", wrap=False))
+        for g in found:
+            b = button(f"{g.name} · {g.hits} of {g.n}".replace("&", "&&"), "genre",
+                       lambda _=False, n=g.name: self._open_genre((n, broad)), tip=_words(g))
+            b.setAccessibleName(f"{g.name}. {_words(g)}")
+            b.setCheckable(True)
+            into.layout().addWidget(b)
+            self._genres[(g.name, broad)] = (g, b)
+
+    def _limit_rows(self) -> None:
+        more = len(self._judged) - GENRES_SHOWN
+        if more < 3:
+            more = 0            # not worth a button: show them all
+        for i, r in enumerate(self._judged):
+            r.setVisible(self._every_genre or not more or i < GENRES_SHOWN)
+        self.genre_all.setText("Show fewer" if self._every_genre else f"Show {more} more")
+        self.genre_all.setVisible(more > 0)
+
+    def _show_all(self) -> None:
+        self._every_genre = not self._every_genre
+        self._limit_rows()
+
+    def _open_genre(self, key: tuple[str, bool]) -> None:
+        self._genre, name = key, key[0]
+        for n, (_, row) in self._genres.items():
+            row.setChecked(n == key)
+        g = self._genres[key][0]
+        self.genre_title.setText(name)
+
+        def line(state: str, one: str, many: str) -> str:
+            who = g.names.get(state, [])
+            if not who:
+                return ""
+            said = html.escape(", ".join(who[:NAMES_SHOWN]))
+            more = f" and {len(who) - NAMES_SHOWN} more" if len(who) > NAMES_SHOWN else ""
+            return f"<p style='margin: 0 0 6px 0'><b>{len(who)} {one if len(who) == 1 else many}:</b> {said}{more}</p>"
+        self.genre_names.setText("".join(line(*s) for s in (
+            ("hits", "hit", "hits"), ("some", "some interest", "some interest"), ("removed", "removed", "removed")))
+            or "No reactions yet.")
+        clear_layout(self.genre_led)
+        shown, wide = g.led[:LED_SHOWN], self.fontMetrics().averageCharWidth() * 20
+        most, counts = max((s.n for s in shown), default=1), []
+        for s in shown:
+            w = QWidget()
+            w.setObjectName("plain")
+            row = QHBoxLayout(w)
+            row.setContentsMargins(0, 0, 0, 0)
+            row.setSpacing(10)
+            who = Elided(s.name)
+            who.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+            who.setMinimumWidth(40)
+            who.setMaximumWidth(wide)
+            row.addWidget(who, 3)
+            row.addWidget(SplitBar(self.win, _parts(s), most, height=12, text=_words(s)), 4)
+            count = label(f"{s.hits} of {s.n} hits", "small", wrap=False)
+            count.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            counts.append(count)
+            row.addWidget(count)
+            self.genre_led.addWidget(w)
+        for c in counts:
+            c.setMinimumWidth(max(o.sizeHint().width() for o in counts))
+        more = len(g.led) - len(shown)
+        self.genre_more.setText((f"And {more} more. " if more > 0 else "") + "Someone found through two artists counts for both."
+                                if shown else "Not in your reports.")
+
     # ---- showing --------------------------------------------------------------------------------------------
     def refresh(self) -> None:
         fb, why = appdata.open_feedback(self.ctx.paths)
@@ -216,7 +407,8 @@ class InsightsPage(Page):
             x, why = None, "No recommended artists yet: insights show here after your first playlist."
         self.msg.setText(why or "")
         self.msg.setVisible(bool(why))
-        self.charts.setVisible(x is not None)
+        for w in (self.charts, self.which):
+            w.setVisible(x is not None)
         self.cards.setVisible(self.win.appearance.show_cards and x is not None)
         del self._reflows[self._always:]
         for lay in (self.best, self.worst, self.halves):
@@ -235,6 +427,7 @@ class InsightsPage(Page):
             "here leave them out. You can say why in Likes and dislikes.")
         self.open_note.setVisible(bool(x.unanswered))
         self.t_starts.show_takeaway(x.starts)
+        self._show_genres(x)
         self.t_balance.show_takeaway(x.balance)
         self.t_fans.show_takeaway(x.cutoff_note)
         most = max((s.n for s in x.best + x.worst), default=1)

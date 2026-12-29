@@ -6,9 +6,9 @@ from __future__ import annotations
 
 import math
 
-from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QBrush, QColor, QFont, QPainter, QPainterPath, QPen
-from PySide6.QtWidgets import QSizePolicy, QToolTip, QWidget
+from PySide6.QtCore import QEvent, QPointF, QRectF, QSize, Qt, Signal
+from PySide6.QtGui import QBrush, QColor, QFont, QFontMetrics, QPainter, QPainterPath, QPen
+from PySide6.QtWidgets import QAbstractButton, QSizePolicy, QToolTip, QWidget
 
 from .theme import focus_colour, mix
 
@@ -371,6 +371,108 @@ class SplitBar(QWidget):
         for i, (k, n) in enumerate(self.parts):
             w, last = self.width() * n / self.most, i == len(self.parts) - 1
             r = QRectF(x, 0, max(w - (0 if last else GAP), 1), self.height())
+            HitsChart._fill(q, rounded(r, "right" if last else ""), *colours[k], p.surface)
+            x += w
+        q.end()
+
+
+class GenreRow(QAbstractButton):
+    """One genre: its name, a bar split into what became of its artists, and the count. Click it for the artists.
+    Where there's little room the bar goes under the words."""
+    SIDE, BAR = 10, 16
+
+    def __init__(self, win, name: str, parts: list[tuple[str, int]], most: int, count: str, note: str):
+        super().__init__()
+        self.win, self.name, self.count = win, name, count
+        self.parts, self.most = [(k, c) for k, c in parts if c], max(most, 1)
+        self.rows = [self]                  # every row of the chart (set by the page), so the bars line up
+        self.name_room, self.count_room = self.rooms()
+        self._keyboard = False
+        self.setCheckable(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setAccessibleName(f"{name}. {note}")
+        self.setToolTip(note)
+
+    def _bold(self) -> QFont:
+        f = QFont(self.font())
+        f.setWeight(QFont.Weight.DemiBold)
+        return f
+
+    def rooms(self) -> tuple[int, int]:
+        fm = QFontMetrics(self._bold())
+        return fm.horizontalAdvance(self.name) + 2, fm.horizontalAdvance(self.count) + 2
+
+    def _measure(self) -> None:
+        self.name_room, self.count_room = (max(r.rooms()[i] for r in self.rows) for i in (0, 1))
+
+    @property
+    def stacked(self) -> bool:
+        return self.width() < self.name_room + self.count_room + 2 * self.SIDE + 24 + 120
+
+    def fit(self) -> None:
+        self._measure()
+        h = self.fontMetrics().height()
+        tall = h + self.BAR + 18 if self.stacked else max(h, self.BAR) + 18
+        if self.minimumHeight() != tall or self.maximumHeight() != tall:
+            self.setFixedHeight(tall)
+
+    def sizeHint(self) -> QSize:
+        return QSize(300, self.minimumHeight())
+
+    def minimumSizeHint(self) -> QSize:
+        return QSize(120, self.minimumHeight())
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self.fit()
+
+    def changeEvent(self, e):
+        super().changeEvent(e)
+        if e.type() in (QEvent.Type.FontChange, QEvent.Type.StyleChange):
+            self.fit()
+            self.update()
+
+    def focusInEvent(self, e):
+        self._keyboard = e.reason() in (Qt.FocusReason.TabFocusReason, Qt.FocusReason.BacktabFocusReason,
+                                        Qt.FocusReason.ShortcutFocusReason)
+        super().focusInEvent(e)
+
+    def paintEvent(self, _):
+        self._measure()             # another row may have got its font after this one was sized
+        p, q = self.win.palette, QPainter(self)
+        q.setRenderHint(QPainter.RenderHint.Antialiasing)
+        box = QRectF(self.rect()).adjusted(1, 1, -1, -1)
+        if self.isChecked() or self.underMouse():
+            back = QPainterPath()
+            back.addRoundedRect(box, 6, 6)
+            q.fillPath(back, QColor(mix(p.surface, p.accent if self.isChecked() else p.text, .22 if self.isChecked() else .06)))
+        if self.hasFocus() and self._keyboard:
+            q.setPen(QPen(QColor(focus_colour(p)), 2))
+            q.drawRoundedRect(box, 6, 6)
+        fm, h = QFontMetrics(self._bold()), self.fontMetrics().height()
+        left, right = float(self.SIDE), float(self.width() - self.SIDE)
+        if self.stacked:
+            words = QRectF(left, 6, right - left, h)
+            bar = QRectF(left, 6 + h + 6, right - left, self.BAR)
+            name_box = QRectF(words.left(), 6, max(words.width() - self.count_room - 10, 40), h)
+        else:
+            words = QRectF(left, 0, right - left, self.height())
+            bar = QRectF(left + self.name_room + 12, (self.height() - self.BAR) / 2,
+                         right - left - self.name_room - self.count_room - 24, self.BAR)
+            name_box = QRectF(left, 0, self.name_room, self.height())
+        q.setFont(self._bold() if self.isChecked() else self.font())
+        q.setPen(QColor(p.text))
+        q.drawText(name_box, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                   fm.elidedText(self.name, Qt.TextElideMode.ElideRight, int(name_box.width())))
+        q.setFont(self.font())
+        q.setPen(QColor(p.text))
+        q.drawText(words, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, self.count)
+        colours, x = part_colours(p), bar.left()
+        for i, (k, n) in enumerate(self.parts):
+            w, last = bar.width() * n / self.most, i == len(self.parts) - 1
+            r = QRectF(x, bar.top(), max(w - (0 if last else GAP), 1), bar.height())
             HitsChart._fill(q, rounded(r, "right" if last else ""), *colours[k], p.surface)
             x += w
         q.end()

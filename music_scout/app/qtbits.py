@@ -3,10 +3,10 @@ from __future__ import annotations
 
 import threading
 
-from PySide6.QtCore import QByteArray, QObject, QSize, Qt, QThread, QUrl, Signal, Slot
+from PySide6.QtCore import QByteArray, QEvent, QObject, QRect, QSize, Qt, QThread, QUrl, Signal, Slot
 from PySide6.QtGui import QDesktopServices, QIcon, QPainter, QPixmap
 from PySide6.QtSvg import QSvgRenderer
-from PySide6.QtWidgets import (QButtonGroup, QFrame, QGridLayout, QHBoxLayout, QLabel, QPushButton, QSizePolicy,
+from PySide6.QtWidgets import (QButtonGroup, QFrame, QGridLayout, QHBoxLayout, QLabel, QLayout, QPushButton, QSizePolicy,
                                QVBoxLayout, QWidget)
 
 ICONS = {
@@ -125,6 +125,102 @@ class ResponsiveGrid(QWidget):
         hint = super().minimumSizeHint()
         widest = max((w.minimumSizeHint().width() for w in self.items), default=0)
         return QSize(widest, hint.height())
+
+
+class Flow(QLayout):
+    """Widgets side by side, each as wide as it needs, going on to the next line where they don't fit."""
+
+    def __init__(self, parent=None, spacing: int = 6):
+        super().__init__(parent)
+        self._items = []
+        self.setSpacing(spacing)
+        self.setContentsMargins(0, 0, 0, 0)
+
+    def addItem(self, item):
+        self._items.append(item)
+
+    def count(self):
+        return len(self._items)
+
+    def itemAt(self, i):
+        return self._items[i] if 0 <= i < len(self._items) else None
+
+    def takeAt(self, i):
+        return self._items.pop(i) if 0 <= i < len(self._items) else None
+
+    def expandingDirections(self):
+        return Qt.Orientation(0)
+
+    def hasHeightForWidth(self):
+        return True
+
+    def heightForWidth(self, width):
+        return self._place(QRect(0, 0, width, 0), False)
+
+    def setGeometry(self, rect):
+        super().setGeometry(rect)
+        self._place(rect, True)
+
+    def sizeHint(self):
+        return self.minimumSize()
+
+    def minimumSize(self):
+        size = QSize(0, 0)
+        for it in self._items:
+            size = size.expandedTo(QSize(min(it.minimumSize().width(), 160), it.sizeHint().height()))
+        return size
+
+    @staticmethod
+    def _hint(item) -> QSize:
+        """Asked of the widget itself: a layout item says 0 for one that was only just added and isn't drawn yet."""
+        w = item.widget()
+        return w.sizeHint().expandedTo(w.minimumSize()) if w is not None else item.sizeHint()
+
+    def _place(self, rect, really: bool) -> int:
+        lines, line, x = [], [], 0
+        for it in self._items:
+            w = min(self._hint(it).width(), max(rect.width(), 1))
+            if line and x + w > rect.width():
+                lines.append(line)
+                line, x = [], 0
+            line.append((it, x, w))
+            x += w + self.spacing()
+        if line:
+            lines.append(line)
+        y = 0
+        for line in lines:
+            tall = max(self._hint(it).height() for it, _, _ in line)
+            if really:
+                for it, x, w in line:
+                    h = self._hint(it).height()
+                    it.setGeometry(QRect(rect.x() + x, rect.y() + y + (tall - h) // 2, w, h))
+            y += tall + self.spacing()
+        return max(y - self.spacing(), 0)
+
+
+class FlowBox(QWidget):
+    """A widget laid out by Flow, always as tall as its lines need: left to the page's layout it could be squeezed."""
+
+    def __init__(self):
+        super().__init__()
+        self.setObjectName("plain")
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.flow = Flow(self)
+
+    def fit(self) -> None:
+        h = self.flow.heightForWidth(max(self.width(), 1))
+        if self.minimumHeight() != h or self.maximumHeight() != h:
+            self.setFixedHeight(h)
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self.fit()
+
+    def event(self, e):
+        done = super().event(e)
+        if e.type() == QEvent.Type.LayoutRequest:       # something was added, removed or got another font
+            self.fit()
+        return done
 
 
 def button_row(*buttons) -> QWidget:
