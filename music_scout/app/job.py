@@ -194,17 +194,18 @@ def recheck_job(ctx: AppContext, *, log=lambda *_: None, today: dt.date | None =
         return {"error": redact(f"{type(e).__name__}: {str(e)[:120]}")}
 
 
-def genre_job(ctx: AppContext, wanted: dict[str, str], *, should_stop=lambda: False, today: dt.date | None = None,
-              make_services=None) -> dict:
-    """One batch of genre lookups for Insights (genres.py). wanted: insights.genre_wanted's names. Never raises. It doesn't take the run lock, so it never
-    holds up a run: it stops as soon as one starts. Returns genres.batch's counts, {"busy": True} or {"error": "..."}."""
+def genre_job(ctx: AppContext, wanted: dict[str, str], *, styles: bool = True, should_stop=lambda: False,
+              today: dt.date | None = None, make_services=None) -> dict:
+    """One batch of genre lookups for Insights (genres.py). wanted: insights.genre_wanted's names; styles: Discogs may
+    be asked. Never raises. It doesn't take the run lock, so it never holds up a run: it stops as soon as one starts. Returns genres.batch's counts, {"busy": True} or {"error": "..."}."""
     from .. import genres
     try:
         if run_going(ctx.paths):
             return {"busy": True}
         services = (make_services or build_services)(ctx.paths, ctx.vault, log=lambda *_: None)
         return genres.batch(ctx.paths.cache, wanted, services.dates, services.mb, today or dt.date.today(),
-                            should_stop=lambda: should_stop() or run_going(ctx.paths))
+                            should_stop=lambda: should_stop() or run_going(ctx.paths),
+                            extra=services.extra if styles else None)
     except Exception as e:  # noqa: BLE001 - a background check must never take the app down
         return {"error": redact(f"{type(e).__name__}: {str(e)[:120]}")}
 

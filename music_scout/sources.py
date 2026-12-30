@@ -14,6 +14,7 @@ Answers are cached for 14 days.
 from __future__ import annotations
 
 import re
+from collections import Counter
 from urllib.parse import quote
 
 from .http import CachedClient
@@ -119,3 +120,37 @@ class Discogs:
             "first_year": min(years) if years else None,
             "physical": any(PHYSICAL.search(r.get("format") or "") for r in main),
         }
+
+    def styles(self, discogs_id: str, name: str) -> list[tuple[str, int]]:
+        """[(style, how many of the artist's own releases have it)], most common first. Only a search says the styles
+        of many releases at once, and it goes by name: its answers count only for releases on this artist's page."""
+        page = self.http.get_json(f"https://api.discogs.com/artists/{discogs_id}/releases",
+                                  params={"per_page": 100, "sort": "year", "sort_order": "asc"})
+        own = [r for r in _rows(page, "releases") if (r.get("role") or "Main") == "Main"]
+        if not own:
+            return []
+        masters = {r["id"] for r in own if r.get("type") == "master" and r.get("id")}
+        single = {r["id"] for r in own if r.get("type") != "master" and r.get("id")} \
+            | {r["main_release"] for r in own if r.get("main_release")}
+        found = self.http.get_json("https://api.discogs.com/database/search",
+                                   params={"artist": name, "type": "release", "per_page": 100})
+        by: dict = {}           # one entry per record, however many times it was pressed
+        for r in _rows(found, "results"):
+            if r.get("master_id") in masters or r.get("id") in single:
+                by.setdefault(r.get("master_id") or r.get("id"), _names(r.get("style")))
+        if not any(by.values()):       # the search knows them by another name: ask about up to three records
+            for r in own[:3]:
+                kind = "masters" if r.get("type") == "master" else "releases"
+                if r.get("id"):
+                    one = self.http.get_json(f"https://api.discogs.com/{kind}/{r['id']}")
+                    by[r["id"]] = _names(one.get("styles")) if isinstance(one, dict) else []
+        return Counter(x for names in by.values() for x in dict.fromkeys(names)).most_common(8)
+
+
+def _rows(data, key: str) -> list[dict]:
+    rows = data.get(key) if isinstance(data, dict) else None
+    return [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []
+
+
+def _names(v) -> list[str]:
+    return [x for x in v if isinstance(x, str) and x.strip()] if isinstance(v, list) else []

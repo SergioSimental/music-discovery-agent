@@ -1,5 +1,5 @@
-"""Insights: what your past playlists say, and the one thing you can change here: which of your artists Music
-Scout starts from."""
+"""Insights: what your past playlists say, and the two things you can change here: which of your artists Music
+Scout starts from, and which genres you want more or less of."""
 from __future__ import annotations
 
 import datetime as dt
@@ -9,6 +9,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QBoxLayout, QHBoxLayout, QMessageBox, QSizePolicy, QVBoxLayout, QWidget
 
 from .. import appdata, genres, insights
+from ..util import norm
 from .chart import FansChart, GenreRow, Legend, SplitBar
 from .pages import Page
 from .qtbits import Elided, FitButton, FlowBox, ResponsiveGrid, button, card, clear_layout, frame, label
@@ -18,6 +19,8 @@ PARTS = (("hits", "hits"), ("some_interest", "some"), ("heard", "heard"), ("unhe
          ("removed", "removed"))
 LEGEND = [("hits", "Hits"), ("some_interest", "Some interest"), ("heard", "Heard, no reaction"),
           ("unheard", "Not heard yet"), ("removed", "Removed")]
+HINTS = {"More": "These artists move up when Music Scout picks.", "": "Picked as usual.",
+         "Less": "These artists move down. A very good match can still get in."}
 LED_SHOWN = 4           # artists that led to a genre
 NAMES_SHOWN = 12
 GENRES_SHOWN = 13       # rows before "Show more"
@@ -143,8 +146,8 @@ class InsightsPage(Page):
                 w.setVisible(name == tab)
 
     def _genre_panel(self, win) -> QWidget:
-        panel, lay = self._panel("Hits by genre", "The genres listed for each artist on MusicBrainz. An artist can be in more "
-                                 "than one. Click a genre to see its artists.")
+        panel, lay = self._panel("Hits by genre", "From MusicBrainz, or Discogs when it has none. Click a genre to see its artists and to "
+                                 "ask for more or less of it.")
         self.genre_msg = label("", "muted")
         lay.addWidget(self.genre_msg)
         self.genre_part = QWidget()
@@ -154,6 +157,13 @@ class InsightsPage(Page):
         inner.setSpacing(8)
         self.t_genres = TakeawayBox()
         inner.addWidget(self.t_genres)
+        self.asked_box, al = frame("inner", spacing=12, margins=(12, 6, 12, 6), vertical=False)
+        self.asked = label("")
+        al.addWidget(self.asked, 1)
+        reset = button("Reset", slot=self._reset_genres, tip="Pick every genre as usual again")
+        reset.setAccessibleName("Reset: pick every genre as usual again")
+        al.addWidget(reset)
+        inner.addWidget(self.asked_box)
         self.genre_legend = Legend(win, LEGEND)
         inner.addWidget(self.genre_legend)
         self.genre_rows = QVBoxLayout()
@@ -164,7 +174,17 @@ class InsightsPage(Page):
 
         box, detail = frame("inner", spacing=8, margins=(14, 12, 14, 12))
         self.genre_title = label("", "rowName")
-        detail.addWidget(self.genre_title)
+        ask = QBoxLayout(QBoxLayout.Direction.LeftToRight)
+        ask.setSpacing(12)
+        ask.addWidget(self.genre_title)
+        self.genre_want = Tabs(self, [("-", "Less"), ("", "Same"), ("+", "More")])
+        self.genre_want.setAccessibleName("How much of this genre")
+        self.genre_want.changed.connect(self._want)
+        ask.addWidget(self.genre_want)
+        self.genre_hint = label("", "small")
+        ask.addWidget(self.genre_hint, 1)
+        detail.addLayout(ask)
+        self.reflow(ask, 80)
         halves = QBoxLayout(QBoxLayout.Direction.LeftToRight)
         halves.setSpacing(28)
         self.genre_names = label("", rich=True)
@@ -299,10 +319,16 @@ class InsightsPage(Page):
             return
         self.t_genres.show_takeaway(x.genre_note)
         self.t_genres.setVisible(not x.genre_left)       # the line above already says it's still looking
+        self._wants = appdata.GenreChoices(self.ctx.paths.data).read()
+        more, less = self._wants
+        said = [f"{word}: {', '.join(d.values())}." for word, d in (("More", more), ("Less", less)) if d]
+        self.asked.setText(" ".join(said + ["Used from your next run."]))
+        self.asked_box.setVisible(bool(said))
         judged, early = [g for g in x.genres if g.judged], [g for g in x.genres if not g.judged]
         most, rows = max((g.n for g in judged), default=1), []
         for g in judged:
-            row = GenreRow(self.win, g.name, _parts(g), most, f"{g.hits} of {g.n} hits", _words(g))
+            row = GenreRow(self.win, g.name, _parts(g), most, f"{g.hits} of {g.n} hits", _words(g),
+                           self._mark(g.name))
             row.clicked.connect(lambda _=False, n=g.name: self._open_genre((n, False)))
             self.genre_rows.addWidget(row)
             self._genres[(g.name, False)] = (g, row)
@@ -335,12 +361,27 @@ class InsightsPage(Page):
         into.setVisible(bool(found))
         into.layout().addWidget(label(title, "rowName", wrap=False))
         for g in found:
-            b = button(f"{g.name} · {g.hits} of {g.n}".replace("&", "&&"), "genre",
+            mark = "" if broad else self._mark(g.name)
+            b = button((f"{g.name} · {g.hits} of {g.n}" + (f" · {mark}" if mark else "")).replace("&", "&&"), "genre",
                        lambda _=False, n=g.name: self._open_genre((n, broad)), tip=_words(g))
-            b.setAccessibleName(f"{g.name}. {_words(g)}")
+            b.setAccessibleName(f"{g.name}. {_words(g)}{f'. You asked for {mark.lower()}' if mark else ''}")
             b.setCheckable(True)
             into.layout().addWidget(b)
             self._genres[(g.name, broad)] = (g, b)
+
+    # ---- more or less of a genre
+    def _mark(self, genre: str) -> str:
+        more, less = self._wants
+        return "More" if norm(genre) in more else "Less" if norm(genre) in less else ""
+
+    def _want(self, value: str) -> None:
+        name, broad = self._genre
+        if not broad:
+            choices = appdata.GenreChoices(self.ctx.paths.data)
+            self.win.change_files("genres.txt", lambda: choices.set(name, value or None))
+
+    def _reset_genres(self) -> None:
+        self.win.change_files("genres.txt", appdata.GenreChoices(self.ctx.paths.data).reset)
 
     def _limit_rows(self) -> None:
         more = len(self._judged) - GENRES_SHOWN
@@ -361,6 +402,10 @@ class InsightsPage(Page):
             row.setChecked(n == key)
         g = self._genres[key][0]
         self.genre_title.setText(name)
+        mark = "" if key[1] else self._mark(name)
+        self.genre_want.setVisible(not key[1])
+        self.genre_want.set({"More": "+", "Less": "-"}.get(mark, ""))
+        self.genre_hint.setText("This label is too broad to ask for more or less of." if key[1] else HINTS[mark])
 
         def line(state: str, one: str, many: str) -> str:
             who = g.names.get(state, [])

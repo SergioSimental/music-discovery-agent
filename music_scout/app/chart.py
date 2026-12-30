@@ -381,9 +381,9 @@ class GenreRow(QAbstractButton):
     Where there's little room the bar goes under the words."""
     SIDE, BAR = 10, 16
 
-    def __init__(self, win, name: str, parts: list[tuple[str, int]], most: int, count: str, note: str):
+    def __init__(self, win, name: str, parts: list[tuple[str, int]], most: int, count: str, note: str, mark: str = ""):
         super().__init__()
-        self.win, self.name, self.count = win, name, count
+        self.win, self.name, self.count, self.mark = win, name, count, mark      # mark: "More" or "Less", if you asked
         self.parts, self.most = [(k, c) for k, c in parts if c], max(most, 1)
         self.rows = [self]                  # every row of the chart (set by the page), so the bars line up
         self.name_room, self.count_room = self.rooms()
@@ -392,8 +392,11 @@ class GenreRow(QAbstractButton):
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        self.setAccessibleName(f"{name}. {note}")
+        self.setAccessibleName(f"{name}. {note}" + (f". You asked for {mark.lower()}" if mark else ""))
         self.setToolTip(note)
+
+    def _mark_room(self) -> int:
+        return QFontMetrics(self.font()).horizontalAdvance(self.mark) + 22 if self.mark else 0
 
     def _bold(self) -> QFont:
         f = QFont(self.font())
@@ -402,7 +405,7 @@ class GenreRow(QAbstractButton):
 
     def rooms(self) -> tuple[int, int]:
         fm = QFontMetrics(self._bold())
-        return fm.horizontalAdvance(self.name) + 2, fm.horizontalAdvance(self.count) + 2
+        return fm.horizontalAdvance(self.name) + 2 + self._mark_room(), fm.horizontalAdvance(self.count) + 2
 
     def _measure(self) -> None:
         self.name_room, self.count_room = (max(r.rooms()[i] for r in self.rows) for i in (0, 1))
@@ -465,8 +468,15 @@ class GenreRow(QAbstractButton):
         q.setFont(self._bold() if self.isChecked() else self.font())
         q.setPen(QColor(p.text))
         q.drawText(name_box, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-                   fm.elidedText(self.name, Qt.TextElideMode.ElideRight, int(name_box.width())))
+                   fm.elidedText(self.name, Qt.TextElideMode.ElideRight, int(name_box.width()) - self._mark_room()))
         q.setFont(self.font())
+        if self.mark:
+            x = name_box.left() + min(fm.horizontalAdvance(self.name), name_box.width() - self._mark_room()) + 8
+            pill = QRectF(x, name_box.center().y() - h / 2 - 1, self._mark_room() - 8, h + 2)
+            q.setPen(QPen(QColor(p.accent if self.mark == "More" else p.muted), 1))
+            q.drawRoundedRect(pill, pill.height() / 2, pill.height() / 2)
+            q.setPen(QColor(p.text))
+            q.drawText(pill, Qt.AlignmentFlag.AlignCenter, self.mark)
         q.setPen(QColor(p.text))
         q.drawText(words, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, self.count)
         colours, x = part_colours(p), bar.left()

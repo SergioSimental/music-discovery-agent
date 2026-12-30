@@ -130,9 +130,10 @@ RESCUED_DETAIL = ("Back after a recheck: turned away before because its name cou
 def _because_text(p) -> str:
     """Today's "Because you like" cell. An artist the background re-check brought back has no seed artist of its
     own, so the cell says that instead of staying blank."""
+    asked = f"You asked for more {p.asked}" if p.asked else ""
     if p.because:
-        return p.because + (" (past hits)" if p.learned else "")
-    return RESCUED_SHORT if p.rescued else ""
+        return p.because + (" (past hits)" if p.learned else "") + (f"\n{asked}" if asked else "")
+    return asked or (RESCUED_SHORT if p.rescued else "")
 
 
 PICKS_FROM = "Where today's picks came from"
@@ -405,6 +406,7 @@ class TodayPage(Page):
         self.d_name.setText(p.name)
         self.d_because.setText(("Found through " + p.because if p.because else "")
                                + (" (past hits you liked)" if p.learned else "")
+                               + (f"\nYou asked for more {p.asked}." if p.asked else "")
                                + (("\n" if p.because else "") + RESCUED_DETAIL if p.rescued else ""))
         checks = [c.strip() for c in p.checks.split(";") if c.strip()]
         self.d_checks.setText("\n".join(checks) if checks else "No details in the report.")
@@ -1023,7 +1025,14 @@ class SettingsPage(Page):
         self.client_id.setAccessibleName("Spotify Client ID")
         self.client_id.setPlaceholderText("32 letters and numbers from developer.spotify.com")
         self.client_id.textChanged.connect(self._check)
-        sl.addWidget(self.client_id)
+        self.client_id.setEchoMode(QLineEdit.EchoMode.Password)
+        self.show_id = button("Show", slot=lambda: self._show_id())
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        row.addWidget(self.client_id, 1)
+        row.addWidget(self.show_id)
+        sl.addLayout(row)
+        sl.addWidget(label("Hidden so it isn't seen in a screenshot or over your shoulder.", "small"))
         sl.addWidget(label("Redirect address", "small"))
         self.redirect = QLineEdit()
         self.redirect.setAccessibleName("Redirect address")
@@ -1047,8 +1056,17 @@ class SettingsPage(Page):
         self.dc_state = label("", "ok", wrap=False)
         top.addWidget(self.dc_state)
         dl.addLayout(top)
-        dl.addWidget(label("A free personal token lets Music Scout count an artist's releases when checking for "
-                           "AI-made music. Get one at discogs.com › Settings › Developers.", "small"))
+        self.dc_label = label("Token", "small")
+        dl.addWidget(self.dc_label)
+        self.dc_token = QLineEdit("•" * 16)        # only a sign that there is one: the token itself isn't read here
+        self.dc_token.setReadOnly(True)
+        self.dc_token.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.dc_token.setAccessibleName("Discogs token, saved and hidden")
+        dl.addWidget(self.dc_token)
+        dl.addWidget(label("A free token gives artists more specific genres, such as house instead of “Electronic”, "
+                           "and helps spot AI-made music."))
+        dl.addWidget(label("Discogs doesn't know every artist, and its genres can be wrong.", "small"))
+        dl.addWidget(label("Get a token at discogs.com › Settings › Developers.", "small"))
         self.dc_remove = button("Remove token", "danger", self._remove_discogs)
         dl.addWidget(button_row(button("Add or replace token…", slot=self._set_discogs), self.dc_remove))
         left.addWidget(dc)
@@ -1333,6 +1351,7 @@ class SettingsPage(Page):
         ctx = self.ctx
         s = ctx.saved_settings
         self.client_id.setText(s.spotify_client_id)
+        self._show_id(False)
         self.redirect.setText(s.redirect_uri)
         self.lastfm.setText(s.lastfm_username)
         env = [n for n in ctx.env_overrides if n in ("spotify_client_id", "redirect_uri", "lastfm_username")]
@@ -1357,6 +1376,8 @@ class SettingsPage(Page):
         self.dc_state.style().unpolish(self.dc_state)
         self.dc_state.style().polish(self.dc_state)
         self.dc_remove.setEnabled(dc)
+        for w in (self.dc_label, self.dc_token):
+            w.setVisible(dc)
         r = ctx.prefs.run
         self.cut_mode.setCurrentIndex(1 if r.max_listeners == 0 else 0)
         self.cut_value.setValue(r.max_listeners or Deezer.default_max_audience)
@@ -1447,6 +1468,14 @@ class SettingsPage(Page):
         self.refresh()
         self.win.refresh_status()
 
+    def _show_id(self, on: bool | None = None) -> None:
+        """Show or hide the Client ID. on None: the other way around (the button)."""
+        hidden = self.client_id.echoMode() == QLineEdit.EchoMode.Password
+        on = hidden if on is None else on
+        self.client_id.setEchoMode(QLineEdit.EchoMode.Normal if on else QLineEdit.EchoMode.Password)
+        self.show_id.setText("Hide" if on else "Show")
+        self.show_id.setAccessibleName(("Hide" if on else "Show") + " the Client ID")
+
     def _set_discogs(self) -> None:
         token, ok = QInputDialog.getText(self, "Discogs token", "Paste your Discogs personal token:",
                                          QLineEdit.EchoMode.Password)
@@ -1459,6 +1488,8 @@ class SettingsPage(Page):
             return
         try:
             self.ctx.vault.set(DISCOGS_KEY, token)
+            if self.win.background is not None:
+                self.win.background.styles_after = None      # a new token: ask for genres straight away
         except Exception:  # noqa: BLE001 - the password store refused
             self.win.change_failed("the Discogs token")
         self.refresh()

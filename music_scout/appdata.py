@@ -6,9 +6,10 @@
     likes(paths, feedback, today)        liked, removed and blocked artists
     Opinions(paths.data)                 the "+ Artist" / "- Artist" lines in feedback.txt
     NeverList(paths.data)                known_artists.txt: artists never to recommend
+    GenreChoices(paths.data)             genres.txt: genres you want more or less of
     StopSimilar(paths.data)              stop_similar.txt: artists not to look for similar artists to
 
-The app only changes feedback.txt, known_artists.txt and stop_similar.txt, plain files you can edit by hand; the
+The app only changes feedback.txt, known_artists.txt, genres.txt and stop_similar.txt, plain files you can edit by hand; the
 learning log itself is only ever written by a run.
 """
 from __future__ import annotations
@@ -20,7 +21,10 @@ from pathlib import Path
 
 from . import safeio
 from .feedback import HIT, SPLIT_TURNS, FeedbackStore, parse_feedback_file
-from .runner import FEEDBACK_TEMPLATE, KNOWN_TEMPLATE, STOP_SIMILAR_FILE, STOP_SIMILAR_TEMPLATE
+from .runner import (FEEDBACK_TEMPLATE, GENRE_FILE, GENRE_TEMPLATE, KNOWN_TEMPLATE, STOP_SIMILAR_FILE,
+                     STOP_SIMILAR_TEMPLATE)
+from .report import ASKED
+from .safeio import stamp as _stamp
 from .util import norm
 
 REPORT_RE = re.compile(r"^scout-(\d{4}-\d{2}-\d{2})(-preview)?(?:-(\d+))?\.md$")
@@ -80,6 +84,7 @@ class PickRow:
     name: str
     url: str | None = None
     because: str = ""
+    asked: str = ""               # the genres you asked for more of that helped them in ("cumbia")
     learned: bool = False         # found through past hits rather than your own top artists
     rescued: bool = False         # turned away before; the improved human-made check passed it (recheck.py)
     audience: int | None = None
@@ -169,6 +174,8 @@ def parse_report(text: str) -> ReportSummary:
                 rest = line[len("- Because you like: "):]
                 pick.learned = rest.endswith(" (learned from past hits)")
                 pick.because = unmd(rest.removesuffix(" (learned from past hits)"))
+            elif line.startswith(ASKED):
+                pick.asked = unmd(line[len(ASKED):])
             elif line.startswith("- Back after a recheck"):
                 pick.rescued = True
             elif line.startswith("- Tags: "):
@@ -362,14 +369,16 @@ def why_liked(a: dict) -> str:
 class Opinions:
     """data/feedback.txt: '+ Artist' you like, '- Artist' you don't. Comments and other lines are kept."""
 
+    FILE, TEMPLATE = "feedback.txt", FEEDBACK_TEMPLATE
+
     def __init__(self, data_dir: Path):
-        self.path = Path(data_dir) / "feedback.txt"
+        self.path = Path(data_dir) / self.FILE
 
     def _lines(self) -> list[str]:
         try:
             return self.path.read_text(encoding="utf-8").splitlines()
         except FileNotFoundError:
-            return FEEDBACK_TEMPLATE.splitlines()
+            return self.TEMPLATE.splitlines()
 
     def read(self) -> tuple[dict[str, str], dict[str, str]]:
         return parse_feedback_file("\n".join(self._lines()))
@@ -386,6 +395,15 @@ class Opinions:
             lines.append(f"{opinion} {name}")
         self.path.parent.mkdir(parents=True, exist_ok=True)
         safeio.write_text(self.path, "\n".join(lines) + "\n")
+
+
+class GenreChoices(Opinions):
+    """data/genres.txt: '+ Cumbia' for more of a genre, '- Indie rock' for less."""
+
+    FILE, TEMPLATE = GENRE_FILE, GENRE_TEMPLATE
+
+    def reset(self) -> None:
+        self.path.unlink(missing_ok=True)
 
 
 class NeverList:
@@ -469,15 +487,6 @@ def clean_name(name: str) -> str:
     s = " ".join(s.split())
     s = s.lstrip("# ").strip()   # a leading # would make it a comment line ("+44" and "-M-" are fine)
     return s[:200]
-
-
-def _stamp(path: Path):
-    """What identifies a file's current contents cheaply: its size and modification time (None if missing)."""
-    try:
-        st = Path(path).stat()
-        return st.st_size, st.st_mtime_ns
-    except OSError:
-        return None
 
 
 _LOG_CACHE: dict = {}      # log path -> (stamp, (store, why)); the window reads, only a run writes

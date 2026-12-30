@@ -19,6 +19,7 @@ from .qtbits import Worker
 
 TICK_MS = 60_000
 NEXT_GENRES_MS = 500       # between batches of genre lookups: there may be 25 or more after an update
+STYLES_WAIT = dt.timedelta(hours=6)
 GENRES_WAIT = dt.timedelta(minutes=15)     # after a source failed
 FIRST_CHECK_MS = 20_000   # after start: give the window (or login) a moment first
 
@@ -34,6 +35,7 @@ class Background(QObject):
         self.recheck_worker: Worker | None = None
         self.genre_worker: Worker | None = None
         self.genres_after: dt.datetime | None = None     # a source failed: not before this
+        self.styles_after: dt.datetime | None = None     # the same for Discogs, which only adds to the others
         self.state = S.ScheduleState.load(self.ctx.paths.home)
         self.timer = QTimer(self)
         self.timer.setInterval(TICK_MS)
@@ -190,9 +192,13 @@ class Background(QObject):
             return False
         fb, _why = appdata.open_feedback(self.ctx.paths)
         wanted = insights.genre_wanted(fb) if fb else {}
-        if not genres.pending(genres.load(self.ctx.paths.cache), wanted, now.date()):
+        facts = genres.load(self.ctx.paths.cache)
+        if not genres.pending(facts, wanted, now.date(), discogs=True):
             return False
-        w = Worker(lambda should_stop, **kw: self._look_up(self.ctx, wanted, should_stop=should_stop))
+        styles = (self.styles_after is None or now >= self.styles_after) and self.ctx.discogs_connected()
+        if not genres.pending(facts, wanted, now.date(), discogs=styles):
+            return False
+        w = Worker(lambda should_stop, **kw: self._look_up(self.ctx, wanted, styles=styles, should_stop=should_stop))
         w.done.connect(self._genres_done)    # a bound method: handled on this (the window's) thread
         self.genre_worker = w
         w.start()
@@ -211,6 +217,8 @@ class Background(QObject):
         good = isinstance(out, dict) and "looked" in out
         if good and out["looked"]:
             self.win.genres_changed()
+        if good and out.get("no_styles"):
+            self.styles_after = self.clock() + STYLES_WAIT
         if not good or out["failed"]:
             if not (isinstance(out, dict) and out.get("busy")):
                 self.genres_after = self.clock() + GENRES_WAIT

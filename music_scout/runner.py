@@ -42,6 +42,13 @@ KNOWN_TEMPLATE = (
     "# Artists Music Scout should never recommend, one per line.\n"
     "# Use it for artists you already know but haven't saved on Spotify.\n"
 )
+GENRE_FILE = "genres.txt"
+GENRE_TEMPLATE = (
+    "# Genres you want more or less of among new artists, one per line. The Insights page changes these.\n"
+    "#   + Cumbia        one or two more artists each time\n"
+    "#   - Indie rock    these artists move down, but a very good match can still get in\n"
+    "# Delete a line to go back to normal.\n"
+)
 STOP_SIMILAR_FILE = "stop_similar.txt"
 STOP_SIMILAR_TEMPLATE = (
     "# Artists Music Scout shouldn't start from, one per line: it won't look for artists similar to them.\n"
@@ -245,6 +252,8 @@ def execute(paths: Paths, opts: RunOptions, spotify, services: Services, *, toda
         if line.strip() and not line.lstrip().startswith("#")
     )
     plus, minus = parse_feedback_file(read_text_file(DATA / "feedback.txt", FEEDBACK_TEMPLATE))
+    genre_file = DATA / GENRE_FILE            # only there once you've asked for more or less of a genre
+    more, less = parse_feedback_file(genre_file.read_text(encoding="utf-8") if genre_file.exists() else "")
     settings = Settings(
         n_seeds=opts.seeds,
         n_artists=opts.artists,
@@ -257,6 +266,9 @@ def execute(paths: Paths, opts: RunOptions, spotify, services: Services, *, toda
         lastfm_user=opts.lastfm_user if source.name == "Last.fm" else None,
         extra_known=extra_known,
         stop_similar=stop_similar,
+        more_genres=more,
+        less_genres=less,
+        genre_cache=cache,
         preview=opts.dry_run,
         manual_plus=plus,
         manual_minus=minus,

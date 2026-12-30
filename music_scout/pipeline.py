@@ -15,7 +15,9 @@ import math
 import time
 from collections import defaultdict
 from dataclasses import dataclass, field
+from pathlib import Path
 
+from . import genres
 from .auth import SignInError
 from .http import ServiceUnavailable
 from .spotify import SpotifyError, SpotifyQuotaExceeded, SpotifyRateLimited
@@ -38,6 +40,11 @@ OVERLAP_BONUS = 0.35      # per extra seed a candidate is related to
 HIT_NEAR_BONUS = 0.15     # per past hit a candidate is related to (that isn't already one of its seeds)
 MISS_NEAR_PENALTY = 0.10  # per past miss a candidate is related to
 MAX_LEARNED_BOOST = 1.30
+LESS_GENRE = 0.5          # artists in a genre you asked for less of count for this much
+MORE_PER_GENRE = 2        # places a genre you asked for more of gets, on top of the artists it gets anyway
+MORE_SHARE = 1 / 3        # all those genres together get at most this share of the playlist
+MORE_CHECKS = 4           # artists checked per such place before giving up on it
+GENRE_LOOKUPS = 60        # candidates whose genres are looked up per run (only when you've asked for something)
 MAX_HIT_SEEDS = 10
 MAX_PER_SEED = 3          # picks found mainly through any one seed
 MAX_OUTAGE_STREAK = 5     # stop after this many artists in a row couldn't be checked
@@ -67,6 +74,9 @@ class Settings:
     preview: bool = False               # dry run: don't save long-term changes
     extra_known: tuple[str, ...] = ()   # names from data/known_artists.txt
     stop_similar: tuple[str, ...] = ()  # names from data/stop_similar.txt: never a starting point
+    more_genres: dict = field(default_factory=dict)    # from data/genres.txt: {key: name}
+    less_genres: dict = field(default_factory=dict)
+    genre_cache: Path | None = None     # the folder with genres.json: what's known about artists' genres
     manual_plus: dict = field(default_factory=dict)    # from data/feedback.txt: {key: name}
     manual_minus: dict = field(default_factory=dict)
 
@@ -87,6 +97,9 @@ class Candidate:
     mb_someone_else: bool = False   # MusicBrainz's page links to another Spotify artist than the one with their songs
     rescued: bool = False      # turned away before, passes the improved check now (see recheck.py)
 
+    more: list[str] = field(default_factory=list)      # their genres you asked for more of
+    less: bool = False         # in a genre you asked for less of (and none you asked for more of)
+
     @property
     def adjust(self) -> float:
         raw = 1 + HIT_NEAR_BONUS * len(self.near_hits) - MISS_NEAR_PENALTY * len(self.near_misses)
@@ -95,7 +108,8 @@ class Candidate:
     @property
     def rank_score(self) -> float:
         # Artists near several of your favourites beat one-off matches; past hits and misses nudge it.
-        return self.score * (1 + OVERLAP_BONUS * (len(set(self.because)) - 1)) * self.adjust
+        return self.score * (1 + OVERLAP_BONUS * (len(set(self.because)) - 1)) * self.adjust \
+            * (LESS_GENRE if self.less else 1)
 
     @property
     def main_seed(self) -> str:
@@ -114,6 +128,7 @@ class Pick:
     link_note: str | None = None
     spotify_id: str | None = None
     spare: list[dict] = field(default_factory=list)   # more of their songs, for filling a short playlist
+    asked: list[str] = field(default_factory=list)    # in this playlist because you asked for more of these genres
     second_chance: str | None = None                  # why they're back ("picked Dec 9, no reaction yet...")
 
 
@@ -335,6 +350,43 @@ def mark_neighbours(cands: list[Candidate], source, hits: dict, misses: dict) ->
                 if attr == "near_hits" and name in c.because:
                     continue   # already counted once, as a seed
                 getattr(c, attr).append(name)
+
+
+def mark_genres(cands: list[Candidate], settings: Settings) -> dict:
+    """Note which candidates are in the genres you want more or less of, from what's known. Returns the facts."""
+    facts = genres.load(settings.genre_cache)
+    for c in cands:
+        mine = {norm(g): g for g in genres.of(facts[c.key])[0]} if c.key in facts else {}
+        more, less = [g for k, g in mine.items() if k in settings.more_genres], mine.keys() & settings.less_genres.keys()
+        c.more, c.less = ([], False) if more and less else (more, bool(less))        # both: they cancel out
+    return facts
+
+
+def look_up_genres(cands: list[Candidate], settings: Settings, dates, mb, extra, today, log, progress, stop) -> None:
+    """Find the genres of the likeliest candidates (cands: best first), then mark them all. Half of the lookups go to
+    those found through an artist of a genre you asked about, wherever they rank."""
+    facts = mark_genres(cands, settings)
+    asked = settings.more_genres.keys() | settings.less_genres.keys()
+    inside = {k for k, f in facts.items() if asked & {norm(g) for g in genres.of(f)[0]}}
+    new = [c for c in cands if c.key not in facts]
+    near = [c for c in new if any(norm(b) in inside for b in c.because)][:GENRE_LOOKUPS // 2]
+    wanted = dict(list({c.key: c.name for c in [*near, *new]}.items())[:GENRE_LOOKUPS])
+    if not wanted:
+        return
+    log(f"Looking up the genres of {len(wanted)} candidates, because you asked for more or less of some...")
+    done = 0
+    while done < len(wanted) and not stop():
+        progress("candidates", done, len(wanted))
+        out = genres.batch(settings.genre_cache, wanted, dates, mb, today, should_stop=stop, extra=extra)
+        done += out["looked"]
+        if out["failed"]:
+            log("  (a source stopped answering: carrying on with the genres already known)")
+            break
+        if out.get("no_styles"):
+            extra = None
+        if not out["looked"] or not out["left"]:
+            break
+    mark_genres(cands, settings)
 
 
 class ExtraSourceGuard:
@@ -697,6 +749,15 @@ def run(spotify, source, mb, settings: Settings, history: dict[str, str], today:
     if hits or misses:
         mark_neighbours(cands, source, start_hits, misses)
     cands.sort(key=lambda c: c.rank_score, reverse=True)
+    by_genre = bool(settings.genre_cache and (settings.more_genres or settings.less_genres))
+    if by_genre:
+        for sign, wanted in (("more", settings.more_genres), ("less", settings.less_genres)):
+            if wanted:
+                log(f"  you asked for {sign} {', '.join(genres.inline(g) for g in wanted.values())}")
+        look_up_genres(cands, settings, dates, mb, extra, today, log, progress, stop)
+        if stopped():
+            return result
+        cands.sort(key=lambda c: c.rank_score, reverse=True)
     # Artists the improved check let through on a re-check go first: they were found near your taste before.
     if first:
         excluded = known | recent | blocked | set(hits) | same_as
@@ -903,9 +964,37 @@ def run(spotify, source, mb, settings: Settings, history: dict[str, str], today:
         state["unexpected"] = 0
         return outcome
 
+    # Genres you asked for more of: a place or two each for artists who rank too low to get one by themselves. The
+    # balance and the per-seed cap hold for them too.
+    helped: set[str] = set()
+    places = max(1, int(total * MORE_SHARE)) if by_genre else 0
+    lower = [c for c in cands[total:] if c.more]
+    for turn in range(MORE_PER_GENRE):           # a first place for each genre before anyone's second
+        for key, genre in settings.more_genres.items():
+            if places <= 0:
+                break
+            tries = 0
+            for c in lower:
+                if tries >= MORE_CHECKS:
+                    break
+                if (c.key in helped or key not in {norm(g) for g in c.more} or per_seed[c.main_seed] >= MAX_PER_SEED
+                        or not c.own_taste and state["learned"] >= learned_slots):
+                    continue
+                helped.add(c.key)
+                tries += 1
+                picked = guarded_pick(c)
+                if picked is None:
+                    return result
+                if picked:
+                    result.picks[-1].asked = [genres.inline(g) for g in c.more]
+                    places -= 1
+                    break
+
     # Pass 1: respect the balance and the per-seed cap; set aside what doesn't fit yet.
     waiting = []
     for c in cands:
+        if c.key in helped:
+            continue
         if len(result.picks) >= total or state["checks"] >= max_checks:
             break
         if not c.own_taste and state["learned"] >= learned_slots:
@@ -947,6 +1036,8 @@ def run(spotify, source, mb, settings: Settings, history: dict[str, str], today:
             wide = gather_candidates(source, more_own, known | recent | blocked | set(hits) | same_as | checked, log)
             if hits or misses:
                 mark_neighbours(wide, source, start_hits, misses)
+            if by_genre:
+                mark_genres(wide, settings)
             wide.sort(key=lambda c: c.rank_score, reverse=True)
             log(f"  {len(wide)} more new-to-you candidates")
             before, checks_before = len(result.picks), state["checks"]
@@ -1007,6 +1098,8 @@ def run(spotify, source, mb, settings: Settings, history: dict[str, str], today:
                                      log, own_seeds | {s for s, _ in all_seeds})
             if hits or misses:
                 mark_neighbours(wide, source, start_hits, misses)
+            if by_genre:
+                mark_genres(wide, settings)
             wide.sort(key=lambda c: c.rank_score, reverse=True)
             log(f"  {len(wide)} more new-to-you candidates")
             budget = state["checks"] + total * WIDEN_CHECKS

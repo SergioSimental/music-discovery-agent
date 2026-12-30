@@ -11,6 +11,9 @@ from .pipeline import Result, balance_note
 _CONTROL = {c: " " for c in [*range(32), 0x7F, 0x85, 0x2028, 0x2029]}
 
 
+ASKED = "- You asked for more "
+
+
 def md(text) -> str:
     """Make outside text (artist and track names from Deezer, MusicBrainz, Spotify...) safe in a Markdown report:
     one line only, so it can't start a fake heading, and no [ ] < > that could form a link or HTML."""
@@ -89,6 +92,8 @@ def write_report(result: Result, path: Path, today: dt.date, playlist_url: str |
             lines.append(f"- Second chance: {md(p.second_chance)}")
         if c.because:
             lines.append(f"- Because you like: {because}" + ("" if c.own_taste else " (learned from past hits)"))
+        if getattr(p, "asked", None):
+            lines.append(ASKED + mds(p.asked))
         if getattr(c, "rescued", False):
             lines.append("- Back after a recheck: turned away before because its name couldn't be matched; "
                          "the improved check found it")

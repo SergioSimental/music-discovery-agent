@@ -356,10 +356,10 @@ def test_genres_are_looked_up_in_the_background_and_the_page_follows(win, app):
     s = Sources({f"Found {i}": [(106, 1)] for i in range(1, 44)})
     calls = []
 
-    def look_up(ctx, wanted, should_stop):
+    def look_up(ctx, wanted, should_stop, **kw):
         from music_scout.app.job import genre_job
         calls.append(len(wanted))
-        return genre_job(ctx, wanted, should_stop=should_stop, make_services=lambda *a, **k: SimpleNamespace(dates=s, mb=s))
+        return genre_job(ctx, wanted, should_stop=should_stop, make_services=lambda *a, **k: SimpleNamespace(dates=s, mb=s, extra=None))
     bg._look_up = look_up
     bg.tick()                                                            # one tick is enough: the batches follow by themselves
     from music_scout.appdata import _stamp
@@ -377,7 +377,7 @@ def test_a_run_never_waits_for_genre_lookups(win, app, monkeypatch):
     (win.ctx.paths.cache / genres.FILE).unlink()
     seen = {}
 
-    def slow(ctx, wanted, should_stop):
+    def slow(ctx, wanted, should_stop, **kw):
         import time
         end = time.monotonic() + 5
         while not should_stop() and time.monotonic() < end:
