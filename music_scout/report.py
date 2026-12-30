@@ -59,18 +59,18 @@ def write_report(result: Result, path: Path, today: dt.date, playlist_url: str |
         stats = feedback.playlist_stats(today)
         if stats:
             lines += ["## How your recent Scout playlists did", "",
-                      "| Playlist | Age | Artists | Hits | Some interest | Removed | Heard, no reaction | Not heard yet |",
+                      "| Playlist | Age | Artists | Hits | Some interest | Removed or not for me | Heard, no reaction | Not heard yet |",
                       "|---|---|---|---|---|---|---|---|"]
             for s in stats:
                 age = "today" if s["age"] == 0 else f"{s['age']} day{'s' if s['age'] != 1 else ''}"
                 removed = (f"{s['removed']} ({s['removed_tracks']} track{'s' if s['removed_tracks'] != 1 else ''})"
-                           if s["removed"] else "0")
+                           if s["removed_tracks"] else str(s["removed"]))
                 lines.append(f"| {s['created']} | {age} | {s['artists']} | {len(s['hits'])} | {s['some_interest']} "
                              f"| {removed} | {s['heard']} | {s['unheard']} |")
             lines += ["",
                       "Hits: liked, saved, followed or kept playing. Some interest: a reaction, not yet a hit. "
-                      "Removed: you removed a song, and like none of theirs. Heard, no reaction: you played a "
-                      "song and nothing since. Not heard yet: no play recorded.", ""]
+                      "Removed or not for me: you removed a song and like none of theirs, or marked them Not for me. "
+                      "Heard, no reaction: you played a song and nothing since. Not heard yet: no play recorded.", ""]
             hits = feedback.hits(today)
             if hits:
                 lines.append("Hits so far (affinity): " + ", ".join(

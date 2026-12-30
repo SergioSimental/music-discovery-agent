@@ -334,7 +334,8 @@ def likes(paths, feedback: FeedbackStore | None, today: dt.date) -> Likes:
         for key, a in feedback.data["artists"].items():
             if (key in out and key not in plus) or ("manual_minus" in a["signals"] and key in minus):
                 n = len(a["removed"])
-                detail = f"{n} song{'s' if n != 1 else ''} removed" if n else "marked not for me"
+                said = [f"{n} song{'s' if n != 1 else ''} removed"] if n else []
+                detail = " · ".join(said + (["marked Not for me"] if key in minus else []))
                 not_for_me.append(ArtistRow(key, a["name"], detail, max(a.get("recommended") or [""])))
     not_for_me = [r for r in not_for_me if r.key in minus or r.key not in never_keys]    # you know them: listed there
     for r in not_for_me:
@@ -344,7 +345,7 @@ def likes(paths, feedback: FeedbackStore | None, today: dt.date) -> Likes:
     known = {r.key for r in not_for_me}
     for key, name in minus.items():   # marked since the last run: not in the log yet
         if key not in known:
-            not_for_me.append(ArtistRow(key, name, "marked not for me (from the next run)"))
+            not_for_me.append(ArtistRow(key, name, "marked Not for me (from the next run)"))
     liked = [r for r in liked if r.key not in minus]
     not_for_me.sort(key=lambda r: (r.when, r.name.lower()), reverse=True)
     return Likes(liked, not_for_me, plus, minus, never, split)

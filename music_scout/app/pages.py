@@ -535,7 +535,7 @@ class PlaylistsPage(Page):
     def __init__(self, win):
         super().__init__(win, "Past playlists",
                          "How each playlist did. A hit is an artist you liked, saved, followed or kept playing; "
-                         "removed means you took a song out and like none of theirs.")
+                         "removed or not for me means you took a song out and like none of theirs, or marked them.")
         self.which = Tabs(self, [("new", "New artists"), ("back", "Returning artists")])
         self.which.changed.connect(self._switch)
         self.body.addWidget(self.which)
@@ -574,7 +574,7 @@ class PlaylistsPage(Page):
         row = QBoxLayout(QBoxLayout.Direction.LeftToRight)
         row.setSpacing(16)
         self.table = QTableWidget(0, 6)
-        self.table.setHorizontalHeaderLabels(["Playlist", "Artists", "Hits", "Removed", "Heard,\nno reaction",
+        self.table.setHorizontalHeaderLabels(["Playlist", "Artists", "Hits", "Removed or\nnot for me", "Heard,\nno reaction",
                                               "Not heard\nyet"])
         self.table.horizontalHeaderItem(4).setToolTip("You played a song from the playlist, and nothing since")
         self.table.horizontalHeaderItem(5).setToolTip("No play recorded. Spotify may not report a song you skip quickly.")
@@ -644,7 +644,7 @@ class PlaylistsPage(Page):
         recent = [r for r in self._rows[:6] if r.created < today]
         best = max(recent, key=lambda r: (len(r.hits), r.created), default=None)
         self.c3v.setText(f"{_date(best.created)} · {len(best.hits)} hits" if best else "–")
-        self.c3s.setText(f"{best.removed} removed" if best else "")
+        self.c3s.setText(f"{best.removed} removed or not for me" if best else "")
         self.table.setRowCount(len(self._rows))
         for i, r in enumerate(self._rows):
             vals = [f"Scout · {_date(r.created)}" + (" (new today)" if r.created == today else ""), str(r.artists),
@@ -672,7 +672,7 @@ class PlaylistsPage(Page):
         self.chart.select(rows[0].row())
         r = self._sel = self._rows[rows[0].row()]
         self.s_title.setText(f"Scout · {_date(r.created)}")
-        self.s_nums.setText(f"{len(r.hits)} hits · {r.some_interest} some interest · {r.removed} removed · "
+        self.s_nums.setText(f"{len(r.hits)} hits · {r.some_interest} some interest · {r.removed} removed or not for me · "
                             f"{r.heard} heard, no reaction · {r.unheard} not heard yet"
                             + (f"\n{r.removed_liked} song{'s' if r.removed_liked != 1 else ''} removed from artists you like"
                                if r.removed_liked else ""))

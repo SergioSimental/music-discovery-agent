@@ -412,8 +412,12 @@ def test_likes_reflect_the_log_and_your_marks(tmp_path):
     appdata.Opinions(paths.data).set("New Dislike", "-")
     got = appdata.likes(paths, fb, dt.date(2026, 12, 13))
     assert [r.name for r in got.liked] == ["Friko"] and "liked a track" in got.liked[0].detail
-    assert {r.name for r in got.not_for_me} == {"Barro", "New Dislike"}
+    assert {r.name: r.detail for r in got.not_for_me} == {"Barro": "2 songs removed · no reason given",
+                                                          "New Dislike": "marked Not for me (from the next run)"}
     assert [(r.name, r.detail) for r in got.split] == [("Pinback", "1 song removed")]
+    appdata.Opinions(paths.data).set("Barro", "-")
+    detail = {r.name: r.detail for r in appdata.likes(paths, fb, dt.date(2026, 12, 13)).not_for_me}
+    assert detail["Barro"] == "2 songs removed · marked Not for me"
     appdata.Opinions(paths.data).set("Barro", "+")           # Allow again
     assert {r.name for r in appdata.likes(paths, fb, dt.date(2026, 12, 13)).not_for_me} == {"New Dislike"}
     appdata.Opinions(paths.data).set("Friko", "-")           # Not for me on a liked artist

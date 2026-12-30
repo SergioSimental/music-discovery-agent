@@ -291,7 +291,7 @@ def test_the_chart_opens_a_genre_when_you_click_it(win, app):
     row, chart, early = page._genres[(INDIE, False)][1], page.on_chart.detail, page.early.detail
     row.click()
     assert chart.title.text() == INDIE and row.isChecked() and not page._genres[(ELECTRONIC, False)][1].isChecked()
-    assert "<b>14 removed:</b>" in chart.names.text() and " and 2 more" in chart.names.text()
+    assert "<b>14 removed or not for me:</b>" in chart.names.text() and " and 2 more" in chart.names.text()
     card = page._genres[(JAZZ, False)][1]
     assert not card.isVisible()                                          # on the tab next to it
     page.which.buttons["early"].click()

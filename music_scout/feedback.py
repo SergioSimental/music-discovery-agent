@@ -817,7 +817,8 @@ class FeedbackStore:
     def playlist_stats(self, today: dt.date, last: int = 4) -> list[dict]:
         """Each artist in a playlist lands in exactly one group, so the groups add up to the artist count.
         heard: you played a song from the playlist, and nothing since. unheard: no play recorded (Spotify doesn't
-        report a song you skip quickly). removed: you removed a song, and like none of theirs."""
+        report a song you skip quickly). removed: you removed a song and like none of theirs, or marked them
+        "Not for me"."""
         out, hits = [], self.hits(today)
         for p in [p for p in self.data["playlists"] if not p.get("gone")][-last:]:
             age = (today - _d(p["created"])).days
@@ -831,7 +832,7 @@ class FeedbackStore:
                 liked = self.liked(k)
                 if liked:
                     row["removed_liked"] += len(removed_here)
-                if removed_here and not liked:
+                if (removed_here and not liked) or "manual_minus" in a.get("signals", {}):
                     row["removed"] += 1
                     row["removed_tracks"] += len(removed_here)
                 elif k in hits:

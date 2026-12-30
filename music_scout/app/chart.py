@@ -16,7 +16,7 @@ MAX_BARS = 15        # playlists shown at once; Older and Newer move through the
 PLOT = 170           # px: the height of the tallest bar
 GAP = 2              # px between the parts of a bar
 PARTS = (("hits", "Hits"), ("some_interest", "Some interest"), ("heard", "Heard, no reaction"),
-         ("unheard", "Not heard yet"), ("removed", "Removed"))     # bottom of the bar first
+         ("unheard", "Not heard yet"), ("removed", "Removed or not for me"))     # bottom of the bar first
 
 
 def counts(row) -> dict[str, int]:

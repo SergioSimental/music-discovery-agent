@@ -669,6 +669,12 @@ def test_playlist_stats_add_up(tmp_path):
     assert old["hits"] == ["Whirr"] and old["removed"] == 1 and old["removed_tracks"] == 1 and old["unheard"] == 1
     assert old["hits"].__len__() + old["some_interest"] + old["removed"] + old["heard"] + old["unheard"] == old["artists"]
     assert new["age"] == 0 and new["unheard"] == 1
+    fb.observe_manual({}, {"x1": "X1", "whirr": "Whirr"}, TODAY)         # marked "Not for me", nothing removed
+    old, new = fb.playlist_stats(TODAY)
+    assert (new["removed"], new["removed_tracks"], new["unheard"]) == (1, 0, 0)
+    assert old["hits"] == [] and old["removed"] == 2
+    text = write_report(Result(), tmp_path / "r.md", TODAY, None, fb).read_text(encoding="utf-8")
+    assert "| 1 | 0 | 0 | 1 | 0 | 0 |" in text and "| 2 (1 track) |" in text and "0 tracks" not in text
 
 
 # ================================================================= the agent loop
@@ -1042,7 +1048,7 @@ def test_learning_loop_end_to_end(tmp_path):
     fb.data["artists"]["hatchie"]["signals"]["manual_minus"] = day.isoformat()       # "Not for me"
     assert fb.misses(day) == {"hatchie": "Hatchie"} and fb.misses(day, known={"hatchie"}) == {}
     text = write_report(week2, tmp_path / "r.md", day, None, fb).read_text(encoding="utf-8")
-    assert "| Playlist | Age | Artists | Hits | Some interest | Removed | Heard, no reaction | Not heard yet |" in text
+    assert "| Playlist | Age | Artists | Hits | Some interest | Removed or not for me | Heard, no reaction | Not heard yet |" in text
     assert "past Scout discoveries you liked: Whirr" in text
 
 

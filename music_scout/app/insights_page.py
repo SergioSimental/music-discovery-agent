@@ -18,7 +18,7 @@ from .returning import Tabs
 PARTS = (("hits", "hits"), ("some_interest", "some"), ("heard", "heard"), ("unheard", "unheard"),
          ("removed", "removed"))
 LEGEND = [("hits", "Hits"), ("some_interest", "Some interest"), ("heard", "Heard, no reaction"),
-          ("unheard", "Not heard yet"), ("removed", "Removed")]
+          ("unheard", "Not heard yet"), ("removed", "Removed or not for me")]
 HINTS = {"More": "These artists move up when Music Scout picks.", "": "Picked as usual.",
          "Less": "These artists move down. A very good match can still get in."}
 LED_SHOWN = 4           # artists that led to a genre
@@ -36,7 +36,7 @@ def _parts(t: insights.Tally) -> list[tuple[str, int]]:
 def _words(t: insights.Tally) -> str:
     said = [f"{t.hits} hit{'s' if t.hits != 1 else ''}"]
     said += [f"{n} {word}" for n, word in ((t.some, "some interest"), (t.heard, "heard with no reaction"),
-                                           (t.unheard, "not heard yet"), (t.removed, "removed")) if n]
+                                           (t.unheard, "not heard yet"), (t.removed, "removed or not for me")) if n]
     return f"{t.n} artist{'s' if t.n != 1 else ''}: " + ", ".join(said)
 
 
@@ -146,7 +146,8 @@ class GenreDetails(QWidget):
             more = f" and {len(who) - NAMES_SHOWN} more" if len(who) > NAMES_SHOWN else ""
             return f"<p style='margin: 0 0 6px 0'><b>{len(who)} {one if len(who) == 1 else many}:</b> {said}{more}</p>"
         self.names.setText("".join(line(*s) for s in (
-            ("hits", "hit", "hits"), ("some", "some interest", "some interest"), ("removed", "removed", "removed")))
+            ("hits", "hit", "hits"), ("some", "some interest", "some interest"),
+            ("removed", "removed or not for me", "removed or not for me")))
             or "No reactions yet.")
         clear_layout(self.led)
         shown, wide = g.led[:LED_SHOWN], self.fontMetrics().averageCharWidth() * 20
@@ -244,7 +245,7 @@ class InsightsPage(Page):
         self.worst.setSpacing(8)
         fl.addLayout(self.worst)
         fl.addWidget(label(f"Only artists with at least {insights.JUDGE_AFTER} reactions are listed. A reaction is a hit, "
-                           "some interest, or an artist you removed and marked “Not for me”.", "small"))
+                           "some interest, or an artist you marked “Not for me”.", "small"))
         self.open_note = label("", "small")
         fl.addWidget(self.open_note)
         col.addWidget(first)
@@ -303,7 +304,7 @@ class InsightsPage(Page):
         a.inner.addWidget(self.genre_unknown)
 
         b = self.early = GenreTab(self, EARLY, f"A genre joins the chart after {insights.JUDGE_AFTER} reactions. A "
-                                  "reaction is a hit, some interest, or a removal you marked “Not for me”.")
+                                  "reaction is a hit, some interest, or an artist you marked “Not for me”.")
         self.early_cards = QVBoxLayout()
         self.early_cards.setSpacing(6)
         b.inner.addLayout(self.early_cards)

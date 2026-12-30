@@ -187,7 +187,7 @@ def split_names(because: str, commas: set[str]) -> list[str]:
 # ---- the numbers --------------------------------------------------------------------------------------------
 
 def _state(fb, key: str, a: dict, hits, not_for_me: dict) -> str:
-    """What became of an artist, in the same groups as Past playlists. "nope" is a removal you explained."""
+    """What became of an artist, in the same groups as Past playlists. "nope": marked "Not for me"."""
     if key in not_for_me:
         return "nope"
     if key in hits:
