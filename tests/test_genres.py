@@ -286,23 +286,28 @@ def test_the_chart_opens_a_genre_when_you_click_it(win, app):
     page = win.pages["insights"]
     page.which.buttons["genres"].click()
     assert list(page._genres) == [(ELECTRONIC, False), (INDIE, False), (JAZZ, False), ("Electronic", True)]
-    assert page.genre_title.text() == ELECTRONIC and not page.genre_msg.isVisible() and not page.genre_all.isVisible()
+    assert page.on_chart.detail.title.text() == ELECTRONIC and not page.on_chart.msg.isVisible() and not page.genre_all.isVisible()
     assert page.genre_unknown.text().endswith("Nothing was found for 1 artist.")
-    row = page._genres[(INDIE, False)][1]
+    row, chart, early = page._genres[(INDIE, False)][1], page.on_chart.detail, page.early.detail
     row.click()
-    assert page.genre_title.text() == INDIE and row.isChecked() and not page._genres[(ELECTRONIC, False)][1].isChecked()
-    assert "<b>14 removed:</b>" in page.genre_names.text() and " and 2 more" in page.genre_names.text()
-    early = page._genres[(JAZZ, False)][1]
-    assert early.text() == "Cool jazz · 3 of 3" and early.isVisible()
+    assert chart.title.text() == INDIE and row.isChecked() and not page._genres[(ELECTRONIC, False)][1].isChecked()
+    assert "<b>14 removed:</b>" in chart.names.text() and " and 2 more" in chart.names.text()
+    card = page._genres[(JAZZ, False)][1]
+    assert not card.isVisible()                                          # on the tab next to it
+    page.which.buttons["early"].click()
+    assert card.count == "3 of 8 reactions" and card.isVisible() and not row.isVisible() and early.title.text() == JAZZ
     page._genres[("Electronic", True)][1].click()
-    assert page.genre_title.text() == "Electronic" and page.genre_names.text() == "No reactions yet."
-    early.click()
+    assert early.title.text() == "Electronic" and early.names.text() == "No reactions yet." and not card.isChecked()
     page.refresh()
-    assert page.genre_title.text() == JAZZ                               # still open after a refresh
+    assert (chart.title.text(), early.title.text()) == (INDIE, "Electronic")       # both still open after a refresh
     from music_scout.app.theme import PRESETS, Appearance
     for size, look in (((760, 600), Appearance(colours=PRESETS["Light"], size=150)), ((1280, 900), Appearance())):
         win.preview_appearance(look, now=True)
         win.resize(*size)
+        page.refresh()
+        pump(app, seconds=0)
+        assert page.widget().minimumSizeHint().width() <= page.viewport().width()
+        page.which.buttons["genres"].click()
         page.refresh()
         pump(app, seconds=0)
         assert page.widget().minimumSizeHint().width() <= page.viewport().width()
@@ -334,15 +339,56 @@ def test_a_long_list_shows_the_first_rows_and_small_ones_wrap(win, app):
     page._judged.pop()
     page._limit_rows()                                                   # only 2 over: all shown, no button
     assert seen() == GENRES_SHOWN + 2 and not page.genre_all.isVisible()
-    from PySide6.QtWidgets import QLabel, QPushButton
+    from music_scout.app.chart import GenreCard
+    page.which.buttons["early"].click()
     for width in (1280, 760):
         win.resize(width, 900)
-        pump(app, seconds=0)
-        w = page.genre_early
-        chips = w.findChildren(QPushButton)
-        assert len(chips) == EARLY_SHOWN and len({c.y() for c in chips}) > 1       # on several lines
-        assert all(c.geometry().right() <= w.width() and c.geometry().bottom() <= w.height() for c in chips)
-        assert w.findChildren(QLabel)[-1].text() == "and 6 smaller genres"
+        w = page.early.panel
+        cards = w.findChildren(GenreCard)
+        pump(app, lambda: all(c.height() == c.sizeHint().height() for c in cards))      # laid out again
+        assert len(cards) == EARLY_SHOWN and len({c.y() for c in cards}) > 1       # on several lines
+        assert all(c.width() >= c.minimumSizeHint().width() and c.height() == c.sizeHint().height() for c in cards)
+        assert all(c.parentWidget().rect().contains(c.geometry()) and not c.grab().isNull() for c in cards)
+        assert page.early_cards.itemAt(page.early_cards.count() - 1).widget().text() == "6 more genres have no reactions yet."
+
+
+def test_a_genre_too_early_to_judge_says_what_it_waits_for(win, app):
+    past = win.past
+    past.of("Near", "Seed A", 6, "hits").of("Near", "Seed A", 1, "nope").of("Near", "Seed A", 9, "heard")
+    past.of("Many", "Seed A", 1, "hits").of("Many", "Seed A", 30, "unheard").of("Many", "Seed A", 2, "removed").look()
+    past.fb.save()
+    win.go("insights")
+    page = win.pages["insights"]
+    page.which.buttons["early"].click()
+    pump(app, seconds=0)
+    need, card = page.early.detail.need, lambda n: page._genres[(n, False)][1]
+    assert [k[0] for k in page._genres if not k[1]][2:] == ["Near", JAZZ, "Many"]      # closest to the chart first
+    assert "Needs 1 more reaction to join" in need.text() and "6 hits; 1 not for me." in need.text()
+    assert page.on_chart.detail.need.isHidden()                          # says nothing about one on the chart
+    pump(app, seconds=0.3)                                               # everything is laid out
+    where = card("Many").mapTo(page.widget(), card("Many").rect().topLeft())
+    card("Many").click()
+    assert need.text() == ("<b>Needs 7 more reactions to join the chart.</b> Counts so far: 1 hit. Doesn't count: "
+                           "30 not heard yet; 2 removed, no reason given. Say why you removed them in Likes and "
+                           "dislikes, and they may count too.")
+    pump(app, seconds=0.2)
+    assert card("Many").mapTo(page.widget(), card("Many").rect().topLeft()) == where   # nothing moves under the mouse
+
+
+def test_with_nothing_on_the_chart_or_nothing_early_the_tab_says_so(win, app):
+    past, page = win.past, win.pages["insights"]
+    for k in list(past.facts):
+        past.facts[k] = facts(words=[("folk", 1)])
+    past.look()
+    win.go("insights")
+    page.refresh()
+    assert page.early.msg.text() == "Every genre is on the chart." and page.early.part.isHidden()
+    for i, k in enumerate(past.facts):
+        past.facts[k] = facts(words=[(f"genre {i // 5}", 1)])
+    past.look()
+    page.refresh()
+    assert page.on_chart.msg.text().startswith("No genre has 8 reactions yet") and page.on_chart.part.isHidden()
+    assert not page.early.part.isHidden() and page.early.msg.isHidden()
 
 
 def test_genres_are_looked_up_in_the_background_and_the_page_follows(win, app):
@@ -352,7 +398,7 @@ def test_genres_are_looked_up_in_the_background_and_the_page_follows(win, app):
     (win.ctx.paths.cache / genres.FILE).unlink()
     win.go("insights")
     page.which.buttons["genres"].click()
-    assert page.genre_msg.text().startswith("Looking up genres: 0 of 43 artists") and not page.genre_part.isVisible()
+    assert page.on_chart.msg.text().startswith("Looking up genres: 0 of 43 artists") and not page.on_chart.part.isVisible()
     s = Sources({f"Found {i}": [(106, 1)] for i in range(1, 44)})
     calls = []
 
@@ -365,7 +411,7 @@ def test_genres_are_looked_up_in_the_background_and_the_page_follows(win, app):
     from music_scout.appdata import _stamp
     pump(app, lambda: bg.genre_worker is None and len(calls) >= 5, 15)
     assert calls == [43] * 5 and len(json.loads((win.ctx.paths.cache / genres.FILE).read_text("utf-8"))) == 43
-    assert not page.genre_msg.isVisible() and page.genre_part.isVisible() and _stamp(win.ctx.paths.cache / genres.FILE)
+    assert not page.on_chart.msg.isVisible() and _stamp(win.ctx.paths.cache / genres.FILE)
     assert not bg.start_genres()                                         # nothing left
 
 

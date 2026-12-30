@@ -213,24 +213,27 @@ def test_less_same_more_in_the_window(win, app):  # noqa: F811
     page.which.buttons["genres"].click()
     pump(app, seconds=0)
     choices = appdata.GenreChoices(win.ctx.paths.data)
-    want, row = page.genre_want.buttons, lambda n: page._genres[(n, False)][1]
-    assert want[""].isChecked() and not page.asked_box.isVisible() and page.genre_hint.text() == "Picked as usual."
+    chart, early, row = page.on_chart, page.early, lambda n: page._genres[(n, False)][1]
+    want = chart.detail.want.buttons
+    assert want[""].isChecked() and not chart.asked_box.isVisible() and chart.detail.hint.text() == "Picked as usual."
     want["+"].click()
     assert choices.read()[0] == {norm(ELECTRONIC): ELECTRONIC} and row(ELECTRONIC).mark == "More"
-    assert "move up" in page.genre_hint.text() and page.genre_title.text() == ELECTRONIC
+    assert "move up" in chart.detail.hint.text() and chart.detail.title.text() == ELECTRONIC
     row(INDIE).click()
     assert want[""].isChecked()                                          # each genre has its own
     want["-"].click()
-    row(JAZZ).click()
-    want["+"].click()
-    assert row(JAZZ).text().endswith("· More") and row(INDIE).mark == "Less"
-    assert page.asked.text() == f"More: {ELECTRONIC}, {JAZZ}. Less: {INDIE}. Used from your next run."
     pump(app, seconds=0)
-    assert page.asked_box.isVisible() and row(INDIE).name_room >= row(INDIE).rooms()[0]
+    assert row(INDIE).mark == "Less" and row(INDIE).name_room >= row(INDIE).rooms()[0]
+    page.which.buttons["early"].click()
+    early.detail.want.buttons["+"].click()
+    assert row(JAZZ).mark == "More" and want["-"].isChecked()            # the other tab keeps its own
+    pump(app, seconds=0)
+    assert early.asked_box.isVisible() and early.asked.text() == chart.asked.text() == \
+        f"More: {ELECTRONIC}, {JAZZ}. Less: {INDIE}. Used from your next run."
     page._genres[("Electronic", True)][1].click()
-    assert not page.genre_want.isVisible() and "too broad" in page.genre_hint.text()
-    page._reset_genres()
-    assert choices.read() == ({}, {}) and not page.asked_box.isVisible() and row(INDIE).mark == ""
+    assert not early.detail.want.isVisible() and "too broad" in early.detail.hint.text()
+    page.reset_genres()
+    assert choices.read() == ({}, {}) and not early.asked_box.isVisible() and row(INDIE).mark == ""
 
 
 def test_the_client_id_and_token_are_hidden(win, app, monkeypatch):  # noqa: F811

@@ -908,10 +908,11 @@ def test_insights_shows_the_numbers_and_the_takeaway(insights_page):
 
 def test_insights_shows_one_topic_at_a_time(insights_page, window, qapp):
     page = insights_page
-    shown = lambda: [n for n, w in (("artists", page.t_starts), ("genres", page.genre_msg.parentWidget()),    # noqa: E731
+    shown = lambda: [n for n, w in (("artists", page.t_starts), ("genres", page.on_chart.panel),    # noqa: E731
+                                    ("early", page.early.panel),
                                     ("balance", page.t_balance), ("fans", page.fans)) if w.isVisible()]
     assert shown() == ["artists"] and page.cards.isVisible()
-    for tab, want in (("genres", ["genres"]), ("playlists", ["balance", "fans"])):
+    for tab, want in (("genres", ["genres"]), ("early", ["early"]), ("playlists", ["balance", "fans"])):
         page.which.buttons[tab].click()
         _pump(qapp)
         assert shown() == want and page.cards.isVisible()

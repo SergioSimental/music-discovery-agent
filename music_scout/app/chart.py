@@ -488,6 +488,71 @@ class GenreRow(QAbstractButton):
         q.end()
 
 
+class GenreCard(QAbstractButton):
+    """A genre that isn't on the chart yet: its name, and how many of the reactions it needs it has."""
+    SIDE, BAR = 10, 6
+
+    def __init__(self, win, name: str, done: int, need: int, note: str, mark: str = ""):
+        super().__init__()
+        self.win, self.name, self.done, self.need, self.mark = win, name, done, need, mark
+        self.count = f"{done} of {need} reactions"
+        self._keyboard = False
+        self.setCheckable(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setAccessibleName(f"{name}. {self.count}. {note}" + (f". You asked for {mark.lower()}" if mark else ""))
+        self.setToolTip(f"{name}\n{note}")
+
+    def sizeHint(self) -> QSize:
+        fm = self.fontMetrics()
+        return QSize(fm.averageCharWidth() * 28, 2 * fm.height() + 18)
+
+    def minimumSizeHint(self) -> QSize:
+        fm = self.fontMetrics()
+        return QSize(fm.horizontalAdvance(self.count) + 2 * self.SIDE + 50, 2 * fm.height() + 18)
+
+    def changeEvent(self, e):
+        super().changeEvent(e)
+        if e.type() in (QEvent.Type.FontChange, QEvent.Type.StyleChange):
+            self.updateGeometry()
+            self.update()
+
+    def focusInEvent(self, e):
+        self._keyboard = e.reason() in (Qt.FocusReason.TabFocusReason, Qt.FocusReason.BacktabFocusReason,
+                                        Qt.FocusReason.ShortcutFocusReason)
+        super().focusInEvent(e)
+
+    def paintEvent(self, _):
+        p, q, fm = self.win.palette, QPainter(self), self.fontMetrics()
+        q.setRenderHint(QPainter.RenderHint.Antialiasing)
+        box, on = QRectF(self.rect()).adjusted(1, 1, -1, -1), self.isChecked()
+        back = QPainterPath()
+        back.addRoundedRect(box, 6, 6)
+        if on or self.underMouse():
+            q.fillPath(back, QColor(mix(p.surface, p.accent if on else p.text, .22 if on else .06)))
+        keyboard = self.hasFocus() and self._keyboard
+        q.setPen(QPen(QColor(focus_colour(p) if keyboard else p.accent if on else p.edge or p.border), 2 if keyboard else 1))
+        q.drawPath(back)
+        h, left, right = fm.height(), float(self.SIDE), float(self.width() - self.SIDE)
+        q.setPen(QColor(p.text))
+        room = fm.horizontalAdvance(self.mark) + 10 if self.mark else 0
+        q.drawText(QRectF(left, 7, right - left - room, h), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                   fm.elidedText(self.name, Qt.TextElideMode.ElideRight, int(right - left - room)))
+        if self.mark:
+            q.drawText(QRectF(right - room, 7, room, h), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, self.mark)
+        line = QRectF(left, 7 + h + 4, right - left, h)
+        q.setPen(QColor(p.text2))
+        q.drawText(line, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, self.count)
+        bar = QRectF(left, line.center().y() - self.BAR / 2, right - left - fm.horizontalAdvance(self.count) - 10, self.BAR)
+        for share, colour in ((1, mix(p.surface, p.text, .22)), (self.done / self.need, p.liked)):
+            if share:
+                part = QPainterPath()
+                part.addRoundedRect(QRectF(bar.left(), bar.top(), bar.width() * share, bar.height()), 3, 3)
+                q.fillPath(part, QColor(colour))
+        q.end()
+
+
 class FansChart(QWidget):
     """How well known the artists were: a bar for each range of fans, hits at the bottom, and the cutoff."""
     PLOT = 150

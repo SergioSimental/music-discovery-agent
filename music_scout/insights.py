@@ -319,7 +319,10 @@ def _genres(out: Insights, paths, fb, state: dict, artists: dict, via: dict, nam
                 led.add(state[k])
     for g in [*found[0].values(), *found[1].values()]:
         g.led = sorted(starts[id(g)].values(), key=lambda s: (-s.n, -s.hits, s.name.lower()))
-    out.genres = sorted(found[0].values(), key=lambda g: (not g.judged, -g.share if g.judged else 0, -g.n, -g.hits, g.name))
+    judged = [g for g in found[0].values() if g.judged]
+    early = [g for g in found[0].values() if not g.judged]               # the ones closest to the chart first
+    out.genres = sorted(judged, key=lambda g: (-g.share, -g.n, -g.hits, g.name)) \
+        + sorted(early, key=lambda g: (-g.reactions, -g.n, g.name))
     out.broad = sorted(found[1].values(), key=lambda g: (-g.n, g.name))
 
 
