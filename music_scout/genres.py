@@ -164,7 +164,7 @@ def pending(facts: dict, wanted: dict[str, str], today: dt.date, discogs: bool =
 def styles_of(name: str, deezer, mb, extra) -> list[list]:
     """What Discogs says about the releases on the artist's page there, which MusicBrainz or Wikidata links to: a name
     alone isn't enough. [] when there's no page."""
-    found = mb.artist(name, deezer_id=deezer.artist_id(name), titles=deezer.release_titles(name, ALBUMS))
+    found = mb.artist(name, deezer_id=deezer.artist_id(name), titles=deezer.release_titles(name, ALBUMS), genres=True)
     page = (found or {}).get("discogs")
     if found and not page and found.get("wikidata") and extra.wikidata:
         page = (extra.wikidata.artist(found["wikidata"]) or {}).get("discogs")
@@ -184,7 +184,8 @@ def look_up(name: str, deezer, mb, before: dict | None, today: dt.date, stop=lam
     if stop():
         return None
     try:
-        found = None if failed else mb.artist(name, deezer_id=deezer.artist_id(name), titles=deezer.release_titles(name, ALBUMS))
+        found = None if failed else mb.artist(name, deezer_id=deezer.artist_id(name),
+                                              titles=deezer.release_titles(name, ALBUMS), genres=True)
         if stop():
             return None
         if found:

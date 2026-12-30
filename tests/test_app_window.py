@@ -68,7 +68,7 @@ def _pump(qapp, seconds=0.0):
 
 
 def test_every_page_opens(window, qapp):
-    for key in ["today", "playlists", "insights", "reports", "likes", "appearance", "settings"]:
+    for key in ["today", "playlists", "insights", "maps", "reports", "likes", "appearance", "settings"]:
         window.go(key)
         _pump(qapp)
         assert window.stack.currentWidget() is window.pages[key]
@@ -230,7 +230,7 @@ def test_pages_fit_a_small_window_at_large_text(window, qapp):            # U1
     from music_scout.app.theme import Appearance, PRESETS
     window.preview_appearance(Appearance(colours=PRESETS["Light"], size=150, side="icons"), now=True)
     window.resize(900, 600)
-    for key in ["today", "playlists", "insights", "reports", "likes", "appearance", "settings"]:
+    for key in ["today", "playlists", "insights", "maps", "reports", "likes", "appearance", "settings"]:
         window.go(key)
         _pump(qapp)
         page = window.pages[key]
@@ -638,7 +638,7 @@ def test_keyboard_shortcuts(window, qapp, monkeypatch):                  # A6
     sc["stop"].activated.emit()
     window.worker = None
     assert calls[-1] == "stop"
-    for i, key in enumerate(["today", "playlists", "insights", "reports", "likes", "appearance", "settings"], 1):
+    for i, key in enumerate(["today", "playlists", "insights", "maps", "reports", "likes", "appearance", "settings"], 1):
         assert sc[key].key() == QKeySequence(f"Ctrl+{i}")
         sc[key].activated.emit()
         assert window.stack.currentWidget() is window.pages[key]

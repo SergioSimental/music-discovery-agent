@@ -12,29 +12,31 @@ import datetime as dt
 from PySide6.QtCore import QObject, QTimer
 
 from . import schedule as S
-from .. import appdata, genres, insights
+from .. import appdata, genres, insights, maps
 from ..vetting import VERSION as CHECK_VERSION
-from .job import SIGN_IN_NEEDED, genre_job, play_check_job, recheck_job, setup_problem
+from .job import SIGN_IN_NEEDED, genre_job, play_check_job, recheck_job, setup_problem, try_list_job
 from .qtbits import Worker
 
 TICK_MS = 60_000
 NEXT_GENRES_MS = 500       # between batches of genre lookups: there may be 25 or more after an update
 STYLES_WAIT = dt.timedelta(hours=6)
-GENRES_WAIT = dt.timedelta(minutes=15)     # after a source failed
+GENRES_WAIT = (1, 5, 15)   # minutes to wait after a source failed: the first time in a row, the second, and from then on
 FIRST_CHECK_MS = 20_000   # after start: give the window (or login) a moment first
 
 
 class Background(QObject):
     def __init__(self, win, clock=dt.datetime.now, play_check=play_check_job, recheck=recheck_job,
-                 look_up=genre_job):
+                 look_up=genre_job, find_similar=try_list_job):
         super().__init__(win)
         self.win, self.ctx, self.clock = win, win.ctx, clock
         self._play_check = play_check
         self._recheck = recheck
         self._look_up = look_up
+        self._find_similar = find_similar
         self.recheck_worker: Worker | None = None
         self.genre_worker: Worker | None = None
         self.genres_after: dt.datetime | None = None     # a source failed: not before this
+        self.genres_failed = 0                           # times in a row
         self.styles_after: dt.datetime | None = None     # the same for Discogs, which only adds to the others
         self.state = S.ScheduleState.load(self.ctx.paths.home)
         self.timer = QTimer(self)
@@ -181,9 +183,10 @@ class Background(QObject):
             self.save()
             self.win.refresh_schedule()
 
-    # ---- looking up genres for Insights, a batch at a time (genres.py) ------------------------------------------
+    # ---- looking up genres for Insights and Maps, a batch at a time (genres.py) ---------------------------------
     def start_genres(self) -> bool:
-        """Look up the next few artists. False: nothing to do (now)."""
+        """Look up the next few artists: yours first, then the similar ones Maps suggests genres from (maps.py).
+        False: nothing to do (now)."""
         if self.genre_worker is not None:
             return True
         now = self.clock()
@@ -191,14 +194,25 @@ class Background(QObject):
                 or (self.genres_after is not None and now < self.genres_after)):
             return False
         fb, _why = appdata.open_feedback(self.ctx.paths)
-        wanted = insights.genre_wanted(fb) if fb else {}
+        if not fb:
+            return False
         facts = genres.load(self.ctx.paths.cache)
-        if not genres.pending(facts, wanted, now.date(), discogs=True):
+        mine, others = insights.genre_wanted(fb), maps.wanted(self.ctx.paths, fb)
+        again = maps.due(self.ctx.paths, fb, now.date())
+        styles = None
+        for wanted in (mine, None if again else others):
+            if wanted is None:
+                break
+            if not genres.pending(facts, wanted, now.date(), discogs=True):
+                continue
+            if styles is None:
+                styles = (self.styles_after is None or now >= self.styles_after) and self.ctx.discogs_connected()
+            if genres.pending(facts, wanted, now.date(), discogs=styles):
+                break
+        else:
             return False
-        styles = (self.styles_after is None or now >= self.styles_after) and self.ctx.discogs_connected()
-        if not genres.pending(facts, wanted, now.date(), discogs=styles):
-            return False
-        w = Worker(lambda should_stop, **kw: self._look_up(self.ctx, wanted, styles=styles, should_stop=should_stop))
+        w = Worker(lambda should_stop, **kw: self._find_similar(self.ctx, should_stop=should_stop) if wanted is None
+                   else self._look_up(self.ctx, wanted, styles=styles, should_stop=should_stop))
         w.done.connect(self._genres_done)    # a bound method: handled on this (the window's) thread
         self.genre_worker = w
         w.start()
@@ -215,15 +229,21 @@ class Background(QObject):
         if w is not None:
             w.thread.wait(5000)
         good = isinstance(out, dict) and "looked" in out
-        if good and out["looked"]:
-            self.win.genres_changed()
         if good and out.get("no_styles"):
             self.styles_after = self.clock() + STYLES_WAIT
         if not good or out["failed"]:
             if not (isinstance(out, dict) and out.get("busy")):
-                self.genres_after = self.clock() + GENRES_WAIT
-        elif out["left"] and out["looked"] and not stopped:
+                # Often it's only this one artist, who now goes last: so soon again, but not for ever.
+                if good and out["looked"] > 1:
+                    self.genres_failed = 0
+                wait = GENRES_WAIT[min(self.genres_failed, len(GENRES_WAIT) - 1)]
+                self.genres_failed += 1
+                self.genres_after = self.clock() + dt.timedelta(minutes=wait)
+        elif out["looked"] and not stopped:       # more of these, or the next kind
+            self.genres_failed = 0
             QTimer.singleShot(NEXT_GENRES_MS, self, self.start_genres)
+        if good and (out["looked"] or out["failed"]):
+            self.win.genres_changed()
 
     # ---- the daily play check -------------------------------------------------------------------------------
     def start_play_check(self) -> None:

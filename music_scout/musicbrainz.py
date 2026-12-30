@@ -122,13 +122,17 @@ class MusicBrainz:
     def __init__(self, http: CachedClient):
         self.http = http
         self.namesakes: set[str] = set()   # names whose only MusicBrainz page belongs to someone else (this run)
+        self._with_genres = False          # ask for an artist's genres along with their page
+        self._pages: dict[str, dict] = {}  # the pages read that way
 
     def _lookup(self, mbid: str) -> dict | None:
         url = f"{BASE}artist/{mbid}"
-        data = self.http.get_json(url, params={"inc": "url-rels+release-groups+aliases", "fmt": "json"},
-                                  valid=artist_fully_readable)
+        inc = "url-rels+release-groups+aliases" + ("+genres" if self._with_genres else "")
+        data = self.http.get_json(url, params={"inc": inc, "fmt": "json"}, valid=artist_fully_readable)
         if data is not None and not whole_answer_ok(data):
             raise ServiceUnavailable(url, "unreadable answer")
+        if data and self._with_genres:
+            self._pages[mbid] = data
         return data
 
     def by_id(self, mbid: str, found_by: str = "its MusicBrainz id") -> dict | None:
@@ -187,7 +191,15 @@ class MusicBrainz:
         enough = count_titles(listed, name) >= ENOUGH_ON_PAGE and count_titles(on_deezer, name) >= ENOUGH_TITLES
         return False if enough else None
 
-    def artist(self, name: str, mbid: str | None = None, deezer_id=None, titles=None) -> dict | None:
+    def artist(self, name: str, mbid: str | None = None, deezer_id=None, titles=None, genres: bool = False) -> dict | None:
+        """See _artist. genres: you'll ask for their genres next, so they come in the same request."""
+        self._with_genres = genres
+        try:
+            return self._artist(name, mbid, deezer_id, titles)
+        finally:
+            self._with_genres = False
+
+    def _artist(self, name: str, mbid: str | None, deezer_id, titles) -> dict | None:
         """Return a summary of the artist, or None if MusicBrainz has no confident match. Tried in order:
           1. an id from Last.fm (when its name, or another spelling of it, matches)
           2. a search for the exact name (the usual case: two requests, as always). The page must fit the artist's
@@ -259,7 +271,9 @@ class MusicBrainz:
 
     def genres(self, mbid: str) -> dict:
         """{"genres": what people voted for on the artist's page, "releases": how many releases have each genre}"""
-        a = self.http.get_json(f"{BASE}artist/{mbid}", params={"inc": "genres+release-groups", "fmt": "json"})
+        a = self._pages.pop(mbid, None)
+        if a is None:
+            a = self.http.get_json(f"{BASE}artist/{mbid}", params={"inc": "genres+release-groups", "fmt": "json"})
         a = a if isinstance(a, dict) else {}
         groups = a.get("release-groups") if isinstance(a.get("release-groups"), list) else []
         on = Counter(g for rg in groups if isinstance(rg, dict) for g, _ in _voted(rg.get("genres")))

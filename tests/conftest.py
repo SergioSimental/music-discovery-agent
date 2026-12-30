@@ -51,5 +51,5 @@ def _no_genre_lookups(monkeypatch):
     except ImportError:
         return
     monkeypatch.setattr(background.Background.__init__, "__defaults__", tuple(
-        (lambda *a, **kw: {"looked": 0, "left": 0, "failed": False}) if d is background.genre_job else d
+        (lambda *a, **kw: {"looked": 0, "left": 0, "failed": False}) if d in (background.genre_job, background.try_list_job) else d
         for d in background.Background.__init__.__defaults__))

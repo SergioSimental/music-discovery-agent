@@ -15,6 +15,7 @@ from .. import testmode
 from ..runner import RunOutcome
 from .appearance_page import AppearancePage
 from .insights_page import InsightsPage
+from .maps_page import MapsPage
 from .job import AppContext, run_job, setup_problem, sign_in_job
 from .pages import LikesPage, PlaylistsPage, ReportsPage, RunPage, SettingsPage, TodayPage
 from .background import Background
@@ -114,8 +115,8 @@ def keys(seq: str) -> str:
     return QKeySequence(seq).toString(QKeySequence.SequenceFormat.NativeText)
 
 
-NAV = [("today", "Today"), ("playlists", "Past playlists"), ("insights", "Insights"), ("reports", "Reports"),
-       ("likes", "Likes and dislikes"), ("appearance", "Appearance"), ("settings", "Settings")]
+NAV = [("today", "Today"), ("playlists", "Past playlists"), ("insights", "Insights"), ("maps", "Maps"),
+       ("reports", "Reports"), ("likes", "Likes and dislikes"), ("appearance", "Appearance"), ("settings", "Settings")]
 
 
 KEYBOARD_REASONS = (Qt.FocusReason.TabFocusReason, Qt.FocusReason.BacktabFocusReason,
@@ -217,7 +218,8 @@ class MainWindow(QMainWindow):
 
         self.stack = QStackedWidget()
         self.pages = {"today": TodayPage(self), "running": RunPage(self), "playlists": PlaylistsPage(self),
-                      "insights": InsightsPage(self), "reports": ReportsPage(self), "likes": LikesPage(self), "appearance": AppearancePage(self),
+                      "insights": InsightsPage(self), "maps": MapsPage(self),
+                      "reports": ReportsPage(self), "likes": LikesPage(self), "appearance": AppearancePage(self),
                       "settings": SettingsPage(self)}
         for p in self.pages.values():
             self.stack.addWidget(p)
@@ -397,10 +399,11 @@ class MainWindow(QMainWindow):
             current.refresh()
 
     def genres_changed(self) -> None:
-        """More artists' genres are known: show it if Insights is open (it's worked out again when you go there)."""
-        page = self.pages["insights"]
-        if page.isVisible():
-            page.refresh()
+        """More artists' genres are known: show it if Insights or Maps is open (both are worked out again when you go
+        there)."""
+        for page in (self.pages["insights"], self.pages["maps"]):
+            if page.isVisible():
+                page.refresh()
 
     def change_files(self, what: str, fn) -> bool:
         """Run a change to one of your files, then refresh. If the file can't be written (on Windows,

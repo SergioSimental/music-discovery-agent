@@ -210,6 +210,22 @@ def genre_job(ctx: AppContext, wanted: dict[str, str], *, styles: bool = True, s
         return {"error": redact(f"{type(e).__name__}: {str(e)[:120]}")}
 
 
+def try_list_job(ctx: AppContext, *, should_stop=lambda: False, today: dt.date | None = None, make_services=None) -> dict:
+    """Find the similar artists that Maps suggests genres from (maps.py). The same rules and answers as genre_job."""
+    from .. import appdata, maps
+    try:
+        if run_going(ctx.paths):
+            return {"busy": True}
+        fb, _why = appdata.open_feedback(ctx.paths)
+        if fb is None:
+            return {"looked": 0, "left": 0, "failed": False}
+        services = (make_services or build_services)(ctx.paths, ctx.vault, log=lambda *_: None)
+        return maps.find(ctx.paths, fb, services.dates, today or dt.date.today(),
+                         should_stop=lambda: should_stop() or run_going(ctx.paths))
+    except Exception as e:  # noqa: BLE001 - a background check must never take the app down
+        return {"error": redact(f"{type(e).__name__}: {str(e)[:120]}")}
+
+
 def sign_in_job(ctx: AppContext, *, log, should_stop=None, force: bool = True, make_spotify=None) -> str | None:
     """Sign in (again) from Settings. Returns None when signed in, else what went wrong."""
     problem = setup_problem(ctx.settings)

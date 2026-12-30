@@ -79,6 +79,19 @@ def test_musicbrainz_genres_from_the_artist_and_their_releases():
         assert MusicBrainz(Answers(**{"artist/m1": odd})).genres("m1") == {"genres": [], "releases": []}
 
 
+def test_an_artists_page_and_genres_come_in_one_request():
+    page = {"id": "m1", "name": "X", "release-groups": [{"title": "Alpha", "genres": [{"name": "jungle", "count": 1}]}],
+            "relations": [], "aliases": [], "genres": [{"name": "house", "count": 2}]}
+    web = Answers(**{"/artist/": {"artists": [{"id": "m1", "name": "X", "score": 100}]}, "artist/m1": page})
+    mb = MusicBrainz(web)
+    want = {"genres": [["house", 2]], "releases": [["jungle", 1]]}
+    assert mb.artist("X", genres=True)["id"] == "m1" and mb.genres("m1") == want
+    assert len(web.asked) == 2 and web.asked[1][1]["inc"].endswith("+genres")        # the search, and the page
+    web.asked.clear()
+    assert mb.artist("X")["id"] == "m1" and mb.genres("m1") == want                  # a run's check asks as it always did
+    assert [p.get("inc") for _, p in web.asked] == [None, "url-rels+release-groups+aliases", "genres+release-groups"]
+
+
 class Sources:
     """Both services at once. down: names that make one fail."""
 
@@ -412,7 +425,7 @@ def test_genres_are_looked_up_in_the_background_and_the_page_follows(win, app):
     pump(app, lambda: bg.genre_worker is None and len(calls) >= 5, 15)
     assert calls == [43] * 5 and len(json.loads((win.ctx.paths.cache / genres.FILE).read_text("utf-8"))) == 43
     assert not page.on_chart.msg.isVisible() and _stamp(win.ctx.paths.cache / genres.FILE)
-    assert not bg.start_genres()                                         # nothing left
+    assert genres.pending(genres.load(win.ctx.paths.cache), insights.genre_wanted(win.past.fb), DAY) == []       # nothing left
 
 
 def test_a_run_never_waits_for_genre_lookups(win, app, monkeypatch):

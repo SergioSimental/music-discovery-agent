@@ -13,6 +13,8 @@ ICONS = {
     "today": '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
     "playlists": '<path d="M4 6h16M4 12h16M4 18h10"/>',
     "insights": '<path d="M5 20v-8M12 20V4M19 20v-11"/>',
+    "maps": '<circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="11" r="2.5"/><circle cx="8" cy="18.5" r="2.5"/>'
+            '<path d="M8.3 7l7.4 3M15.8 12.4l-5.6 4.5"/>',
     "reports": '<path d="M6 3h9l4 4v14H6z"/><path d="M14 3v5h5"/>',
     "likes": '<path d="M7 11v9H4v-9zM7 11l4-8a2 2 0 0 1 2 2v4h6l-2 11H7"/>',
     "appearance": '<path d="M12 3a9 9 0 1 0 0 18c1.1 0 1.6-.9 1.2-1.8-.5-1-.1-2.2 1.2-2.2H17a4 4 0 0 0 4-4c0-5.5-4-10-9-10z"/>'
