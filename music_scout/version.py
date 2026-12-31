@@ -3,7 +3,7 @@
 Change VERSION for a release; the build (packaging/build.ps1) reads it from here, so the app, the installer and
 the GitHub release always agree. Tag the release v<VERSION> (v1.0.0).
 """
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 
 # Windows groups the app's windows, taskbar button and notifications under this name. The installer gives the
 # Start menu shortcut the same one, which is how notifications say "Music Scout" with its icon.

@@ -20,7 +20,7 @@ from music_scout.version import APP_USER_MODEL_ID, REPO, RELEASES_PAGE, VERSION
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGING = ROOT / "packaging"
 NOW = dt.datetime(2026, 12, 18, 14, 30)
-NEXT = "1.1.0"
+NEXT = "99.0.0"     # a made-up later version, so these tests hold for every release
 
 
 # ---- version numbers -------------------------------------------------------------------------------------
@@ -34,7 +34,7 @@ def test_version_numbers_compare_as_numbers():
 
 
 def test_only_this_repositorys_release_pages_are_opened():
-    good = f"{RELEASES_PAGE}/tag/v1.1.0"
+    good = f"{RELEASES_PAGE}/tag/v99.0.0"
     assert U.safe_url(good) == good
     for bad in ("https://evil.example/releases", "http://github.com/" + REPO + "/releases/tag/v1",
                 RELEASES_PAGE + "/tag/v1 x", "javascript:alert(1)", None, RELEASES_PAGE + "evil/tag/v1"):
@@ -61,7 +61,7 @@ def answer(status=200, data=None, raise_=None):
     return get
 
 
-def release(tag="v1.1.0", **kw):
+def release(tag="v99.0.0", **kw):
     return {"tag_name": tag, "html_url": f"{RELEASES_PAGE}/tag/{tag}", "body": "- Better", "draft": False,
             "prerelease": False, **kw}
 
@@ -69,7 +69,7 @@ def release(tag="v1.1.0", **kw):
 def test_fetch_reads_the_latest_release():
     get = answer(data=release())
     rel = U.fetch_latest(get)
-    assert rel == U.Release("1.1.0", f"{RELEASES_PAGE}/tag/v1.1.0", "• Better")
+    assert rel == U.Release("99.0.0", f"{RELEASES_PAGE}/tag/v99.0.0", "• Better")
     url, headers, timeout = get.calls[0]
     assert url == f"https://api.github.com/repos/{REPO}/releases/latest" and timeout == 10
     assert set(headers) == {"Accept", "User-Agent"}   # nothing about you: no account, no history, no ids
@@ -89,7 +89,7 @@ def test_fetch_ignores_drafts_pre_releases_and_odd_tags_and_says_when_it_fails()
 def test_checks_once_a_day_and_retries_a_failure_after_a_few_hours():
     st = U.UpdateState()
     assert U.due(st, NOW)
-    assert U.record(st, U.Release(NEXT, RELEASES_PAGE + "/tag/v1.1.0", ""), NOW) == "newer"
+    assert U.record(st, U.Release(NEXT, RELEASES_PAGE + "/tag/v99.0.0", ""), NOW) == "newer"
     assert not U.due(st, NOW + dt.timedelta(hours=23)) and U.due(st, NOW + dt.timedelta(hours=24))
     assert U.record(st, U.CheckFailed("x"), NOW + dt.timedelta(hours=24)) == "failed"
     assert st.latest == NEXT                                   # a failure forgets nothing
@@ -101,9 +101,9 @@ def test_checks_once_a_day_and_retries_a_failure_after_a_few_hours():
 
 
 def test_banner_and_notification_follow_not_now(tmp_path):
-    st = U.UpdateState(latest=NEXT, url=RELEASES_PAGE + "/tag/v1.1.0", notes="n")
+    st = U.UpdateState(latest=NEXT, url=RELEASES_PAGE + "/tag/v99.0.0", notes="n")
     assert st.show_banner("1.0.0") and st.should_notify("1.0.0")
-    assert not st.show_banner(NEXT) and not st.show_banner("1.2.0")     # already that version or newer
+    assert not st.show_banner(NEXT) and not st.show_banner("99.1.0")     # already that version or newer
     st.notified = NEXT
     assert st.show_banner("1.0.0") and not st.should_notify("1.0.0")     # one notification per version
     st.dismissed = NEXT
@@ -158,11 +158,11 @@ def check(w, qapp, out):
 def test_check_now_shows_a_newer_version_everywhere(win, qapp):
     s, today = win.pages["settings"], win.pages["today"]
     win.go("settings")
-    check(win, qapp, U.Release(NEXT, RELEASES_PAGE + "/tag/v1.1.0", "• <b>Faster</b> runs"))
-    assert s.update_status.text() == "Version 1.1.0 is available." and not s.about_download.isHidden()
+    check(win, qapp, U.Release(NEXT, RELEASES_PAGE + "/tag/v99.0.0", "• <b>Faster</b> runs"))
+    assert s.update_status.text() == "Version 99.0.0 is available." and not s.about_download.isHidden()
     win.go("today")
     assert not today.update_box.isHidden()
-    assert today.update_text.text() == "Music Scout 1.1.0 is available. You have 1.0.0."
+    assert today.update_text.text() == "Music Scout 99.0.0 is available. You have 1.0.0."
     today.update_notes_btn.click()
     assert not today.update_notes.isHidden() and today.update_notes.text() == "• <b>Faster</b> runs"
     from PySide6.QtCore import Qt
@@ -174,11 +174,11 @@ def test_check_now_shows_a_newer_version_everywhere(win, qapp):
         today.update_download.click()
     finally:
         UP.open_link = old
-    assert opened == [RELEASES_PAGE + "/tag/v1.1.0"]
+    assert opened == [RELEASES_PAGE + "/tag/v99.0.0"]
     today.update_later.click()                                              # Not now
     assert today.update_box.isHidden() and win.updater.state.dismissed == NEXT
     assert U.UpdateState.load(win.ctx.paths.home).dismissed == NEXT          # remembered after a restart
-    assert s.update_status.text() == "Version 1.1.0 is available."           # Settings still says so
+    assert s.update_status.text() == "Version 99.0.0 is available."           # Settings still says so
 
 
 def test_check_now_says_when_you_are_up_to_date_or_it_failed(win, qapp):
@@ -195,12 +195,12 @@ def test_check_now_says_when_you_are_up_to_date_or_it_failed(win, qapp):
 def test_daily_check_in_the_tray_notifies_once_per_version(win, qapp, monkeypatch):
     monkeypatch.delenv("MUSIC_SCOUT_NO_UPDATE_CHECK")
     asked = []
-    win.updater._fetch = lambda: asked.append(1) or U.Release(NEXT, RELEASES_PAGE + "/tag/v1.1.0", "")
+    win.updater._fetch = lambda: asked.append(1) or U.Release(NEXT, RELEASES_PAGE + "/tag/v99.0.0", "")
     win.hide()                                    # in the tray
     win.background.tick()
     _pump(qapp, lambda: not win.updater.checking)
     notes = win.tray.notes
-    assert len(asked) == 1 and notes[-1][0] == "Music Scout 1.1.0 is available"
+    assert len(asked) == 1 and notes[-1][0] == "Music Scout 99.0.0 is available"
     assert notes[-1][1] == "Click to see what's new and download it." and notes[-1][2] == win.open_today
     win.background.tick()                         # not due again today
     win.updater.clock = lambda: NOW + dt.timedelta(days=1, minutes=1)
