@@ -27,7 +27,7 @@ from music_scout.lastfm import LastFM
 from music_scout.library import Library
 from music_scout.musicbrainz import MusicBrainz
 from music_scout.sources import Discogs, Wikidata, Wikipedia
-from music_scout.pipeline import Settings, run
+from music_scout.pipeline import Settings, in_order, run
 from music_scout.report import write_report
 from music_scout.spotify import Spotify, SpotifyError, SpotifyQuotaExceeded, SpotifyRateLimited
 from music_scout.util import norm
@@ -60,13 +60,29 @@ FEEDBACK_TEMPLATE = (
     "#   - Artist Name    you don't: never recommended again, similar artists ranked a bit lower\n"
     "# Delete a line to take it back.\n"
 )
+GENRE_TEMPLATE = (
+    "# Genres you want more or less of among new artists, one per line:\n"
+    "#   + Cumbia        one or two more artists each time\n"
+    "#   - Indie rock    these artists move down, but a very good match can still get in\n"
+    "# Delete a line to go back to normal. While there are any, a run takes a few minutes longer.\n"
+)
+STOP_SIMILAR_TEMPLATE = (
+    "# Artists Music Scout shouldn't start from, one per line: it won't look for artists similar to them.\n"
+    "# You can still like and play them. Delete a line to undo it.\n"
+)
 
 
 def read_text_file(path: Path, template: str) -> str:
     if not path.exists():
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(template, encoding="utf-8")
-    return path.read_text(encoding="utf-8")
+    return path.read_text(encoding="utf-8-sig")   # Notepad may add a byte-order mark
+
+
+def read_names(path: Path, template: str) -> tuple[str, ...]:
+    """One artist per line; lines starting with # are comments."""
+    lines = (line.strip() for line in read_text_file(path, template).splitlines())
+    return tuple(line for line in lines if line and not line.startswith("#"))
 
 
 # Files that hold secrets (your Spotify sign-in, app secret, Discogs token) or your listening history.
@@ -119,12 +135,16 @@ def _main() -> int:
     if git_warning:
         print(git_warning, file=sys.stderr)
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--artists", type=int, default=20, help="how many new artists to find (default 20)")
-    p.add_argument("--tracks-per-artist", type=int, default=2)
+    p.add_argument("--artists", type=int, default=15, help="how many new artists to find (default 15)")
+    p.add_argument("--tracks-per-artist", type=int, default=2, help="tracks per new artist (default 2)")
+    p.add_argument("--returning", type=int, default=5,
+                   help="how many artists you've had before come back with other songs (default 5, 0 = none); "
+                        "new artists take the places nobody comes back for")
+    p.add_argument("--returning-tracks", type=int, default=2, help="tracks per returning artist (default 2)")
     p.add_argument("--seeds", type=int, default=20, help="how many of your top artists to branch out from")
     p.add_argument("--max-listeners", type=int, default=None,
-                   help="skip artists with more fans/listeners than this; 0 = no limit. If not set, the default "
-                        "(1,000,000 Deezer fans) is gradually tuned to where your past hits sit")
+                   help="skip artists with more fans/listeners than this; 0 = no limit "
+                        "(default 500,000 Deezer fans)")
     p.add_argument("--include-unverified", action="store_true",
                    help="also keep artists that couldn't be confirmed as human (marked in the report)")
     p.add_argument("--repeat-after-days", type=int, default=180,
@@ -205,22 +225,26 @@ def _main() -> int:
     dates = source if isinstance(source, Deezer) else Deezer(CachedClient(cache / "deezer", min_interval=0.12))
     mb = MusicBrainz(CachedClient(cache / "musicbrainz", min_interval=1.1, ttl_hours=24 * 14))
 
-    extra_known = tuple(
-        line.strip() for line in read_text_file(DATA / "known_artists.txt", KNOWN_TEMPLATE).splitlines()
-        if line.strip() and not line.lstrip().startswith("#")
-    )
+    extra_known = read_names(DATA / "known_artists.txt", KNOWN_TEMPLATE)
+    stop_similar = read_names(DATA / "stop_similar.txt", STOP_SIMILAR_TEMPLATE)
     plus, minus = parse_feedback_file(read_text_file(DATA / "feedback.txt", FEEDBACK_TEMPLATE))
+    more, less = parse_feedback_file(read_text_file(DATA / "genres.txt", GENRE_TEMPLATE))
 
     settings = Settings(
         n_seeds=args.seeds,
         n_artists=args.artists,
         tracks_per_artist=args.tracks_per_artist,
+        returning=max(0, args.returning),
+        returning_tracks=max(1, args.returning_tracks),
         max_listeners=source.default_max_audience if args.max_listeners is None else (args.max_listeners or None),
-        adapt_max_listeners=args.max_listeners is None,
         include_unverified=args.include_unverified,
         repeat_after_days=args.repeat_after_days,
         lastfm_user=args.lastfm_user if source.name == "Last.fm" else None,
         extra_known=extra_known,
+        stop_similar=stop_similar,
+        more_genres=more,
+        less_genres=less,
+        genre_cache=cache,
         preview=args.dry_run,
         manual_plus=plus,
         manual_minus=minus,
@@ -267,12 +291,17 @@ def _main() -> int:
         playlist_url, exit_code = make_playlist(spotify, feedback, result, today, args.public)
 
     report = write_report(result, report_path(today, args.dry_run), today, playlist_url, feedback)
-    print(f"\n{len(result.picks)} artists, {sum(len(p.tracks) for p in result.picks)} tracks "
+    n_tracks = sum(len(p.tracks) for p in [*result.picks, *result.returning])
+    print(f"\n{len(result.picks)} artists{and_back(result)}, {n_tracks} tracks "
           f"({spotify.calls} Spotify requests).")
     print(f"Report: {report}")
     if playlist_url:
         print(f"Playlist: {playlist_url}")
     return exit_code
+
+
+def and_back(result) -> str:
+    return f" and {len(result.returning)} returning" if result.returning else ""
 
 
 def explain_no_picks(result) -> tuple[str, int]:
@@ -289,12 +318,12 @@ def make_playlist(spotify, feedback, result, today: dt.date, public: bool) -> tu
     """Create the playlist and add the tracks. Every Spotify failure is caught: the report is always
     written, with a note saying what went wrong, and only picks whose tracks really landed are recorded.
     Returns (playlist link or None, exit code)."""
-    uris = [t["uri"] for pick in result.picks for t in pick.tracks]
+    uris = [t["uri"] for artist in in_order(result) for t in artist.tracks]
     names = ", ".join(pk.candidate.name for pk in result.picks[:4])
     try:
         playlist = spotify.create_playlist(
             f"Scout: {today:%b %d, %Y}",
-            f"{len(result.picks)} new-to-you artists, vetted for AI-generated music. Featuring {names} and more.",
+            f"{len(result.picks)} new-to-you artists{and_back(result)}, vetted for AI-generated music. Featuring {names} and more.",
             public=public,
         )
     except SpotifyError as e:
@@ -322,8 +351,9 @@ def make_playlist(spotify, feedback, result, today: dt.date, public: bool) -> tu
     landed = set(uris[:added])
     recorded = [(pk.candidate.key, pk.candidate.name, pk.listeners, pk.tracks, pk.spotify_id)
                 for pk in result.picks if pk.tracks and all(t["uri"] in landed for t in pk.tracks)]
-    if recorded:
-        feedback.record_playlist(playlist["id"], snapshot, today, recorded)
+    returned = [(r.key, r.kind, r.tracks) for r in result.returning if all(t["uri"] in landed for t in r.tracks)]
+    if recorded or returned:
+        feedback.record_playlist(playlist["id"], snapshot, today, recorded, returned)
         feedback.save()
     return playlist_url, exit_code
 

@@ -93,3 +93,12 @@ def _replace(src: Path, dst: Path) -> None:
             if attempt == REPLACE_TRIES - 1:
                 raise
             time.sleep(0.2 * (attempt + 1))
+
+
+def stamp(path: Path):
+    """What identifies a file's current contents cheaply: its size and modification time (None if missing)."""
+    try:
+        st = Path(path).stat()
+        return st.st_size, st.st_mtime_ns
+    except OSError:
+        return None

@@ -8,8 +8,8 @@ what you did with them:
   "+ Artist" in feedback.txt   +4      they're in your 4-week top artists +3
   played them from anywhere other than a Scout playlist     +1 per day (up to 5 days)
   played them from a Scout playlist: first play of a track +0.25, each replay of it +0.5 (up to +2 in all)
-  remove a track from a Scout playlist          -3 (and the artist is never recommended again)
-  "- Artist" in feedback.txt                    -3 (same)
+  remove a track from a Scout playlist          -3 (unless you like, save or follow them)
+  "- Artist" in feedback.txt                    -3 (and the artist is never recommended again)
   unlike a track you had liked                  -1
   no reaction at all 4 weeks after recommending -0.5
 
@@ -44,7 +44,6 @@ POINTS = {
     "unliked": -1,
     "no_reaction": -0.5,
 }
-CUTOFF_DEAD_BAND = 0.10   # cutoff moves smaller than 10% are ignored
 ALIAS_DAYS = 90   # how long another name for a Spotify artist is remembered before being re-checked
 SCOUT_FIRST_PLAY, SCOUT_REPLAY, SCOUT_PLAY_CAP = 0.25, 0.5, 2.0
 HALF_LIFE_DAYS = 90
@@ -55,16 +54,14 @@ HIT = 2.0
 MISS = -0.5
 TRACK_PLAYLISTS_DAYS = 120   # stop checking Scout playlists for removals after this long
 
-# Learning the mainstream cutoff
-CUTOFF_MIN_HITS = 10
-CUTOFF_MIN_PLAYLISTS = 2
-CUTOFF_MAX_DROP = 0.5        # never fall below half of the previous cutoff in one step
-CUTOFF_STEP_DAYS = 7         # at most one step per week, however often the script runs
-
 # signal name -> which part of your library shows it
 STATE_SIGNALS = {"follow": "followed", "album": "albums", "like": "liked", "playlist": "playlists", "top": "top_short"}
 POSITIVE = {"follow", "album", "like", "playlist", "top", "manual_plus"}
-REAL_REACTIONS = {"follow", "album", "like", "playlist", "manual_plus"}   # deliberate actions, not plays
+LIKED = POSITIVE - {"top"}      # clear actions, which count for more than removing a song; plays don't
+SPLIT_TURNS = 2                 # how often a split artist comes back before Music Scout stops trying
+LIKES_TO_ASK = 2                # liked songs of an artist marked "Not for me" before asking about them again
+OUT_AFTER = 2                   # songs you remove, each from a different album, before the artist is out
+
 
 
 def _d(s: str) -> dt.date:
@@ -97,6 +94,11 @@ def _date_map(v) -> bool:
     return isinstance(v, dict) and all(isinstance(k, str) and _is_date(d) for k, d in v.items())
 
 
+def _valid_mark(m) -> bool:
+    return m is None or (isinstance(m, dict) and _is_int(m.get("songs")) and _is_int(m.get("now"))
+                         and isinstance(m.get("had"), list) and all(isinstance(s, str) for s in m["had"]))
+
+
 def _valid_artist(a) -> bool:
     return (isinstance(a, dict)
             and all(k in a for k in ("name", "recommended", "signals", "removed"))   # every entry ever written has these
@@ -109,6 +111,7 @@ def _valid_artist(a) -> bool:
             and all(isinstance(k, str) and _dates(v) for k, v in a.get("scout_plays", {}).items())
             and (a.get("audience") is None or _is_int(a.get("audience")))
             and isinstance(a.get("ever_positive", False), bool)
+            and _valid_mark(a.get("mark"))
             and (a.get("spotify_id") is None or isinstance(a.get("spotify_id"), str)))
 
 
@@ -124,7 +127,8 @@ def _valid_track(t) -> bool:
     return (isinstance(t, dict) and isinstance(t.get("uri"), str) and isinstance(t.get("artist"), str)
             and isinstance(t.get("name", ""), str)
             and isinstance(t.get("artist_ids", []), list) and all(isinstance(i, str) for i in t.get("artist_ids", []))
-            and (t.get("isrc") is None or isinstance(t.get("isrc"), str)))
+            and all(t.get(k) is None or isinstance(t.get(k), str) for k in ("isrc", "on", "back"))
+            and (t.get("kept") is None or _is_date(t["kept"])))
 
 
 def _valid_alias(a) -> bool:
@@ -147,14 +151,7 @@ def valid_log(data) -> bool:
     aliases = data.get("aliases", {})
     if not isinstance(aliases, dict) or not all(isinstance(k, str) and _valid_alias(a) for k, a in aliases.items()):
         return False
-    if data.get("learned_max") is not None and not _is_int(data["learned_max"]):
-        return False
-    if data.get("learned_max_date") is not None and not _is_date(data["learned_max_date"]):
-        return False
-    history = data.get("learned_max_history", [])
-    return isinstance(history, list) and all(
-        isinstance(h, dict) and _is_date(h.get("date")) and _is_int(h.get("from")) and _is_int(h.get("to"))
-        for h in history)
+    return True
 
 
 class LogUnreadable(RuntimeError):
@@ -184,10 +181,8 @@ class FeedbackStore:
                 self.artist(key)["recommended"].append(date)
         for a in self.data["artists"].values():   # older logs lack the newer fields
             a.setdefault("scout_plays", {})
-        if "learned_max" in self.data and "learned_max_date" not in self.data:
-            # Learned before steps were limited to one a week (it could halve several times in a day):
-            # start over from the default, so it comes down at the intended pace.
-            del self.data["learned_max"]
+        for k in ("learned_max", "learned_max_date", "learned_max_history"):
+            self.data.pop(k, None)       # the mainstream cutoff used to move by itself; now it's only what you set
         if self.data.get("version", 1) < 2:
             # Version 1 couldn't tell where a play came from, and most were Scout playlists being played
             # through. Treat those plays as Scout-playlist plays, so a listen-through doesn't make a hit.
@@ -390,9 +385,12 @@ class FeedbackStore:
             filled += 1
         return filled
 
-    def record_playlist(self, playlist_id: str, snapshot: str | None, created: dt.date, picks) -> None:
+    def record_playlist(self, playlist_id: str, snapshot: str | None, created: dt.date, picks,
+                        returning=()) -> None:
         """picks: [(artist key, artist name, audience, tracks, Spotify artist id (optional))]
-        tracks: track uris, or track dicts {uri, name, artist_ids, isrc} so the song itself is remembered."""
+        tracks: track uris, or track dicts {uri, name, artist_ids, isrc, on (the album)} so the song itself is remembered.
+        returning: [(artist key, "split" or "hit", tracks)]: artists you've had before. Their tracks are marked, so
+        they're watched like the others but don't count as recommended again."""
         tracks = []
         for key, name, audience, uris, *rest in picks:
             a = self.artist(key, name)
@@ -401,22 +399,32 @@ class FeedbackStore:
                 a["audience"] = audience
             if rest and rest[0]:
                 a["spotify_id"] = rest[0]
-            for u in uris:
-                if isinstance(u, dict):
-                    t = {"uri": u["uri"], "artist": key}
-                    if isinstance(u.get("name"), str) and u["name"]:
-                        t["name"] = u["name"]
-                    ids = [i for i in u.get("artist_ids") or [] if isinstance(i, str) and i]
-                    if ids:
-                        t["artist_ids"] = ids
-                    if isinstance(u.get("isrc"), str) and u["isrc"]:
-                        t["isrc"] = u["isrc"]
-                    tracks.append(t)
-                else:
-                    tracks.append({"uri": u, "artist": key})
+            tracks += self._entries(key, uris)
+        for key, kind, uris in returning:
+            tracks += [{**t, "back": kind} for t in self._entries(key, uris)]
         self.data["playlists"].append(
             {"id": playlist_id, "snapshot": snapshot, "created": created.isoformat(), "tracks": tracks}
         )
+
+    @staticmethod
+    def _entries(key: str, uris) -> list[dict]:
+        tracks = []
+        for u in uris:
+            if isinstance(u, dict):
+                t = {"uri": u["uri"], "artist": key}
+                if isinstance(u.get("name"), str) and u["name"]:
+                    t["name"] = u["name"]
+                ids = [i for i in u.get("artist_ids") or [] if isinstance(i, str) and i]
+                if ids:
+                    t["artist_ids"] = ids
+                if isinstance(u.get("isrc"), str) and u["isrc"]:
+                    t["isrc"] = u["isrc"]
+                if isinstance(u.get("on"), str) and u["on"]:
+                    t["on"] = u["on"]
+                tracks.append(t)
+            else:
+                tracks.append({"uri": u, "artist": key})
+        return tracks
 
     def repair_names(self, names: dict[str, str]) -> None:
         """Artists carried over from history.json were stored as 'animalcollective': restore real names."""
@@ -558,6 +566,41 @@ class FeedbackStore:
                 else:
                     a["signals"].pop(sig, None)
 
+    def observe_songs(self, saved: set[str], liked: dict[str, int], today: dt.date) -> None:
+        """After observe_library and observe_manual, when your whole library was read. saved: track uris you liked or
+        put in your own playlists; liked: {artist key: liked songs}. Notes which songs of returning artists you kept,
+        and what you had of an artist when you marked them "Not for me" (see changed_your_mind)."""
+        for p in self.data["playlists"]:
+            for t in p["tracks"]:
+                if t.get("back"):
+                    if t["uri"] in saved:
+                        t.setdefault("kept", today.isoformat())
+                    else:
+                        t.pop("kept", None)
+        for key, a in self.data["artists"].items():
+            if "manual_minus" not in a["signals"]:
+                a.pop("mark", None)
+                continue
+            n, have = liked.get(key, 0), [s for s in ("follow", "album") if s in a["signals"]]
+            was = a.get("mark") or {"songs": n, "had": have}
+            # Undoing a like or a follow starts the count again from there.
+            a["mark"] = {"songs": min(was["songs"], n), "had": [s for s in was["had"] if s in have], "now": n}
+
+    def changed_your_mind(self) -> dict[str, list[str]]:
+        """{artist you marked "Not for me": what you did since that clearly says otherwise}. One liked song doesn't."""
+        out = {}
+        for key, a in self.data["artists"].items():
+            m = a.get("mark")
+            if not m or "manual_minus" not in a["signals"]:
+                continue
+            did = [words for s, words in (("follow", "followed them"), ("album", "saved one of their albums"))
+                   if s in a["signals"] and s not in m["had"]]
+            if m["now"] - m["songs"] >= LIKES_TO_ASK:
+                did.append(f"liked {m['now'] - m['songs']} of their songs")
+            if did:
+                out[key] = did
+        return out
+
     # ---- scoring -----------------------------------------------------------
     @staticmethod
     def scout_play_points(a: dict, today: dt.date) -> float:
@@ -574,12 +617,132 @@ class FeedbackStore:
         total = sum(POINTS[s] * _fade(d, today) for s, d in a["signals"].items())
         total += sum(POINTS["recent"] * _fade(d, today) for d in a["recent_days"][-RECENT_CAP:])
         total += self.scout_play_points(a, today)
-        total += sum(POINTS["removed"] * _fade(d, today) for d in a["removed"].values())
+        if not self.liked(key):         # removing a song says nothing against an artist you like
+            total += sum(POINTS["removed"] * _fade(d, today) for d in a["removed"].values())
         if a["recommended"] and not a["ever_positive"] and not a["removed"] and not a["signals"]:
             due = _d(min(a["recommended"])) + dt.timedelta(days=NO_REACTION_DAYS)
             if today >= due:
                 total += POINTS["no_reaction"] * _fade(due.isoformat(), today)
         return round(total, 3)
+
+    # ---- songs you removed ---------------------------------------------------------
+    def liked(self, key: str) -> bool:
+        """You liked, saved or followed them (or marked them '+'), and didn't mark them "Not for me"."""
+        signals = self.data["artists"].get(key, {}).get("signals", {})
+        return bool(LIKED & set(signals)) and "manual_minus" not in signals
+
+    def _removed(self) -> dict[str, int]:
+        """{artist you removed songs of and like nothing of: how many different albums they were from}. A song
+        whose album isn't known counts on its own."""
+        albums = {t["uri"]: t["on"] for p in self.data["playlists"] for t in p["tracks"] if t.get("on")}
+        return {k: len({albums.get(u) or u for u in a["removed"]}) for k, a in self.data["artists"].items()
+                if a.get("removed") and not self.liked(k)}
+
+    def split(self) -> list[str]:
+        """Artists you removed something of, but not enough to be out, and like nothing of. The one you removed a
+        song of first comes first."""
+        artists = self.data["artists"]
+        rows = [(min(artists[k]["removed"].values()), k) for k, n in self._removed().items()
+                if n < OUT_AFTER and "manual_minus" not in artists[k]["signals"]]
+        return [k for _, k in sorted(rows)]
+
+    def out(self, marked=None) -> set[str]:
+        """Artists you removed songs of from two albums, and like nothing of. marked: who is "Not for me" in
+        feedback.txt right now; someone you've allowed again since the last run and like isn't out."""
+        artists = self.data["artists"]
+        return {k for k, n in self._removed().items() if n >= OUT_AFTER
+                and not (marked is not None and k not in marked and LIKED & set(artists[k]["signals"]))}
+
+    def turns(self) -> dict[str, list[tuple[str, str]]]:
+        """{artist: [(day, "split" or "hit")]}: when they came back, oldest first."""
+        out: dict[str, list] = {}
+        for p in self.data["playlists"]:
+            for key, kind in dict.fromkeys((t["artist"], t["back"]) for t in p["tracks"] if t.get("back")):
+                out.setdefault(key, []).append((p["created"], kind))
+        return {k: sorted(v) for k, v in out.items()}
+
+    def came_back(self) -> list[dict]:
+        """Every time an artist came back, newest first, and what you did with those songs:
+        [{key, name, day, kind, songs, kept, removed, played, last (their latest turn), tries (split turns so far)}]"""
+        out, tries, latest = [], {}, {k: v[-1][0] for k, v in self.turns().items()}
+        for p in sorted(self.data["playlists"], key=lambda p: p["created"]):
+            mine: dict[str, list] = {}
+            for t in p["tracks"]:
+                if t.get("back"):
+                    mine.setdefault(t["artist"], []).append(t)
+            for key, tracks in mine.items():
+                a, kind = self.data["artists"].get(key) or {"name": key}, tracks[0]["back"]
+                tries[key] = tries.get(key, 0) + (kind == "split")
+                if p.get("gone"):
+                    continue
+                out.append({"key": key, "name": a["name"], "day": p["created"], "playlist": p["id"], "kind": kind,
+                            "songs": [t.get("name") or "a song" for t in tracks],
+                            "kept": sum(1 for t in tracks if t.get("kept")),
+                            "removed": sum(1 for t in tracks if t["uri"] in a.get("removed", {})),
+                            "played": any(a.get("scout_plays", {}).get(t["uri"]) for t in tracks),
+                            "last": latest[key] == p["created"], "tries": tries[key]})
+        return sorted(out, key=lambda r: r["day"], reverse=True)
+
+    def line(self, today: dt.date, known=()) -> list[tuple[str, str]]:
+        """Who comes back next: [(artist key, "split" or "hit")]. Split artists first, in the order they became
+        split; then the ones you like, longest since they were in a playlist first. A turn puts you at the back of
+        the line. Nobody from the last playlist, and nobody you marked as known (keys)."""
+        turns, artists = self.turns(), self.data["artists"]
+        kept = [p for p in self.data["playlists"] if p["tracks"]]
+        skip = {t["artist"] for t in kept[-1]["tracks"]} | set(known) if kept else set(known)
+        split = []
+        for k in self.split():
+            mine = [day for day, kind in turns.get(k, []) if kind == "split"]
+            if len(mine) < SPLIT_TURNS:
+                split.append((max(mine + [min(artists[k]["removed"].values())]), k))
+        liked = []
+        hits = self.hits(today)
+        for k in dict.fromkeys([*hits, *(k for k in artists if self.liked(k))]):
+            days = artists[k]["recommended"] + [day for day, _ in turns.get(k, [])]
+            if days:
+                liked.append((max(days), -hits.get(k, ("", 0))[1], k))
+        return [(k, kind) for kind, rows in (("split", sorted(split)), ("hit", sorted(liked)))
+                for *_, k in rows if k not in skip]
+
+    def albums_of(self, key: str) -> dict[str, int]:
+        """{album: how many of its songs you removed}, for the songs you've had from an artist."""
+        gone, out = self.data["artists"].get(key, {}).get("removed", {}), {}
+        songs = {t["uri"]: t["on"] for p in self.data["playlists"] for t in p["tracks"] if t["artist"] == key and t.get("on")}
+        for uri, album in songs.items():
+            out[album] = out.get(album, 0) + (uri in gone)
+        return out
+
+    def why_back(self, key: str, kind: str) -> str:
+        """'You removed Fortress and kept Loro' or 'You liked a track on Dec 9'."""
+        a = self.data["artists"][key]
+        if kind == "split":
+            gone = self.song_names(a["removed"])
+            kept = self.song_names(dict.fromkeys(t["uri"] for p in self.data["playlists"] for t in p["tracks"]
+                                                 if t["artist"] == key and t["uri"] not in a["removed"]))
+            return f"You removed {' and '.join(gone) or 'a song'}" + (f" and kept {' and '.join(kept[:2])}" if kept else "")
+        said = {"like": "liked a song", "album": "saved an album", "follow": "followed them",
+                "playlist": "added a song to a playlist", "manual_plus": "marked them as liked"}
+        for s, words in said.items():
+            if s in a["signals"]:
+                d = _d(a["signals"][s])
+                return f"You {words} on {d:%b} {d.day}"
+        return "You kept playing them"
+
+    def fill_albums(self, spotify, limit: int = 40, key: str | None = None) -> int:
+        """Look up the album of removed songs recorded before albums were saved: one request each, only once.
+        key: of every song you've had from this artist instead."""
+        artists = self.data["artists"]
+        removed = {u for k in self._removed() if "manual_minus" not in artists[k]["signals"] for u in artists[k]["removed"]}
+        todo = [t for p in self.data["playlists"] for t in p["tracks"]
+                if (t["artist"] == key if key else t["uri"] in removed) and "on" not in t]
+        for t in todo[:limit]:
+            t.pop("album", None)        # an early version kept Spotify's id here
+            t["on"] = spotify.track_album(t["uri"]) or ""
+        return len(todo[:limit])
+
+    def song_names(self, uris) -> list[str]:
+        names = {t["uri"]: t.get("name") for p in self.data["playlists"] for t in p["tracks"]}
+        return [names[u] for u in uris if names.get(u)]
 
     def reasons(self, key: str) -> list[str]:
         a = self.data["artists"].get(key) or {}
@@ -596,14 +759,20 @@ class FeedbackStore:
     def hits(self, today: dt.date) -> dict[str, tuple[str, float]]:
         out = {}
         for key, a in self.data["artists"].items():
+            if "manual_minus" in a["signals"] or (a["removed"] and not self.liked(key)):
+                continue      # what you said or removed comes before how much you played them
             aff = self.affinity(key, today)
             if aff >= HIT:
                 out[key] = (a["name"], aff)
         return dict(sorted(out.items(), key=lambda kv: -kv[1][1]))
 
-    def misses(self, today: dt.date, limit: int = 30) -> dict[str, str]:
+    def misses(self, today: dt.date, limit: int = 30, known=()) -> dict[str, str]:
+        """Artists that didn't work for you: similar ones rank lower. A removed track alone doesn't say why, so it
+        only counts once you've said "Not for me" (a '-' line in feedback.txt). known: keys of artists you already
+        know; removing one of those says nothing about your taste."""
         rows = [(max(a["recommended"] or [""]), key, a["name"]) for key, a in self.data["artists"].items()
-                if self.affinity(key, today) <= MISS]
+                if self.affinity(key, today) <= MISS and key not in known
+                and (not a["removed"] or "manual_minus" in a["signals"])]
         return {key: name for _, key, name in sorted(rows, reverse=True)[:limit]}
 
     def second_chances(self, today: dt.date, min_days: int = 7, max_times: int = SECOND_CHANCE_MAX) -> list[dict]:
@@ -641,87 +810,39 @@ class FeedbackStore:
         return out
 
     def blocked(self) -> set[str]:
-        """Artists you removed tracks of, or marked '-': never recommended again (unless marked '+')."""
+        """Artists never picked as someone new: marked '-', out, or split."""
         return {k for k, a in self.data["artists"].items()
-                if (a["removed"] or "manual_minus" in a["signals"]) and "manual_plus" not in a["signals"]}
-
-    def learned_max_audience(self, today: dt.date, default: int, floor: int = 50_000,
-                             commit: bool = True) -> int | None:
-        """Aim the mainstream cutoff at where your real hits sit, slowly.
-        Needs 10+ hits you actually acted on (likes, saves, follows, playlist adds, '+'),
-        from 2+ different playlists. Moves at most one step a week, and never drops by more than half
-        in a step. commit=False (previews) shows what it would be without saving the step.
-        Every change is recorded in learned_max_history, and self.cutoff_info explains this run's value."""
-        playlists_of: dict[str, set[str]] = {}
-        for p in self.data["playlists"]:
-            for t in p["tracks"]:
-                playlists_of.setdefault(t["artist"], set()).add(p["id"])
-        strong = [k for k in self.hits(today)
-                  if REAL_REACTIONS & set(self.data["artists"][k]["signals"]) and self.data["artists"][k].get("audience")]
-        spanned = set().union(*(playlists_of.get(k, set()) for k in strong)) if strong else set()
-        stored = self.data.get("learned_max")
-        history = self.data.get("learned_max_history", [])
-        info = {"default": default, "value": stored or default, "hits": len(strong), "playlists": len(spanned),
-                "last_change": history[-1] if history else None, "last_date": self.data.get("learned_max_date")}
-        self.cutoff_info = info
-
-        if len(strong) < CUTOFF_MIN_HITS or len(spanned) < CUTOFF_MIN_PLAYLISTS:
-            info["state"] = "waiting"
-            return stored
-        last_step = self.data.get("learned_max_date")
-        if last_step and (today - _d(last_step)).days < CUTOFF_STEP_DAYS:
-            info.update(state="holding", next_change=(_d(last_step) + dt.timedelta(days=CUTOFF_STEP_DAYS)).isoformat())
-            return stored
-        fans = sorted(self.data["artists"][k]["audience"] for k in strong)
-        p90 = fans[min(int(len(fans) * 0.9), len(fans) - 1)]
-        target = max(floor, min(default, p90 * 3))
-        previous = stored or default
-        learned = max(target, int(previous * CUTOFF_MAX_DROP))
-        if abs(learned - previous) < previous * CUTOFF_DEAD_BAND:
-            learned = previous   # a change this small is noise from one week to the next, not a real shift
-        change = {"date": today.isoformat(), "from": previous, "to": learned, "hits": len(strong),
-                  "playlists": len(spanned), "top_fans": p90}
-        info.update(value=learned, change=change)
-        if learned == previous:
-            info["state"] = "steady"
-        elif commit:
-            self.data["learned_max"], self.data["learned_max_date"] = learned, today.isoformat()
-            self.data.setdefault("learned_max_history", []).append({**change, "run": "real run"})
-            info.update(state="changed", next_change=(today + dt.timedelta(days=CUTOFF_STEP_DAYS)).isoformat())
-        else:
-            info["state"] = "preview"
-        return learned
-
-    def cutoff_explanation(self) -> str | None:
-        """One line for the report: the cutoff's value, how it got there, and when it can change next."""
-        info = getattr(self, "cutoff_info", None)
-        if not info:
-            return None
-        return explain_cutoff(info)
+                if "manual_minus" in a["signals"] or (a["removed"] and not self.liked(k))}
 
     def playlist_stats(self, today: dt.date, last: int = 4) -> list[dict]:
-        """Each artist in a playlist lands in exactly one group, so the groups add up to the artist count."""
-        out = []
+        """Each artist in a playlist lands in exactly one group, so the groups add up to the artist count.
+        heard: you played a song from the playlist, and nothing since. unheard: no play recorded (Spotify doesn't
+        report a song you skip quickly). removed: you removed a song and like none of theirs, or marked them
+        "Not for me"."""
+        out, hits = [], self.hits(today)
         for p in [p for p in self.data["playlists"] if not p.get("gone")][-last:]:
             age = (today - _d(p["created"])).days
-            artists = list(dict.fromkeys(t["artist"] for t in p["tracks"]))
+            artists = list(dict.fromkeys(t["artist"] for t in p["tracks"] if not t.get("back")))
             uris = {t["uri"] for t in p["tracks"]}
             row = {"created": p["created"], "age": age, "artists": len(artists), "hits": [], "some_interest": 0,
-                   "removed": 0, "removed_tracks": 0, "waiting": 0, "no_interest": 0}
+                   "removed": 0, "removed_tracks": 0, "removed_liked": 0, "heard": 0, "unheard": 0}
             for k in artists:
                 a = self.data["artists"].get(k, {})
                 removed_here = [u for u in a.get("removed", {}) if u in uris]
-                if removed_here:
+                liked = self.liked(k)
+                if liked:
+                    row["removed_liked"] += len(removed_here)
+                if (removed_here and not liked) or "manual_minus" in a.get("signals", {}):
                     row["removed"] += 1
                     row["removed_tracks"] += len(removed_here)
-                elif self.affinity(k, today) >= HIT:
+                elif k in hits:
                     row["hits"].append(a.get("name", k))
                 elif a.get("ever_positive"):
                     row["some_interest"] += 1
-                elif age < NO_REACTION_DAYS:
-                    row["waiting"] += 1
+                elif any(a.get("scout_plays", {}).values()):
+                    row["heard"] += 1
                 else:
-                    row["no_interest"] += 1
+                    row["unheard"] += 1
             out.append(row)
         return out
 
@@ -740,43 +861,3 @@ def parse_feedback_file(text: str) -> tuple[dict[str, str], dict[str, str]]:
         (plus if line[0] == "+" else minus)[key] = name
         (minus if line[0] == "+" else plus).pop(key, None)
     return plus, minus
-
-
-def _day(iso: str) -> str:
-    d = _d(iso)
-    return f"{d:%b} {d.day}"
-
-
-def explain_cutoff(info: dict) -> str:
-    value, state = info["value"], info.get("state")
-    change, last = info.get("change"), info.get("last_change")
-    need = (f"It adjusts once there are {CUTOFF_MIN_HITS}+ hits you acted on (likes, saves, follows, playlist adds) "
-            f"from {CUTOFF_MIN_PLAYLISTS}+ playlists; so far {info['hits']} from {info['playlists']}.")
-
-    def basis(c):
-        return (f"based on {c['hits']} hits across {c['playlists']} playlists "
-                f"(your bigger hits have up to about {c['top_fans']:,} fans)")
-
-    def moved(c):
-        return "lowered" if c["to"] < c["from"] else "raised"
-
-    if state == "waiting":
-        if value == info["default"]:
-            return f"Mainstream cutoff: {value:,} fans (the default). {need}"
-        when = f" on {_day(info['last_date'])}" if info.get("last_date") else ""
-        return f"Mainstream cutoff: {value:,} fans, last changed{when}. Not adjusting right now. {need}"
-    if state == "holding":
-        if last:
-            how = f"{moved(last).capitalize()} from {last['from']:,} on {_day(last['date'])} ({last.get('run', 'real run')}), {basis(last)}."
-        else:
-            how = f"Last changed on {_day(info['last_date'])}."
-        return f"Mainstream cutoff: {value:,} fans. {how} Next change possible {_day(info['next_change'])}."
-    if state == "changed":
-        return (f"Mainstream cutoff: {moved(change)} from {change['from']:,} to {change['to']:,} fans today, "
-                f"{basis(change)}. Next change possible {_day(info['next_change'])}.")
-    if state == "preview":
-        return (f"Mainstream cutoff: {change['to']:,} fans (preview only, not saved). A real run would "
-                f"{'lower' if change['to'] < change['from'] else 'raise'} it from {change['from']:,}, {basis(change)}.")
-    if state == "steady":
-        return f"Mainstream cutoff: {value:,} fans, unchanged: it already matches your hits ({basis(change)})."
-    return f"Mainstream cutoff: {value:,} fans."

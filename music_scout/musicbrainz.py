@@ -13,6 +13,7 @@ Either way the answer isn't cached, so the next run asks again.
 from __future__ import annotations
 
 import re
+from collections import Counter
 
 from .http import CachedClient, ServiceUnavailable
 from .util import norm, year_of
@@ -121,13 +122,17 @@ class MusicBrainz:
     def __init__(self, http: CachedClient):
         self.http = http
         self.namesakes: set[str] = set()   # names whose only MusicBrainz page belongs to someone else (this run)
+        self._with_genres = False          # ask for an artist's genres along with their page
+        self._pages: dict[str, dict] = {}  # the pages read that way
 
     def _lookup(self, mbid: str) -> dict | None:
         url = f"{BASE}artist/{mbid}"
-        data = self.http.get_json(url, params={"inc": "url-rels+release-groups+aliases", "fmt": "json"},
-                                  valid=artist_fully_readable)
+        inc = "url-rels+release-groups+aliases" + ("+genres" if self._with_genres else "")
+        data = self.http.get_json(url, params={"inc": inc, "fmt": "json"}, valid=artist_fully_readable)
         if data is not None and not whole_answer_ok(data):
             raise ServiceUnavailable(url, "unreadable answer")
+        if data and self._with_genres:
+            self._pages[mbid] = data
         return data
 
     def by_id(self, mbid: str, found_by: str = "its MusicBrainz id") -> dict | None:
@@ -135,8 +140,8 @@ class MusicBrainz:
         data = self._lookup(mbid) if isinstance(mbid, str) and MBID_RE.fullmatch(mbid) else None
         return summarize(data, found_by) if data else None
 
-    def by_link(self, page_url: str, name: str) -> dict | None:
-        """The artist whose MusicBrainz page links to this page (their Deezer page, say). Names and languages
+    def by_link(self, page_url: str, name: str, found_by: str = "its Deezer page") -> dict | None:
+        """The artist whose MusicBrainz page links to this page (their Deezer or Spotify page). Names and languages
         don't matter: it's the same page. When several artists link to it (a duo's shared page), only the one
         called `name` (or with it as another spelling) counts."""
         url = f"{BASE}url"
@@ -154,10 +159,10 @@ class MusicBrainz:
             for mbid in ids:
                 data = self._lookup(mbid)
                 if data and _names(data) & {norm(name)}:
-                    return summarize(data, "its Deezer page")
+                    return summarize(data, found_by)
             return None
         data = self._lookup(ids[0])
-        return summarize(data, "its Deezer page") if data else None
+        return summarize(data, found_by) if data else None
 
     def _same_artist(self, data: dict, name: str, deezer_id, on_deezer) -> bool | None:
         """Is this page, found by name, the artist on that Deezer page? True: it links there, or they share a
@@ -186,7 +191,15 @@ class MusicBrainz:
         enough = count_titles(listed, name) >= ENOUGH_ON_PAGE and count_titles(on_deezer, name) >= ENOUGH_TITLES
         return False if enough else None
 
-    def artist(self, name: str, mbid: str | None = None, deezer_id=None, titles=None) -> dict | None:
+    def artist(self, name: str, mbid: str | None = None, deezer_id=None, titles=None, genres: bool = False) -> dict | None:
+        """See _artist. genres: you'll ask for their genres next, so they come in the same request."""
+        self._with_genres = genres
+        try:
+            return self._artist(name, mbid, deezer_id, titles)
+        finally:
+            self._with_genres = False
+
+    def _artist(self, name: str, mbid: str | None, deezer_id, titles) -> dict | None:
         """Return a summary of the artist, or None if MusicBrainz has no confident match. Tried in order:
           1. an id from Last.fm (when its name, or another spelling of it, matches)
           2. a search for the exact name (the usual case: two requests, as always). The page must fit the artist's
@@ -255,6 +268,23 @@ class MusicBrainz:
         if search_bad:   # a match may have been among the unreadable entries: say so, don't conclude
             raise ServiceUnavailable(url, "unreadable answer to its search")
         return None
+
+    def genres(self, mbid: str) -> dict:
+        """{"genres": what people voted for on the artist's page, "releases": how many releases have each genre}"""
+        a = self._pages.pop(mbid, None)
+        if a is None:
+            a = self.http.get_json(f"{BASE}artist/{mbid}", params={"inc": "genres+release-groups", "fmt": "json"})
+        a = a if isinstance(a, dict) else {}
+        groups = a.get("release-groups") if isinstance(a.get("release-groups"), list) else []
+        on = Counter(g for rg in groups if isinstance(rg, dict) for g, _ in _voted(rg.get("genres")))
+        return {"genres": _voted(a.get("genres")), "releases": [[g, n] for g, n in on.most_common(6)]}
+
+
+def _voted(items) -> list[list]:
+    """[[genre, votes]] from a MusicBrainz genre list, most votes first."""
+    got = [[g["name"], g["count"]] for g in items if isinstance(g, dict) and isinstance(g.get("name"), str)
+           and isinstance(g.get("count"), int) and g["count"] > 0] if isinstance(items, list) else []
+    return sorted(got, key=lambda x: -x[1])[:8]
 
 
 MBID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")

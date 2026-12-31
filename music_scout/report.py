@@ -11,6 +11,9 @@ from .pipeline import Result, balance_note
 _CONTROL = {c: " " for c in [*range(32), 0x7F, 0x85, 0x2028, 0x2029]}
 
 
+ASKED = "- You asked for more "
+
+
 def md(text) -> str:
     """Make outside text (artist and track names from Deezer, MusicBrainz, Spotify...) safe in a Markdown report:
     one line only, so it can't start a fake heading, and no [ ] < > that could form a link or HTML."""
@@ -35,8 +38,6 @@ def write_report(result: Result, path: Path, today: dt.date, playlist_url: str |
         lines += [f"Also seeded from past Scout discoveries you liked: {mds(result.hit_seeds)}", ""]
     if result.cutoff_line:
         lines += [result.cutoff_line, ""]
-    elif result.max_listeners_learned:
-        lines += [f"Mainstream cutoff learned from your hits: {result.max_listeners:,} fans", ""]
     if result.stopped_early:
         lines += [f"**Stopped early:** {result.stopped_early}.", ""]
     if getattr(result, "fill_line", None):
@@ -58,18 +59,18 @@ def write_report(result: Result, path: Path, today: dt.date, playlist_url: str |
         stats = feedback.playlist_stats(today)
         if stats:
             lines += ["## How your recent Scout playlists did", "",
-                      "| Playlist | Age | Artists | Hits | Some interest | Removed | Waiting | No interest |",
+                      "| Playlist | Age | Artists | Hits | Some interest | Removed or not for me | Heard, no reaction | Not heard yet |",
                       "|---|---|---|---|---|---|---|---|"]
             for s in stats:
                 age = "today" if s["age"] == 0 else f"{s['age']} day{'s' if s['age'] != 1 else ''}"
                 removed = (f"{s['removed']} ({s['removed_tracks']} track{'s' if s['removed_tracks'] != 1 else ''})"
-                           if s["removed"] else "0")
+                           if s["removed_tracks"] else str(s["removed"]))
                 lines.append(f"| {s['created']} | {age} | {s['artists']} | {len(s['hits'])} | {s['some_interest']} "
-                             f"| {removed} | {s['waiting']} | {s['no_interest']} |")
+                             f"| {removed} | {s['heard']} | {s['unheard']} |")
             lines += ["",
                       "Hits: liked, saved, followed or kept playing. Some interest: a reaction, not yet a hit. "
-                      "Removed: you removed at least one of their tracks. Waiting: no reaction yet, playlist under "
-                      "4 weeks old. No interest: still no reaction after 4 weeks.", ""]
+                      "Removed or not for me: you removed a song and like none of theirs, or marked them Not for me. "
+                      "Heard, no reaction: you played a song and nothing since. Not heard yet: no play recorded.", ""]
             hits = feedback.hits(today)
             if hits:
                 lines.append("Hits so far (affinity): " + ", ".join(
@@ -91,6 +92,8 @@ def write_report(result: Result, path: Path, today: dt.date, playlist_url: str |
             lines.append(f"- Second chance: {md(p.second_chance)}")
         if c.because:
             lines.append(f"- Because you like: {because}" + ("" if c.own_taste else " (learned from past hits)"))
+        if getattr(p, "asked", None):
+            lines.append(ASKED + mds(p.asked))
         if getattr(c, "rescued", False):
             lines.append("- Back after a recheck: turned away before because its name couldn't be matched; "
                          "the improved check found it")
@@ -112,6 +115,20 @@ def write_report(result: Result, path: Path, today: dt.date, playlist_url: str |
             lines.append(f"- Spotify: {p.link_note}")
         lines.append(f"- Human-made check (score {p.vetting.score}): " + "; ".join(md(r) for r in p.vetting.reasons))
         lines.append("")
+
+    back, wanted = getattr(result, "returning", []), getattr(result, "returning_wanted", 0)
+    if wanted:
+        lines += [f"## Returning artists ({len(back)})", ""]
+        if len(back) < wanted:
+            n = wanted - len(back)
+            lines += [("Nobody" if not back else f"Only {len(back)}") + " could come back this time, so there's room for "
+                      f"{n} more new artist{'s' if n != 1 else ''}.", ""]
+        for r in back:
+            lines.append(f"### [{md(r.name)}]({r.spotify_url})" if r.spotify_url else f"### {md(r.name)}")
+            lines.append(f"- {'Split' if r.kind == 'split' else 'Past hit'}: {md(r.why)}")
+            lines.append("- Tracks: " + "; ".join(
+                f"[{md(t['name'])}]({t['url']})" if t.get("url") else md(t["name"]) for t in r.tracks))
+            lines.append("")
 
     if result.dropped:
         lines += ["## Filtered out", ""]

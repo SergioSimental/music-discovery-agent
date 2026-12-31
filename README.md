@@ -3,7 +3,8 @@
 A discovery agent for Spotify listeners. It reads your listening taste, branches out to artists
 you haven't heard, checks that each one is a real human act rather than an AI content farm, and
 drops the results into a new private Spotify playlist. It learns from what you do with each
-playlist (follows, likes, saves, removals, plays) and writes a report explaining every pick.
+playlist (follows, likes, saves, removals, plays) and writes a report explaining every pick. Artists you
+liked, or only removed one song of, can come back later with other songs.
 
 ```
 Spotify (your top artists + saved tracks)
@@ -18,6 +19,7 @@ Spotify (your top artists + saved tracks)
    -> link it to Spotify and pick its 2 best tracks (own songs first, one version per song)
    -> check the Spotify artist id too: the same artist under another name is dropped
    -> keep the playlist balanced: 60% found through your own top artists, the rest open
+   -> bring back up to 5 artists you've had before, with other songs
    -> new Spotify playlist + reports/scout-DATE.md
 ```
 
@@ -30,7 +32,8 @@ Last.fm is an optional upgrade (see "Using Last.fm instead" below).
   developer-mode apps since February 2026. Each app can have up to 5 users.
 - **Python 3.10+**
 - Nothing else is required. Deezer, MusicBrainz, Wikidata and Wikipedia need no account.
-  A free Discogs token is recommended (see "How the AI filter works").
+  A free Discogs token is recommended: it helps the human-made check (see "How the AI filter works") and
+  gives artists more specific genres (see "More or less of a genre").
 
 ## Setup (about 10 minutes)
 
@@ -132,9 +135,11 @@ Useful options (add them to the run command):
 
 | Option | What it does |
 |---|---|
-| `--artists 30` | how many new artists (default 20) |
-| `--tracks-per-artist 1` | tracks per artist (default 2) |
-| `--max-listeners 100000` | lower = more underground. `0` = no limit (default 1,000,000 Deezer fans) |
+| `--artists 30` | how many new artists (default 15) |
+| `--tracks-per-artist 1` | tracks per new artist (default 2) |
+| `--returning 3` | how many artists you've had before come back with other songs (default 5, `0` = none) |
+| `--returning-tracks 1` | tracks per returning artist (default 2) |
+| `--max-listeners 100000` | lower = more underground. `0` = no limit (default 500,000 Deezer fans) |
 | `--include-unverified` | keep artists it couldn't confirm either way (flagged in the report) |
 | `--public` | make the playlist public |
 | `--balance 70` | percent of the playlist reserved for artists found through your own top artists (default 60) |
@@ -306,7 +311,7 @@ Every artist it recommends is remembered in `data/scout_log.json`. Each run chec
 | They're in your top artists of the last 4 weeks | +3 |
 | Played them from anywhere *other* than a Scout playlist (album, artist page, your playlists) | +1 per day, up to 5 days |
 | Played a track from a Scout playlist | +0.25 the first time, +0.5 each replay, up to +2 in total |
-| **Removed one of their tracks from a Scout playlist** | **−3, and never recommended again** |
+| **Removed one of their tracks from a Scout playlist** | **−3**, unless you like, save or follow them (see "When you remove a song") |
 | `- Artist` in `data/feedback.txt` | −3, and never recommended again |
 | Unliked a track you'd liked | −1 |
 | No reaction at all 4 weeks after the recommendation | −0.5 |
@@ -339,19 +344,8 @@ playlist yourself, and plays from anywhere else, count for every artist credited
 - **At most 3 picks come mainly through any one starting point**, so one artist can't take over the
   playlist. For a past hit, that limit is firm. One of your own top artists can go past 3, but only when
   a wider search hasn't found enough.
-- **The mainstream cutoff tunes itself, slowly.** Once there are 10 or more hits you actually acted
-  on (likes, saves, follows, playlist adds, `+`; plays don't count) from at least 2 different
-  playlists, it moves toward 3× the fan count of your bigger hits, between 50,000 and 1,000,000.
-  It moves at most one step a week, ignores moves smaller than 10% (week-to-week noise), never drops
-  by more than half in a step, and previews
-  (`--dry-run`) never move it. Setting `--max-listeners` yourself turns this off. Every report
-  explains the current cutoff in one line: whether it's the default, when and why it last changed
-  (with the evidence it used), or what a real run would change it to. Each change is also recorded
-  in `data/scout_log.json` under `learned_max_history`.
-
-**Removing a track is the fastest way to teach it.** Spotify doesn't tell apps what you skipped,
-but the script knows exactly what it put in each Scout playlist, so a removal is a clear "no."
-Deleting a whole Scout playlist is *not* counted against its artists. It just stops being tracked.
+- **The mainstream cutoff is only what you set.** Artists with more Deezer fans than the cutoff are skipped:
+  500,000 by default. Change it with `--max-listeners`; `0` means no limit. Scout never changes it on its own.
 
 **Plays:** Spotify only shows the last 50 songs you played, so a weekly run misses most of your
 listening, including the replays that show interest. The optional daily `--log-plays` task (one
@@ -361,9 +355,63 @@ request) fills that gap.
 `+ Artist` or `- Artist`. Delete a line to take it back. A `+` artist is never recommended to you
 (you already know them) but becomes a starting point.
 
+**`data/stop_similar.txt`:** if one of your artists keeps leading to music you don't want, add their name here,
+one per line, and Scout stops looking for artists like them. You can still like and play that artist. Delete the
+line to undo it.
+
+### More or less of a genre
+
+Write the genres in `data/genres.txt`, one per line (the file is made on the first run):
+
+```
++ Cumbia
+- Indie rock
+```
+
+- **`+` (more):** up to two extra new artists of that genre per playlist. All your `+` genres together get at
+  most a third of the places for new artists. The report says "You asked for more cumbia" when it made the difference.
+- **`-` (less):** those artists move down, but a very good match can still get in.
+- Delete a line to go back to normal. Scout never changes this file for you.
+
+Use genre names the way MusicBrainz writes them, such as "drum and bass"; capitals don't matter. When MusicBrainz
+has no genre for an artist, Scout uses Deezer's label, and if that's too broad ("Electronic", "Alternative"), it asks
+Discogs, which needs a token. A run takes a few minutes longer while there are any genres in the file, because
+it looks up the genres of up to 60 candidates first.
+
+### When you remove a song
+
+Spotify doesn't tell apps what you skipped, but Scout knows exactly what it put in each playlist, so it
+notices when you take a song out. One removed song says something about the song, not yet about the artist:
+
+| What you did | What happens |
+|---|---|
+| Removed one song, or several from one album | The artist is **split**: that song won't come back, but the artist can, up to 2 times, with other songs |
+| Removed songs from two different albums | The artist is **out**, and isn't suggested again |
+| Added `- Artist` to `data/feedback.txt` ("Not for me") | Out straight away |
+| Liked, saved or followed them, before or after removing songs | They count as liked, whatever you removed, unless there's a `-` line for them |
+
+A removal doesn't say *why*, so on its own it doesn't push similar artists down. If you want
+to say why, add a `- Artist` line to `data/feedback.txt` when they're not for you, which lowers similar artists a
+little, or add their name to `data/known_artists.txt` when you just know them already, which teaches Scout nothing about
+your taste.
+
+Deleting a whole Scout playlist is *not* counted against its artists. It just stops being tracked.
+
+### Returning artists
+
+Each playlist has places for artists you've had before (5 by default, with 2 songs each), spread among the new ones:
+
+1. **Split artists first**, in the order you removed a song of theirs. Each gets up to 2 more tries.
+2. **Then past hits**, starting with the ones you haven't had in a playlist for the longest time.
+
+They only bring songs you haven't liked, added to a playlist or had from Scout before. Nobody returns from one
+playlist to the next, and new artists take any places left over. Change the numbers with
+`--returning` and `--returning-tracks`; `--returning 0` turns it off. Returning artists have their own section in
+the report, and they don't count in the new artists' hits.
+
 ### When there aren't enough new artists
 
-- **Under 60% of the artists you asked for** (fewer than 12 of 20): the script searches wider, starting
+- **Under 60% of the artists you asked for** (fewer than 9 of 15): the script searches wider, starting
   from more of your top artists, today's picks and your past hits. If that's still not enough, it brings
   back earlier picks you never reacted to.
 - **60% or more, or still not full after that:** it adds more songs from the artists it found, one each
@@ -382,10 +430,12 @@ Every artist in a playlist lands in exactly one column, so the columns add up to
 | Column | Meaning |
 |---|---|
 | Hits | Liked, saved, followed, or kept playing (affinity 2 or more) |
-| Some interest | A reaction, but not a hit yet (e.g. played from elsewhere once, or replayed) |
-| Removed | You removed at least one of their tracks (track count in brackets) |
-| Waiting | No reaction yet, and the playlist is under 4 weeks old |
-| No interest | Still no reaction after 4 weeks: these count as small misses |
+| Some interest | A reaction, but not a hit yet (e.g. played from elsewhere once) |
+| Removed or not for me | You removed one of their tracks and like none of theirs (track count in brackets), or added a `-` line for them |
+| Heard, no reaction | You played one of their tracks from a Scout playlist, and nothing since |
+| Not heard yet | No play recorded. Spotify doesn't report songs you skip quickly |
+
+An artist with no reaction at all after 4 weeks counts as a small miss. Returning artists aren't in this table.
 
 ## Artists you already know
 
@@ -415,7 +465,7 @@ calls the same page "Ariel Pink". So, besides names, the script compares **Spoti
 After linking a candidate to Spotify, it is skipped if that Spotify artist:
 
 - was recommended in the last 180 days ("same Spotify artist as Ariel Pink, recommended Dec 7"),
-- is one of your Scout hits, or one you removed or marked `-`,
+- is one of your Scout hits, or one who's split, out or marked `-`,
 - is already in your Spotify library ("already in your Spotify library as Ariel Pink"),
 - or is already in this playlist under its other name.
 
@@ -443,10 +493,11 @@ rest at the next monthly full re-read. To fill them all in now, run once with `-
 | `.cache/spotify_searches.json` | Spotify track searches, kept 14 days | Yes |
 | `.cache/deezer/`, `.cache/musicbrainz/` | Deezer (3 days) and MusicBrainz (14 days) answers | Yes |
 | `.cache/wikidata/`, `.cache/wikipedia/`, `.cache/discogs/` | Answers from the extra sources, kept 14 days | Yes |
+| `.cache/genres.json` | What's known about artists' genres | Yes: they're looked up again |
 | `.cache/verdicts.json` | Artists rejected by the AI check, remembered 14 days | Yes: they'll be checked again |
 | `data/scout_log.json` | Every recommendation and your reactions: the learning memory | **No**: it forgets what it learned |
 | `data/scout_log.json.bak` | The previous version of the learning memory, used if the main file is damaged | Only together with `scout_log.json` |
-| `data/feedback.txt`, `data/known_artists.txt` | Your own lists | Only if you want to clear them |
+| `data/feedback.txt`, `data/known_artists.txt`, `data/genres.txt`, `data/stop_similar.txt` | Your own lists | Only if you want to clear them |
 
 Every file is saved safely: written to a temporary file first, then swapped in, so stopping a run
 (Ctrl+C, a crash, sleep) never leaves a half-written file. If the learning memory can't be read, Scout

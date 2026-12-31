@@ -82,6 +82,7 @@ class Evidence:
     release_dates: list[dt.date] = field(default_factory=list)   # from Deezer
     discogs_linked: bool = False                           # MusicBrainz or Wikidata links to a Discogs page
     mb_namesake: bool = False   # MusicBrainz only has someone else with this name
+    mb_other_spotify: bool = False   # the MusicBrainz page with this name links to another Spotify artist
     wikidata_found_by: str | None = None                   # Wikidata found directly (no MusicBrainz page): how
     notes: list[str] = field(default_factory=list)         # e.g. a source that couldn't be reached
 
@@ -148,7 +149,9 @@ def vet(ev: Evidence) -> Vetting:
     else:
         reasons.append("+0 not found in MusicBrainz" + (
             " (the artist listed there with this name is someone else: no release in common with this one's Deezer page)"
-            if ev.mb_namesake else ""))
+            if ev.mb_namesake else
+            " (the artist listed there with this name is someone else: their page links to another Spotify artist)"
+            if ev.mb_other_spotify else ""))
     if wd:
         add(1, "on Wikidata" + (f" (found through {ev.wikidata_found_by})" if ev.wikidata_found_by else ""))
         if wd.get("wikipedias"):
